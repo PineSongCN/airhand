@@ -65,8 +65,10 @@ copy /Y "%SETUP%" "%ROOT%\dist\" >nul
 if errorlevel 1 goto :fail
 
 for %%F in ("%SETUP%") do set "SETUP_NAME=%%~nxF"
+if not defined AIRHAND_NO_OPEN start "" "%ROOT%\dist"
 echo.
 echo [OK] Installer: %ROOT%\dist\%SETUP_NAME%
+echo      Copied to the folder opened in File Explorer.
 echo      Copy this file to the remote computer and run it to update the host.
 if not defined AIRHAND_NO_PAUSE pause
 exit /b 0
