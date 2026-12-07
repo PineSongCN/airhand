@@ -1,6 +1,7 @@
 // "我的设备"的列表操作（纯函数）。保存在 config.toml 的 [[device]] 里（见 Rust 端 devices.rs），
 // 每次变化都把整个列表交给 api.saveDevices（见 actions.ts）。
 import type { MouseMode, QualitySettings, ResumeToken, SavedDevice } from "./api";
+import { cleanModifierMap, isDefaultModifierMap, swapCtrlCommandMap, type ModifierMap } from "./modifier-map.ts";
 
 /** 最多保存多少台（与 Rust 端 devices::MAX 相同） */
 export const MAX_DEVICES = 50;
@@ -25,6 +26,8 @@ export function remember(
     quality: QualitySettings | null;
     hostKey?: string | null;
     mouse?: MouseMode | null;
+    modifierMap?: ModifierMap | null;
+    /** 旧的单选项：只有它、没有 modifierMap 时按"互换 Ctrl 和 ⌘"处理 */
     swapCtrlCommand?: boolean;
   },
   now: number,
@@ -39,7 +42,7 @@ export function remember(
     lastUsed: now,
     quality: seen.quality ?? old?.quality ?? null,
     mouse: seen.mouse ?? old?.mouse ?? null,
-    swapCtrlCommand: seen.swapCtrlCommand ?? old?.swapCtrlCommand ?? false,
+    modifierMap: seen.modifierMap ?? old?.modifierMap ?? (seen.swapCtrlCommand ? swapCtrlCommandMap() : null),
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的
     hostKey: seen.hostKey ?? old?.hostKey ?? null,
   };
@@ -50,11 +53,26 @@ export function remember(
 export function patchDevice(
   list: SavedDevice[],
   code: string,
-  patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "swapCtrlCommand">>,
+  patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "modifierMap">>,
 ) {
   if (!list.some((d) => d.code === code)) return list;
   return list.map((d) => (d.code === code ? { ...d, ...patch } : d));
 }
+
+/**
+ * 这台电脑的修饰键映射（默认是老配置里的"互换 Ctrl 和 ⌘"，再没有就是默认映射）。
+ * 读到旧数据（只有 swapCtrlCommand）时也认
+ */
+export function deviceModifierMap(d: {
+  modifierMap?: ModifierMap | null;
+  swapCtrlCommand?: boolean;
+}): ModifierMap {
+  if (d.modifierMap) return cleanModifierMap(d.modifierMap);
+  return d.swapCtrlCommand ? swapCtrlCommandMap() : {};
+}
+
+/** 是不是默认映射（界面上"恢复默认"按钮用） */
+export const hasCustomModifierMap = (d: SavedDevice) => !isDefaultModifierMap(deviceModifierMap(d));
 
 /** 重命名：和对方的设备名一样、或者清空，就是不另起名字 */
 export function renameDevice(list: SavedDevice[], code: string, name: string) {

@@ -14,7 +14,10 @@
 //! ```
 //!
 //! `mouse` 是上次用的鼠标模式（控制台的"桌面" / "游戏"，没有就是"自动"）。
-//! `swap_ctrl_command = true`：操作这台 Mac 时互换 Ctrl 和 Command；默认关闭。
+//! `modifier_map` 是按这台电脑记住的修饰键映射：本机的修饰键（`ctrl` / `alt` / `meta` / `shift`）→
+//! 发给对方的修饰键，没列出的原样发送（见控制台的 `lib/modifier-map.ts`）。旧版本只有一个
+//! `swap_ctrl_command = true`（操作 Mac 时互换 Ctrl 和 Command）：读到它时换成 `{ ctrl = "meta", meta = "ctrl" }`，
+//! 而写的时候两种都写，退回到旧版本也还能用。
 //!
 //! `host_key` 是那台电脑的端到端加密公钥（第一次连上时记下，见 `airhand_link::controller` 的"端到端加密"）：
 //! 之后只认它，对不上就警告。是公钥，不用加密。
@@ -32,6 +35,7 @@ use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use toml_edit::{Datetime, InlineTable, Item, Table, Value};
 use tracing::warn;
 
@@ -72,8 +76,28 @@ pub struct Device {
     /// 上次用的鼠标模式："desktop" / "game"，`None` 是自动（不认识的也当自动，见 [`mouse_mode`]）
     #[serde(default)]
     pub mouse: Option<String>,
+    /// 修饰键映射：本机的修饰键 → 发给对方的（没写的就是原样发送）
     #[serde(default)]
-    pub swap_ctrl_command: bool,
+    pub modifier_map: BTreeMap<String, String>,
+}
+
+/// 旧的"互换 Ctrl 和 ⌘ Command"
+fn swap_ctrl_command() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("ctrl".to_string(), "meta".to_string()),
+        ("meta".to_string(), "ctrl".to_string()),
+    ])
+}
+
+fn is_modifier_kind(k: &str) -> bool {
+    matches!(k, "ctrl" | "alt" | "meta" | "shift")
+}
+
+/// 去掉不认识的、没变的，只留下真的映射
+fn clean_modifier_map(map: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    map.into_iter()
+        .filter(|(from, to)| is_modifier_kind(from) && is_modifier_kind(to) && from != to)
+        .collect()
 }
 
 /// 认识的鼠标模式（自动是默认，不记）
@@ -107,6 +131,7 @@ pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
         d.alias = d.alias.as_deref().map(clip).filter(|a| !a.is_empty());
         d.host_key = d.host_key.as_deref().and_then(host_key);
         d.mouse = d.mouse.as_deref().and_then(mouse_mode).map(Into::into);
+        d.modifier_map = clean_modifier_map(std::mem::take(&mut d.modifier_map));
     }
     list
 }
@@ -176,9 +201,25 @@ fn from_table(t: &Table) -> Option<Device> {
             .and_then(Item::as_str)
             .and_then(mouse_mode)
             .map(Into::into),
-        swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
+        modifier_map: modifier_map_from(t),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
     })
+}
+
+/// 文件里的修饰键映射。新版本写 `modifier_map = { alt = "meta" }`；只有旧版本写的
+/// `swap_ctrl_command = true` 时，换成"互换 Ctrl 和 ⌘"
+fn modifier_map_from(t: &Table) -> BTreeMap<String, String> {
+    if let Some(it) = t.get("modifier_map").and_then(Item::as_table_like) {
+        return clean_modifier_map(
+            it.iter()
+                .filter_map(|(k, v)| Some((k.to_owned(), v.as_str()?.to_owned())))
+                .collect(),
+        );
+    }
+    if t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true) {
+        return swap_ctrl_command();
+    }
+    BTreeMap::new()
 }
 
 fn quality_from(item: &Item) -> Option<QualitySettings> {
@@ -270,8 +311,17 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(m) = d.mouse.as_deref().and_then(mouse_mode) {
         t["mouse"] = toml_edit::value(m);
     }
-    if d.swap_ctrl_command {
-        t["swap_ctrl_command"] = toml_edit::value(true);
+    let map = clean_modifier_map(d.modifier_map.clone());
+    if !map.is_empty() {
+        let mut it = InlineTable::new();
+        for (from, to) in &map {
+            it.insert(from, to.clone().into());
+        }
+        t["modifier_map"] = toml_edit::value(it);
+        // 退回到旧版本（只认这个开关）时也还是原来的行为
+        if map == swap_ctrl_command() {
+            t["swap_ctrl_command"] = toml_edit::value(true);
+        }
     }
     if let Some(r) = &d.resume {
         t["resume"] = toml_edit::value(STANDARD.encode(r));
@@ -367,7 +417,7 @@ mod tests {
                 draw_cursor: false,
             }),
             mouse: Some("game".into()),
-            swap_ctrl_command: true,
+            modifier_map: swap_ctrl_command(),
             host_key: Some("ab".repeat(32)),
         }
     }
@@ -401,12 +451,13 @@ mod tests {
             resume: None,
             quality: None,
             mouse: None,
-            swap_ctrl_command: false,
+            modifier_map: BTreeMap::new(),
             last_used: 0,
             host_key: None,
             ..d.clone()
         };
         let bare_table = to_table(&bare).unwrap();
+        assert!(!bare_table.contains_key("modifier_map"));
         assert!(!bare_table.contains_key("swap_ctrl_command"));
         assert_eq!(from_table(&bare_table), Some(bare));
         assert!(t.to_string().contains("mouse = \"game\""));
@@ -485,5 +536,51 @@ name = "no code"
             ..device("482913", 1)
         };
         assert_eq!(open(broken), None);
+    }
+
+    #[test]
+    fn modifier_map_roundtrip_and_legacy() {
+        // 任意映射都能存进文件、读回来（按种类排序，写的是内联表）
+        let d = Device {
+            modifier_map: BTreeMap::from([
+                ("alt".to_string(), "meta".to_string()),
+                ("meta".to_string(), "alt".to_string()),
+            ]),
+            ..device("482913", 1)
+        };
+        let t = to_table(&d).unwrap();
+        let written: BTreeMap<String, String> = t
+            .get("modifier_map")
+            .and_then(Item::as_table_like)
+            .expect("modifier_map is an inline table")
+            .iter()
+            .filter_map(|(k, v)| Some((k.to_owned(), v.as_str()?.to_owned())))
+            .collect();
+        assert_eq!(written, d.modifier_map);
+        assert_eq!(from_table(&t), Some(d));
+
+        // 旧版本只有一个开关：读出来是"互换 Ctrl 和 ⌘"，同时仍然写给旧版本
+        let doc: toml_edit::DocumentMut = "[[device]]\ncode = \"123456\"\nswap_ctrl_command = true\n"
+            .parse()
+            .unwrap();
+        let old = entries(&doc).remove(0);
+        assert_eq!(old.modifier_map, swap_ctrl_command());
+        let rewritten = to_table(&old).unwrap();
+        assert!(rewritten.contains_key("modifier_map"));
+        assert_eq!(rewritten.get("swap_ctrl_command").and_then(Item::as_bool), Some(true));
+
+        // 不认识的种类、没变的（自己发给自己）都丢掉
+        let doc: toml_edit::DocumentMut =
+            "[[device]]\ncode = \"123456\"\nmodifier_map = { hyper = \"meta\", ctrl = \"ctrl\", alt = \"cmd\" }\n"
+                .parse()
+                .unwrap();
+        assert_eq!(entries(&doc)[0].modifier_map, BTreeMap::new());
+        // 控制台发来的（JSON）也一样收拾干净
+        assert!(normalize(vec![Device {
+            modifier_map: BTreeMap::from([("hyper".to_string(), "meta".to_string())]),
+            ..device("123456", 1)
+        }])[0]
+            .modifier_map
+            .is_empty());
     }
 }

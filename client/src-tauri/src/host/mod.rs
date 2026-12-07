@@ -13,6 +13,8 @@ pub(crate) mod ending;
 pub(crate) mod gamepad;
 pub mod gate;
 mod input;
+#[cfg(windows)]
+pub(crate) use input::code_for;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 pub(crate) mod mic;

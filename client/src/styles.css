@@ -1188,31 +1188,166 @@ kbd {
   margin: 4px 6px;
   background: var(--border);
 }
-.display-menu {
-  width: 340px;
+/* 修饰键映射：一行一个本机的键，右边选发给对方的哪个键 */
+.keys-menu {
+  min-width: 300px;
 }
-/* 显示器菜单的一行：选它 + 右边放到单独窗口里 / 放回来的按钮 */
-.dd-row {
+.keys-menu .dd-title {
+  padding: 6px 11px 0;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.dd-item.modifier {
+  padding-top: 4px;
+  padding-bottom: 4px;
+  cursor: default;
+}
+.dd-select {
+  flex: none;
+  max-width: 170px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-2);
+  background: var(--sunken);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-2) 50%),
+    linear-gradient(135deg, var(--text-2) 50%, transparent 50%);
+  background-position:
+    calc(100% - 14px) calc(50% + 1px),
+    calc(100% - 9px) calc(50% + 1px);
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  padding-right: 26px;
+}
+.dd-select:hover {
+  border-color: var(--text-3);
+}
+.dd-select:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.dd-select option {
+  background: var(--surface);
+  color: var(--text);
+}
+/* 显示器标签（对方有好几个显示器时）：平铺在工具栏左边，点一下换一个 */
+.display-tabs {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 42%;
+  height: 32px;
   display: flex;
   align-items: center;
   gap: 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
 }
-.dd-row > .dd-item {
-  flex: 1;
-  min-width: 0;
+.display-tabs::-webkit-scrollbar {
+  display: none;
 }
-.dd-icon {
+.dtab {
   flex: none;
-  width: 32px;
-  height: 32px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  border-radius: 9px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  white-space: nowrap;
+  transition:
+    background 0.12s,
+    color 0.12s;
+}
+.dtab:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.dtab.active {
+  background: var(--press);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--border-2);
+}
+/* 这一路画面在单独的窗口里：标签带一圈虚线感的描边，点它是切到那个窗口 */
+.dtab.popped {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.dtab-main {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 11px;
+  border-radius: inherit;
+}
+.dtab-main svg {
+  flex-shrink: 0;
+  color: var(--text-3);
+}
+.dtab:hover .dtab-main svg,
+.dtab.active .dtab-main svg {
+  color: var(--text);
+}
+.dtab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 窄了以后代替名字的数字（见文件末尾的 @container） */
+.dtab-num {
+  display: none;
+  font-variant-numeric: tabular-nums;
+}
+/* 主显示器：名字后面一个小点（详细信息在提示里） */
+.dtab-primary {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--primary);
+}
+/* 放到单独的窗口里 / 放回主窗口：平时淡出，鼠标移上去或者这个标签是当前的才出现 */
+.dtab-act {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin: 0 3px 0 -3px;
   display: grid;
   place-items: center;
-  border-radius: var(--r);
-  color: var(--text-2);
+  border-radius: 6px;
+  color: var(--text-3);
+  opacity: 0;
+  transition:
+    opacity 0.1s,
+    background 0.1s,
+    color 0.1s;
 }
-.dd-icon:hover {
+.dtab:hover .dtab-act,
+.dtab:focus-within .dtab-act,
+.dtab.popped .dtab-act {
+  opacity: 1;
+}
+.dtab-act:hover {
+  background: var(--press);
   color: var(--text);
-  background: var(--hover);
+}
+/* 工具栏窄了：名字换成号（提示里还有全名），等宽的标签窄一半 */
+@container (max-width: 860px) {
+  .dtab-label {
+    display: none;
+  }
+  .dtab-num {
+    display: inline;
+  }
+  .dtab-main {
+    padding: 0 8px;
+  }
 }
 .dd-main {
   min-width: 0;
@@ -2292,6 +2427,8 @@ label.row-title {
   border-bottom: 1px solid var(--border);
   position: relative;
   z-index: 5;
+  /* 显示器标签按工具栏自己的宽度收放（见下面的 @container），不是按窗口 */
+  container-type: inline-size;
 }
 /* 像地址栏：连的是哪台、现在怎么样 */
 .addr {

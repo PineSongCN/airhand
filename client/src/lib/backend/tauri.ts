@@ -9,6 +9,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   Backend,
   HostState,
+  KeyGrab,
+  KeyGrabChange,
+  KeyGrabKey,
   LocalHost,
   PopoutFrames,
   SavedDevice,
@@ -21,6 +24,9 @@ import type {
 import { ConsoleLink } from "../console";
 import type { Lang } from "../i18n";
 import type { ThemePref } from "../theme";
+
+/** 这台电脑是不是 Windows（键盘钩子只有 Windows 有）。不从 platform.ts 拿：那里引用了 api，会和这里绕成环 */
+const WINDOWS = typeof navigator !== "undefined" && /Win/.test(navigator.platform || navigator.userAgent);
 
 /** 把异步注册的监听变成同步返回的取消函数 */
 function unlistenLater(p: Promise<UnlistenFn>): () => void {
@@ -56,8 +62,7 @@ const popoutFrames: PopoutFrames = {
   close: (label) => invoke<void>("popout_close", { label }),
 };
 
-/** 自动更新（见 src-tauri/src/update/）：状态由 Rust 维护，托盘菜单里的操作也会发 update-changed */
-const updates: Updates = {
+/** 自动更新（见 src-tauri/src/update/）：状态由 Rust 维护，托盘菜单里的操作也会发 update-changed */const updates: Updates = {
   status: () => invoke<UpdateStatus>("update_status"),
   onChanged: (cb) => unlistenLater(listen<UpdateStatus>("update-changed", (e) => cb(e.payload))),
   check: () => invoke<void>("update_check"),
@@ -80,6 +85,18 @@ const host: LocalHost = {
   run: (action) => invoke<void>("app_action", { action }),
 };
 
+/**
+ * 本机键盘钩子（见 src-tauri/src/keygrab.rs）：远程画面有焦点时把本机的键整个交给远端，
+ * 非全屏也能发 Win、Alt+Tab 这些系统快捷键。只有 Windows 有
+ */
+const keyGrab: KeyGrab | undefined = WINDOWS
+  ? {
+      set: (owner, on) => invoke<void>("grab_keys", { owner, on }),
+      onKey: (cb) => unlistenLater(listen<KeyGrabKey>("keygrab-key", (e) => cb(e.payload))),
+      onChanged: (cb) => unlistenLater(listen<KeyGrabChange>("keygrab-changed", (e) => cb(e.payload))),
+    }
+  : undefined;
+
 class DesktopConsole extends ConsoleLink implements Backend {
   readonly kind = "desktop" as const;
   readonly frame = windowFrame();
@@ -87,6 +104,7 @@ class DesktopConsole extends ConsoleLink implements Backend {
   readonly updates = updates;
   readonly serverSettings = serverSettings;
   readonly host = host;
+  readonly keyGrab = keyGrab;
 
   constructor() {
     super(() => invoke<string>("console_url"));

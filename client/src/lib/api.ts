@@ -16,6 +16,7 @@ import { webBackend } from "./backend/web";
 import type { MediaView, ViewOutput } from "./console";
 import type { LocalFiles } from "./files";
 import type { Lang } from "./i18n";
+import type { ModifierMap } from "./modifier-map";
 import type { ThemePref } from "./theme";
 
 export type Codec = "h264" | "h265" | "av1";
@@ -312,7 +313,15 @@ export interface SavedDevice {
   quality: QualitySettings | null;
   /** 上次用的鼠标模式；没有（自动、之前的版本、网页版刚记下的）就是自动 */
   mouse?: MouseMode | null;
-  /** 操作这台 Mac 时互换物理 Ctrl 和 Command 键，默认关闭 */
+  /**
+   * 操作这台电脑时本机修饰键的映射（Ctrl / Alt / ⌘ / Shift，见 lib/modifier-map.ts）；
+   * 没有就是默认（每个键都发成它自己）。旧配置里的 `swapCtrlCommand` 由 Rust 端读出来时换成了这里
+   */
+  modifierMap?: ModifierMap | null;
+  /**
+   * 旧版本的"互换 Ctrl 和 ⌘ Command"：只有读旧配置时才会出现（见 devices.ts 的 deviceModifierMap），
+   * 新保存的一律写 modifierMap
+   */
   swapCtrlCommand?: boolean;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
   hostKey: string | null;
@@ -590,6 +599,37 @@ export interface PopoutFrames {
   close(label: string): Promise<void>;
 }
 
+/**
+ * 本机键盘钩子（只有 Windows 桌面版有，见 src-tauri/src/keygrab.rs）。
+ *
+ * 远程画面有焦点时把本机键盘整个交给远端：Win、Alt+Tab 这些系统快捷键在本机就被钩子拦下，
+ * 不再触发本机的开始菜单、切换窗口，和全屏时的 Keyboard Lock 一样（但不需要全屏）。
+ */
+export interface KeyGrab {
+  /**
+   * 打开 / 关上接管。`owner` 是画面自己的名字（见 input.ts）：同一时间只有一个画面拿着开关，
+   * 别的画面晚到的"关上"不会把它关掉
+   */
+  set(owner: string, on: boolean): Promise<void>;
+  /** 钩子拦下的按键（开关打开时本机的键到不了网页） */
+  onKey(cb: (e: KeyGrabKey) => void): () => void;
+  /** 开关变了：窗口切到后台、长按 Esc、被别的画面拿走了（`owner` 是现在拿着它的画面） */
+  onChanged(cb: (e: KeyGrabChange) => void): () => void;
+}
+
+/** 钩子转来的一个按键，`code` 和 `KeyboardEvent.code` 一样 */
+export interface KeyGrabKey {
+  /** 拿着开关的画面 */
+  owner: string;
+  code: string;
+  down: boolean;
+}
+
+export interface KeyGrabChange {
+  enabled: boolean;
+  owner: string | null;
+}
+
 /** 控制台与控制端服务之间的通道。会话的部分两种运行方式共用（console.ts 的 ConsoleLink） */
 export interface Backend {
   /** desktop = 桌面版（Tauri 窗口）；web = 网页版（浏览器） */
@@ -637,6 +677,8 @@ export interface Backend {
    * （网页全屏不会让 WebView2 的窗口变大，window.close 在 macOS、Linux 上关不掉窗口）；网页版没有，用浏览器自己的
    */
   readonly popouts?: PopoutFrames;
+  /** 本机键盘钩子（只有 Windows 桌面版；网页版、macOS、Linux 没有） */
+  readonly keyGrab?: KeyGrab;
   /** 我的设备（桌面版：config.toml 里的）。返回 null 表示不能保存（网页版：只在本页面的内存里） */
   loadDevices(): Promise<SavedDevice[] | null>;
   /** 保存整个列表 */

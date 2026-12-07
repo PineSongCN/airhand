@@ -78,6 +78,7 @@ The output is under `client/src-tauri/target/release/`:
 - The gamepad driver usbip-win2 (see [Gamepads](usage.md#gamepads)) goes into the installer as its own installer (about 25 MB), which isn't in the repository: before bundling, `tauri build` runs `client/scripts/fetch-usbip-win2.mjs` (`beforeBundleCommand` in `tauri.windows.conf.json`), which downloads the pinned release into `client/src-tauri/windows/usbip/` and checks its SHA-256 (only once; later builds reuse it). If the download fails, CI fails, while a local build only warns and produces an installer without usbip-win2 (which then doesn't offer it). The `README.md` there explains how to update it
 - `npm run tauri build -- --no-bundle` only builds `airhand.exe`, but a release build refuses to run until installed
 - The C runtime is statically linked, so the VC++ redistributable isn't needed
+- Builds made with a MinGW (GNU) toolchain also need `libstdc++_64-6.dll` and `libgcc_s_seh_64-1.dll` next to `airhand.exe` (the C++ comes from OpenH264). They live in `client/src-tauri/windows/mingw/` and are installed into the install directory by `resources` in `tauri.windows.conf.json` — don't delete them. After switching toolchains, copy them again from the one you build with (`objdump -p airhand.exe | grep "DLL Name"` shows what is needed)
 - Media Foundation is delay-loaded, so Windows N editions (without the Media Feature Pack) still run and use software encoding
 
 ### macOS notes

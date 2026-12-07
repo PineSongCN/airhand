@@ -181,7 +181,7 @@ export function rememberSession(s: RemoteSession) {
     quality: s.settings,
     hostKey: s.hostKey,
     mouse: s.mouseMode,
-    swapCtrlCommand: s.swapCtrlCommand,
+    modifierMap: s.modifierMap,
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
 }
@@ -206,7 +206,7 @@ function rememberQuality(s: RemoteSession) {
 
 /** 输入偏好按设备记住（只更新已经记下的） */
 function rememberInputSettings(s: RemoteSession) {
-  setDevices(devices.patchDevice(store.get().devices, s.code, { mouse: s.mouseMode, swapCtrlCommand: s.swapCtrlCommand }));
+  setDevices(devices.patchDevice(store.get().devices, s.code, { mouse: s.mouseMode, modifierMap: s.modifierMap }));
 }
 
 export const renameDevice = (code: string, name: string) =>
@@ -267,7 +267,9 @@ export async function quitApp() {
 
 // ── 全屏 ──
 
-// Keyboard Lock API：全屏时捕获 Win、Alt+Tab 等系统快捷键并发送给远端
+// Keyboard Lock API：全屏时捕获 Win、Alt+Tab 等系统快捷键并发送给远端。
+// 窗口模式下网页拦不住这些键（到网页之前就被系统处理了）：Windows 桌面版改用系统级键盘钩子，
+// 不用全屏也能发（见 src-tauri/src/keygrab.rs 和 input.ts 的 setGrab）；网页版、macOS 只有这里这个办法
 type KeyboardLock = { lock?: (codes?: string[]) => Promise<void>; unlock?: () => void };
 const keyboardApi = () => (navigator as Navigator & { keyboard?: KeyboardLock }).keyboard;
 

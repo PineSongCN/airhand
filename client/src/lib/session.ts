@@ -61,6 +61,14 @@ import { renderPlan, type Area, type EnhanceLevel } from "./enhance";
 import { hitTest, layoutTiles, placeDisplays, type Rect } from "./screens";
 import { Popout } from "./popout";
 import { ViewScroll } from "./scroll-style";
+import { deviceModifierMap } from "./devices.ts";
+import {
+  defaultModifierMap,
+  sameModifierMap,
+  setModifierKind,
+  type ModifierKind,
+  type ModifierMap,
+} from "./modifier-map.ts";
 
 /** waiting = 对方掉线了，等它重新上线（服务器会通知，见 hostOnline） */
 export type SessionState = "connecting" | "live" | "reconnecting" | "waiting" | "closed";
@@ -198,8 +206,8 @@ export class RemoteSession implements GamepadTarget {
   onConnected: ((s: RemoteSession) => void) | null = null;
   /** 画质设置变了：记进我的设备，下次用同样的画质连 */
   onSettingsChange: ((s: RemoteSession) => void) | null = null;
-  /** 按设备记住的偏好，只在对方报告 mac 平台时用于输入 */
-  swapCtrlCommand = false;
+  /** 按设备记住的偏好：本机修饰键发成对方的哪个键（见 modifier-map.ts） */
+  modifierMap: ModifierMap = {};
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
 
   /** 变化计数，供 React useSyncExternalStore 使用 */
@@ -305,7 +313,7 @@ export class RemoteSession implements GamepadTarget {
   constructor(
     code: string,
     settings: QualitySettings,
-    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand">,
+    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "modifierMap" | "swapCtrlCommand">,
     pairing?: string | null,
   ) {
     this.code = code;
@@ -340,7 +348,8 @@ export class RemoteSession implements GamepadTarget {
       },
     });
     this.input = this.newInput(this.screen, (x, y) => this.locate(x, y));
-    this.swapCtrlCommand = saved?.swapCtrlCommand ?? false;
+    // 这台电脑上次用的修饰键映射（见 modifier-map.ts）。旧配置里只有"互换 Ctrl 和 ⌘"这一个开关
+    this.modifierMap = deviceModifierMap(saved ?? {});
     // 这台电脑上次用的鼠标模式（不算换：不用告诉谁）。之后用户换了（菜单、快捷键）：告诉对方画不画光标、记下来
     this.input.setMode(saved?.mouse ?? "auto", false);
     this.audio.onClock = (hostUs, localMs, appliedMs) => this.view.audioClock(hostUs, localMs, appliedMs);
@@ -364,13 +373,15 @@ export class RemoteSession implements GamepadTarget {
         if (this.sid !== null) this.command({ cmd: "input", sid: this.sid, events });
       },
       locate,
+      // 桌面版 Windows：本机键盘钩子，非全屏也能把 Win、Alt+Tab 发给对方（见 input.ts 的 setGrab）
+      api.keyGrab,
     );
     // 鼠标切换了绝对 / 相对、锁定了 / 解除了：本机指针显示与否、工具栏的状态跟着变
     input.onModeChange = () => {
       this.applyCursor();
       this.emit();
     };
-    input.shouldSwapCtrlCommand = () => this.hostPlatform === "mac" && this.swapCtrlCommand;
+    input.modifierMap = () => this.modifierMap;
     // 让对方"释放所有按键"时它也把手柄放回了原位：之后重新发一遍手柄现在的样子（按着不动的也得告诉它）
     input.onReleaseAll = () => {
       if (this.gamepadClaimed) gamepads.resync(this);
@@ -1701,9 +1712,22 @@ export class RemoteSession implements GamepadTarget {
     if (piece) this.enqueue([{ type: "text", text: piece }], true);
   }
 
-  setSwapCtrlCommand(enabled: boolean) {
-    if (this.hostPlatform !== "mac" || this.swapCtrlCommand === enabled) return;
-    this.swapCtrlCommand = enabled;
+  /**
+   * 改一个修饰键：按本机的 `kind` 时，发给对方的是 `target`（见 modifier-map.ts）。
+   * 撞上另一行时两行交换，始终保持一一对应；按设备记住（下次连这台电脑自动恢复）
+   */
+  setModifierKind(kind: ModifierKind, target: ModifierKind) {
+    const next = setModifierKind(this.modifierMap, kind, target);
+    if (sameModifierMap(next, this.modifierMap)) return;
+    this.modifierMap = next;
+    this.onInputSettingsChange?.(this);
+    this.emit();
+  }
+
+  /** 恢复默认：每个修饰键都发成它自己 */
+  resetModifierMap() {
+    if (sameModifierMap(this.modifierMap, defaultModifierMap())) return;
+    this.modifierMap = defaultModifierMap();
     this.onInputSettingsChange?.(this);
     this.emit();
   }

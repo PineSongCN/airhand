@@ -9,6 +9,19 @@ fn main() {
         println!("cargo:rustc-link-arg=/IGNORE:4199");
         println!("cargo:rustc-link-lib=delayimp");
     }
+    if target.contains("windows-gnu") {
+        // MinGW 构建出来的 airhand.exe 动态依赖 libstdc++_64-6.dll 和 libgcc_s_seh_64-1.dll
+        //（C++ 代码来自 openh264）。装到没有编译环境的机器上，这两个 DLL 必须待在 exe 旁边，
+        // 见 tauri.windows.conf.json 的 bundle.resources 与 src-tauri/windows/mingw/。
+        // 这里只检查它们还在，避免换工具链后忘了同步。
+        let dir = std::path::Path::new("windows/mingw");
+        for dll in ["libstdc++_64-6.dll", "libgcc_s_seh_64-1.dll"] {
+            if !dir.join(dll).is_file() {
+                println!("cargo:warning=windows/mingw/{dll} 不存在：安装后 airhand.exe 会因为找不到这个 DLL 起不来");
+            }
+        }
+        shared_libgcc();
+    }
     let mic = "src/host/mic";
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
@@ -100,4 +113,70 @@ fn awdl_helper() {
         .status()
         .expect("run the C compiler for the AWDL helper");
     assert!(status.success(), "compiling {src} failed");
+}
+
+/// 让 exe 和 libstdc++ 共用**同一份**异常展开实现（libgcc_s.dll），不要各带一份。
+///
+/// rustc 给 windows-gnu 目标固定传 `-lgcc_eh`，把 libgcc 的展开实现静态链进 exe；而
+/// libstdc++_64-6.dll 另有一份在 libgcc_s.dll 里。两份展开表同时存在时，DLL 一加载就
+/// 踩到 0xC0000005（安装器里的表现是「无法安装 Airhand 系统服务 (-1073741819)」）。
+///
+/// 做法：把 libgcc_s 的导入库改名叫 libgcc_eh.a 放进一个目录，排在链接器搜索路径最前面，
+/// 这样 `-lgcc_eh` 命中的是「导入 libgcc_s.dll」而不是静态实现 —— 效果等同 gcc 的
+/// `-shared-libgcc`（rustc 没给这个开关留位置，只能这么绕）。
+fn shared_libgcc() {
+    use std::path::{Path, PathBuf};
+
+    let Ok(out_dir) = std::env::var("OUT_DIR") else {
+        return;
+    };
+
+    // 问编译器要库的位置（不同发行版目录、文件名都不一样，别写死）
+    let find = |name: &str| -> Option<String> {
+        cc::Build::new()
+            .get_compiler()
+            .to_command()
+            .args([format!("-print-file-name={name}")])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            // 找不到时 gcc 原样回显文件名
+            .filter(|p| p.len() > name.len() && Path::new(p).is_file())
+    };
+
+    let Some(import_lib) = find("libgcc_s.a") else {
+        println!("cargo:warning=找不到 libgcc_s 的导入库，exe 里会同时有两份异常展开实现");
+        return;
+    };
+
+    let dir = PathBuf::from(out_dir).join("gcc-shared");
+    let dest = dir.join("libgcc_eh.a");
+    let same = std::fs::metadata(&import_lib).ok().map(|m| m.len())
+        == std::fs::metadata(&dest).ok().map(|m| m.len());
+    if !same {
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::create_dir_all(&dir).is_err() || std::fs::copy(&import_lib, &dest).is_err() {
+            println!("cargo:warning=复制 {import_lib} 到 {} 失败", dest.display());
+            return;
+        }
+    }
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    println!("cargo:rerun-if-changed={import_lib}");
+
+    // 静态 libgcc_eh 顺带提供过 __*_chk 与 __stack_chk_fail（-fstack-protector / 带 _FORTIFY
+    // 编的 C 代码要用）。__stack_chk_fail 由 src/main.rs 自己给，这样 libssp.a 里的 ssp.o
+    // （它要牵连 crypt32）不会被拉进来，只会拉进 memset-chk.o 这些
+    if let Some(ssp) = find("libssp.a") {
+        if let Some(parent) = Path::new(&ssp).parent() {
+            println!("cargo:rustc-link-search=native={}", parent.display());
+        }
+        // 写在命令行末尾，保证排在依赖它的静态库之后
+        println!("cargo:rustc-link-arg=-l:libssp.a");
+        // src/main.rs 里的两个实现要显式「当作被引用」，否则 --gc-sections 会把它们删掉，
+        // libssp.a 又会去拉 ssp.o
+        println!("cargo:rustc-link-arg=-Wl,--undefined=__stack_chk_fail");
+        println!("cargo:rustc-link-arg=-Wl,--undefined=__chk_fail");
+        println!("cargo:rustc-link-arg=-Wl,--undefined=__stack_chk_guard");
+    }
 }

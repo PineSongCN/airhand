@@ -4,8 +4,10 @@ import { test } from "node:test";
 import type { SavedDevice } from "../src/lib/api.ts";
 import {
   MAX_DEVICES,
+  deviceModifierMap,
   deviceTitle,
   forgetDevice,
+  hasCustomModifierMap,
   matchDevice,
   patchDevice,
   relativeTime,
@@ -48,13 +50,36 @@ test("鼠标模式按设备记住：连上时记下、换了就更新，这次�
   assert.equal(patchDevice(list, "111111", { mouse: "game" }), list);
 });
 
-test("Ctrl / Command 互换只记在选中的设备，重连保留，也能关掉", () => {
+test("修饰键映射按设备记住：重连保留、改了更新、恢复默认会清掉", () => {
   let list = remember([], seen("482913"), 1);
   list = remember(list, seen("731205"), 2);
-  list = patchDevice(list, "482913", { swapCtrlCommand: true });
+  const altToMeta = { alt: "meta" as const, meta: "alt" as const };
+  list = patchDevice(list, "482913", { modifierMap: altToMeta });
   list = remember(list, seen("482913"), 3);
-  assert.deepEqual(list.map(d => [d.code, d.swapCtrlCommand]), [["482913", true], ["731205", false]]);
-  assert.equal(remember(list, { ...seen("482913"), swapCtrlCommand: false }, 4)[0].swapCtrlCommand, false);
+  assert.deepEqual(list.map((d) => [d.code, d.modifierMap]), [
+    ["482913", altToMeta],
+    ["731205", null],
+  ]);
+  // 没有映射的设备默认还是默认
+  assert.deepEqual(deviceModifierMap(list[1]), {});
+  assert.equal(hasCustomModifierMap(list[1]), false);
+  assert.equal(hasCustomModifierMap(list[0]), true);
+  // 恢复默认：存空映射
+  list = patchDevice(list, "482913", { modifierMap: {} });
+  assert.deepEqual(list[0].modifierMap, {});
+  assert.equal(hasCustomModifierMap(list[0]), false);
+});
+
+test("旧配置里的 swapCtrlCommand 读出来就是互换 Ctrl 和 ⌘", () => {
+  const old: SavedDevice = { ...remember([], seen("482913"), 1)[0], swapCtrlCommand: true };
+  assert.deepEqual(deviceModifierMap(old), { ctrl: "meta", meta: "ctrl" });
+  // 新的字段优先
+  assert.deepEqual(deviceModifierMap({ ...old, modifierMap: { alt: "meta" } }), { alt: "meta" });
+  // 连上时只带了旧字段也认
+  assert.deepEqual(remember([], { ...seen("482913"), swapCtrlCommand: true }, 1)[0].modifierMap, {
+    ctrl: "meta",
+    meta: "ctrl",
+  });
 });
 
 test("自己起的名字：重连后保留；改回对方的名字或清空就是不另起名字", () => {

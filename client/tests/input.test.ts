@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { RemoteInput, isLockShortcut, physicalCode } from "../src/lib/input.ts";
+import { swapCtrlCommandMap } from "../src/lib/modifier-map.ts";
 
 /** 记下注册的事件处理函数，测试里直接调用 */
 function fakeCanvas() {
@@ -34,7 +35,7 @@ function fakeLockDocument(canvas: any) {
   return () => { delete (globalThis as any).document; };
 }
 
-test("Ctrl / Command 按左右互换，开关不改变按住的组合或菜单发出的按键", async () => {
+test("Ctrl / Command 按左右互换，改映射不改变已按住的组合，菜单发出的按键也不再映射", async () => {
   const { canvas, fire } = fakeCanvas();
   const sent: string[] = [];
   const input = new RemoteInput(canvas, () => true, events => {
@@ -42,7 +43,7 @@ test("Ctrl / Command 按左右互换，开关不改变按住的组合或菜单�
   });
   input.interactive = true;
   let swap = false;
-  input.shouldSwapCtrlCommand = () => swap;
+  input.modifierMap = () => (swap ? swapCtrlCommandMap() : {});
   const down = (code: string, repeat = false) => fire("keydown", { code, repeat });
   const up = (code: string) => fire("keyup", { code });
   down("ControlLeft");
@@ -64,6 +65,26 @@ test("Ctrl / Command 按左右互换，开关不改变按住的组合或菜单�
   input.dispose();
 });
 
+test("映射之后粘贴键的按下和松开一致（Ctrl 映射成 ⌘ 时是 ⌘V，不是 CtrlV）", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const sent: string[] = [];
+  const input = new RemoteInput(canvas, () => true, events => {
+    for (const e of events) if (e.type === "key") sent.push(`${e.code}${e.down ? "+" : "-"}`);
+  });
+  input.interactive = true;
+  input.onPaste = () => {};
+  input.modifierMap = () => ({ ctrl: "meta" });
+  fire("keydown", { code: "ControlLeft" });
+  // 粘贴键的按下要等 paste 事件（放到下一轮），松开照常
+  fire("keydown", { code: "KeyV", ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 1));
+  fire("keyup", { code: "KeyV" });
+  fire("keyup", { code: "ControlLeft" });
+  await Promise.resolve();
+  assert.deepEqual(sent, ["MetaLeft+", "KeyV+", "KeyV-", "MetaLeft-"]);
+  input.dispose();
+});
+
 test("Mac 控制端按本地 Command 清理漏报的 keyup，不跟随远端映射", async (t) => {
   t.mock.getter(globalThis, "navigator", () => ({ platform: "MacIntel" } as Navigator));
   // IS_MAC 在模块加载时判断；用独立的模块实例模拟 Mac 控制端。
@@ -75,7 +96,7 @@ test("Mac 控制端按本地 Command 清理漏报的 keyup，不跟随远端映�
     for (const e of events) if (e.type === "key" && !e.down) sent.push(e.code);
   });
   input.interactive = true;
-  input.shouldSwapCtrlCommand = () => true;
+  input.modifierMap = () => swapCtrlCommandMap();
   fire("keydown", { code: "ControlLeft" }); fire("keydown", { code: "KeyC" });
   fire("keyup", { code: "ControlLeft" });
   await Promise.resolve();
@@ -505,5 +526,79 @@ test("长按 Esc 也能放开自动锁定（被控端光标隐藏着），点一
 
   fire("pointerdown", click);
   assert.equal(input.locked, true);
+  input.dispose();
+});
+
+test("本机键盘被钩子接管（Windows 桌面版）：指针移进画面才接管，系统快捷键和别的键走同一条路，离开时松开", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const sent: string[] = [];
+  const calls: [string, boolean][] = [];
+  let keyCb: ((e: { owner: string; code: string; down: boolean }) => void) | null = null;
+  let changedCb: ((e: { enabled: boolean; owner: string | null }) => void) | null = null;
+  const grab = {
+    set(owner: string, on: boolean) {
+      calls.push([owner, on]);
+      return Promise.resolve();
+    },
+    onKey(cb: typeof keyCb) {
+      keyCb = cb;
+      return () => {};
+    },
+    onChanged(cb: typeof changedCb) {
+      changedCb = cb;
+      return () => {};
+    },
+  };
+  const input = new RemoteInput(canvas, () => true, events => {
+    for (const e of events) if (e.type === "key") sent.push(`${e.code}${e.down ? "+" : "-"}`);
+  }, undefined, grab);
+  input.interactive = true;
+  // 还没进画面：本机自己处理按键
+  assert.deepEqual(calls, []);
+
+  fire("pointerenter", {});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1], true);
+  const owner = calls[0][0];
+
+  // 钩子转来的按键：Win+R 这种系统快捷键照样发给对方（本机收不到）
+  keyCb!({ owner, code: "MetaLeft", down: true });
+  keyCb!({ owner, code: "KeyR", down: true });
+  keyCb!({ owner, code: "KeyR", down: false });
+  keyCb!({ owner, code: "MetaLeft", down: false });
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), ["MetaLeft+", "KeyR+", "KeyR-", "MetaLeft-"]);
+
+  // 弹出窗口的画面转来的按键不归这里
+  keyCb!({ owner: "popout-screen", code: "KeyA", down: true });
+  await Promise.resolve();
+  assert.deepEqual(sent, []);
+
+  // 指针离开画面：开关关上，还按在对方那里的键松开（本机之后的松开不会再发出去）
+  keyCb!({ owner, code: "ShiftLeft", down: true });
+  fire("pointerleave", {});
+  await Promise.resolve();
+  assert.deepEqual(calls[1], [owner, false]);
+  assert.deepEqual(sent.splice(0), ["ShiftLeft+", "ShiftLeft-"]);
+
+  // 窗口切到后台（Rust 侧自己关掉）：同样把键松开
+  fire("pointerenter", {});
+  const again = calls[calls.length - 1][0];
+  keyCb!({ owner: again, code: "ControlLeft", down: true });
+  await Promise.resolve();
+  sent.splice(0);
+  changedCb!({ enabled: false, owner: null });
+  await Promise.resolve();
+  assert.deepEqual(sent, ["ControlLeft-"]);
+
+  // 被别的画面拿走开关：也松开
+  fire("pointerenter", {});
+  const third = calls[calls.length - 1][0];
+  keyCb!({ owner: third, code: "AltLeft", down: true });
+  await Promise.resolve();
+  sent.splice(0);
+  changedCb!({ enabled: true, owner: "popout-screen" });
+  await Promise.resolve();
+  assert.deepEqual(sent, ["AltLeft-"]);
   input.dispose();
 });

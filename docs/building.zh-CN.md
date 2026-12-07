@@ -78,6 +78,7 @@ npm run tauri build
 - 手柄驱动 usbip-win2（见[手柄](usage.zh-CN.md#手柄)）是把它自己的安装程序（约 25 MB）打进安装包，不放在仓库里：打包之前 `tauri build` 会运行 `client/scripts/fetch-usbip-win2.mjs`（`tauri.windows.conf.json` 的 `beforeBundleCommand`），把固定版本下载到 `client/src-tauri/windows/usbip/`、核对 SHA-256（只下一次，之后的构建接着用）。下载不了时 CI 报错；本机构建只警告，打出来的安装包不带 usbip-win2（安装时也就不问）。更新方法见那里的 `README.md`
 - `npm run tauri build -- --no-bundle` 只生成 `airhand.exe`，但发布版没有安装时不能运行
 - C 运行时是静态链接的，不需要装 VC++ 运行库
+- 用 MinGW（GNU）工具链构建的版本还需要安装目录里有 `libstdc++_64-6.dll` 和 `libgcc_s_seh_64-1.dll`（C++ 代码来自 OpenH264）。这两个 DLL 放在 `client/src-tauri/windows/mingw/`，由 `tauri.windows.conf.json` 的 `resources` 装进安装目录，不要删；换工具链之后要按新工具链重新拷一份（`objdump -p airhand.exe | grep "DLL Name"` 能看到实际依赖）
 - Media Foundation 是延迟加载的，Windows N 版（没装媒体功能包）也能运行，会改用软件编码
 
 ### macOS 说明
