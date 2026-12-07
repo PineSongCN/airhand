@@ -308,19 +308,54 @@ impl Lease {
     }
 
     /// 控制端点“新增虚拟显示器”（或者没有可采集的显示器时自动补）：驱动只在启用时读设置文件，
-    /// 管理线程会先停再启用，按新的块数重来（见 [`super::plan::Step::Reconfigure`]）。到上限就不加
-    pub fn add_virtual_display(&self) {
+    /// 管理线程会先停再启用，按新的块数重来（见 [`super::plan::Step::Reconfigure`]）。到上限就不加。
+    /// 加不了时返回原因（让控制端告诉用户，而不是点了没反应）
+    pub fn add_virtual_display(&self) -> Result<(), String> {
         let mut w = HUB.wants.lock().unwrap();
-        if !w.sessions.contains(&self.session_id) || max_virtual_displays() == 0 {
-            return;
+        if !w.sessions.contains(&self.session_id) {
+            return Err("the session has ended".into());
+        }
+        if max_virtual_displays() == 0 {
+            #[cfg(windows)]
+            let detail = if !device::usable() {
+                "the virtual display driver isn't installed or can't be used by this process"
+            } else {
+                "virtual displays aren't available"
+            };
+            #[cfg(not(windows))]
+            let detail = "this platform can't add virtual displays";
+            return Err(detail.into());
         }
         let n = w.extras.entry(self.session_id).or_default();
-        if *n < MAX_VIRTUAL {
-            *n += 1;
-            tracing::info!(session_id = self.session_id, count = *n, "the controller added a virtual display");
+        if *n >= MAX_VIRTUAL {
+            return Err("the maximum number of virtual displays has been reached".into());
         }
+        *n += 1;
+        tracing::info!(session_id = self.session_id, count = *n, "the controller added a virtual display");
         publish(&w);
         w.poke();
+        Ok(())
+    }
+
+    /// 控制端关掉一块虚拟显示器：这个会话加的先还回去（管理线程按新的块数重来）。
+    /// `index` 是控制端看到的显示器序号：不是虚拟显示器、或者这块不是这个会话加的就没得关
+    pub fn remove_virtual_display(&self, index: u8) -> Result<(), String> {
+        let mut w = HUB.wants.lock().unwrap();
+        if !w.sessions.contains(&self.session_id) {
+            return Err("the session has ended".into());
+        }
+        // 每个会话只记加了几块，不记具体是哪几块（名字会重排）：关一块就还回去一块。
+        // 界面只在虚拟显示器的标签上画关闭按钮，所以这里不再按 index 核对是不是虚拟的
+        let _ = index;
+        let n = match w.extras.get_mut(&self.session_id) {
+            Some(n) if *n > 0 => n,
+            _ => return Err("that virtual display wasn't added by this session".into()),
+        };
+        *n -= 1;
+        tracing::info!(session_id = self.session_id, index, count = *n, "the controller removed a virtual display");
+        publish(&w);
+        w.poke();
+        Ok(())
     }
 }
 

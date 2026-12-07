@@ -27,6 +27,7 @@ import { store, useSession, useSessionTitle, useStore, type Session } from "../l
 import {
   IconChevron,
   IconClipboard,
+  IconClose,
   IconController,
   IconCpu,
   IconExpand,
@@ -272,9 +273,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
     <div className={`session-view ${immersive ? "immersive" : ""}`}>
       {immersive && <div className="hot-edge" />}
       <header ref={toolbarRef} className={`toolbar ${revealed ? "revealed" : ""}`}>
-        {/* 对方有好几个显示器时：左边平铺成标签，点哪个看哪个（放到单独的窗口里的也在这里，点它切过去） */}
-        {s.displays.length > 1 && <DisplayTabs s={s} onToast={setToast} />}
-        {/* 新增虚拟显示器：显示器标签右边常驻（没显示器、显示器关了时也会自动补） */}
+        {/* 显示器标签常显：左边平铺，点哪个看哪个（放到单独的窗口里的也在这里，点它切过去） */}
+        <DisplayTabs s={s} onToast={setToast} />
+        {/* 新增虚拟显示器：显示器标签右边的加号按钮，常显（没显示器、显示器关了时也会自动补） */}
         <button
           className={`display-add ${s.addingVirtualDisplay ? "busy" : ""}`}
           type="button"
@@ -283,8 +284,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
           disabled={s.addingVirtualDisplay}
           onClick={() => s.addVirtualDisplay()}
         >
-          <IconPlus size={14} />
-          <span>{t("session.addVirtualDisplayShort")}</span>
+          <IconPlus size={16} />
         </button>
         {/* 像浏览器的地址栏：连的是哪台、现在怎么样 */}
         <div className="addr">
@@ -886,6 +886,17 @@ function DisplayTabs({ s, onToast }: { s: RemoteSession; onToast: (msg: string) 
               <span className="dtab-num">{d.index + 1}</span>
               {d.primary && <span className="dtab-primary" aria-hidden="true" />}
             </button>
+            {d.virtual && (
+              <button
+                className="dtab-act dtab-close"
+                title={t("session.removeVirtualDisplay")}
+                aria-label={t("session.removeVirtualDisplay")}
+                disabled={s.removingVirtualDisplay}
+                onClick={() => s.removeVirtualDisplay(d.index)}
+              >
+                <IconClose size={14} />
+              </button>
+            )}
             {(popped || canPop) && (
               <button
                 className="dtab-act"

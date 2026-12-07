@@ -305,6 +305,7 @@ export default {
   "session.addVirtualDisplay": "在对方电脑上加一块虚拟显示器",
   "session.addVirtualDisplayShort": "加显示器",
   "session.virtualDisplayLimit": "已经加到虚拟显示器上限了",
+  "session.removeVirtualDisplay": "关闭这块虚拟显示器",
   "session.popOut": "在新窗口中打开",
   "session.popIn": "放回主窗口",
   "session.inWindow": "在单独的窗口里",
@@ -513,6 +514,9 @@ export default {
     "对方 Mac 在用 Wi-Fi，隔空投送、隔空播放等功能会每隔一会儿借用它的无线网卡，画面可能周期性地卡顿。给它插上网线，或者在它的 Airhand 设置 → 本机里打开“远程控制时暂停隔空投送”",
   "notice.windowsToGo":
     "对方电脑的 Windows 被标记成了 Windows To Go，系统不让程序用显卡编码，画面只能软件编码：帧率低、占 CPU。它不是从 U 盘或移动硬盘启动的话（这个标记多半是装机工具、克隆系统留下的），在那台电脑上把注册表 HKLM\\SYSTEM\\CurrentControlSet\\Control 里的 PortableOperatingSystem 改成 0，然后重启",
+  "notice.virtualDisplayAdd": "加上虚拟显示器",
+  "notice.virtualDisplayRemove": "关掉虚拟显示器",
+  "notice.virtualDisplayFailed": "对方电脑没能{what}：{detail}",
   // 本机产生的提示
   "notice.h264Undecodable": "本机无法解码 H.264 画面",
   "notice.codecFallback": "本机无法解码 {codec} 画面，已改用 {to}",

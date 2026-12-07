@@ -151,8 +151,11 @@ export class RemoteSession implements GamepadTarget {
   maxVirtualDisplays = 0;
   /** 正在请对方加虚拟显示器（按钮上转圈、防止重复点） */
   addingVirtualDisplay = false;
+  /** 正在请对方关虚拟显示器（标签上的关闭按钮暂时禁用） */
+  removingVirtualDisplay = false;
   private virtualRequestAt = 0;
   private virtualTimer: number | undefined;
+  private virtualRemoveTimer: number | undefined;
   /** 同时看对方所有的显示器（用户开关，默认只看一个） */
   allDisplays = false;
   hostCodecs: Codec[] = ["h264"];
@@ -647,6 +650,7 @@ export class RemoteSession implements GamepadTarget {
     this.view.dispose();
     clearTimeout(this.viewTimer);
     clearTimeout(this.virtualTimer);
+    clearTimeout(this.virtualRemoveTimer);
     if (this.sid !== null) this.command({ cmd: "disconnect", sid: this.sid });
     this.sid = null;
     this.state = "closed";
@@ -692,6 +696,11 @@ export class RemoteSession implements GamepadTarget {
         if (ev.displays.some((d) => d.virtual)) {
           clearTimeout(this.virtualTimer);
           this.addingVirtualDisplay = false;
+        }
+        if (this.removingVirtualDisplay) {
+          // 有虚拟显示器被关掉、这个会话已经没有虚拟的了：结束等待（还在加就继续等）
+          clearTimeout(this.virtualRemoveTimer);
+          this.removingVirtualDisplay = false;
         }
         // 运行中显示器全没了：对方能补就直接补，不先报错（对方自己也会补，这里再叫一次）
         if (ev.displays.length === 0) this.addVirtualDisplay();
@@ -775,6 +784,12 @@ export class RemoteSession implements GamepadTarget {
           this.audioError = n.detail;
           // 声音的问题不盖住正在显示的其它提示（例如缺少权限、Wayland），原因在声音菜单里一直能看到
           if (!this.notice || this.notice.kind === "audioFailed") this.notice = n;
+        } else if (n.kind === "virtualDisplayFailed") {
+          // 对方明确说了没加成 / 没关成：放开按钮，把原因告诉用户（不要一直转圈）
+          clearTimeout(n.action === "add" ? this.virtualTimer : this.virtualRemoveTimer);
+          if (n.action === "add") this.addingVirtualDisplay = false;
+          else this.removingVirtualDisplay = false;
+          this.notice = n;
         } else if (n.kind === "noDisplays" && this.maxVirtualDisplays > 0) {
           // 对方能补虚拟显示器：直接加，不要报"没有显示器"
           this.addVirtualDisplay();
@@ -843,15 +858,40 @@ export class RemoteSession implements GamepadTarget {
     this.addingVirtualDisplay = true;
     this.command({ cmd: "addVirtualDisplay", sid: this.sid });
     this.emit();
-    // 对方加了显示器会发 displays 事件；没回（旧版本、条件不允许）就过一会儿放开按钮
+    // 对方加了显示器会发 displays 事件；没回（旧版本）就过一会儿放开按钮并说明没加上
     clearTimeout(this.virtualTimer);
     this.virtualTimer = setTimeout(() => {
-      // 加不出来（驱动出问题、刚好到上限）：这时才告诉用户没有显示器
-      if (this.addingVirtualDisplay && this.displays.length === 0) {
-        this.notice = { kind: "noDisplays" };
+      if (this.addingVirtualDisplay) {
+        this.notice = this.displays.length === 0
+          ? { kind: "noDisplays" }
+          : { kind: "virtualDisplayFailed", action: "add", detail: "no reply from the remote computer" };
+        this.addingVirtualDisplay = false;
+        this.emit();
       }
-      this.addingVirtualDisplay = false;
-      this.emit();
+    }, 6000);
+  }
+
+  /**
+   * 请对方关掉一块虚拟显示器。`displays` 事件里那块不见了就结束等待；
+   * 对方没回（旧版本）就超时放开按钮并说明没关掉。
+   */
+  removeVirtualDisplay(index: number) {
+    if (this.state !== "live" || this.sid === null) return;
+    if (this.removingVirtualDisplay) return;
+    this.removingVirtualDisplay = true;
+    this.command({ cmd: "removeVirtualDisplay", sid: this.sid, index });
+    this.emit();
+    clearTimeout(this.virtualRemoveTimer);
+    this.virtualRemoveTimer = setTimeout(() => {
+      if (this.removingVirtualDisplay) {
+        this.notice = {
+          kind: "virtualDisplayFailed",
+          action: "remove",
+          detail: "no reply from the remote computer",
+        };
+        this.removingVirtualDisplay = false;
+        this.emit();
+      }
     }, 6000);
   }
 

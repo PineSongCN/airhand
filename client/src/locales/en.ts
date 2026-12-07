@@ -293,6 +293,7 @@ const en: Record<MsgKey, Msg> = {
   "session.addVirtualDisplay": "Add a virtual display on the remote computer",
   "session.addVirtualDisplayShort": "Add display",
   "session.virtualDisplayLimit": "The maximum number of virtual displays has been added",
+  "session.removeVirtualDisplay": "Close this virtual display",
   "session.popOut": "Open in a new window",
   "session.popIn": "Move back to the main window",
   "session.inWindow": "In its own window",
@@ -498,6 +499,9 @@ const en: Record<MsgKey, Msg> = {
     "The remote Mac is on Wi-Fi, and AirDrop, AirPlay and similar features keep borrowing its wireless card, so the picture may stutter now and then. Plug it into Ethernet, or turn on “Pause AirDrop during remote control” in Airhand's Settings → This device on that Mac",
   "notice.windowsToGo":
     "The remote computer's Windows is marked as Windows To Go, so Windows won't let apps use the graphics card to encode: the picture is software-encoded, with a low frame rate and high CPU use. If it doesn't boot from a USB drive (setup tools and cloned systems often leave this mark), set PortableOperatingSystem under HKLM\\SYSTEM\\CurrentControlSet\\Control to 0 in that computer's registry, then restart it",
+  "notice.virtualDisplayAdd": "add a virtual display",
+  "notice.virtualDisplayRemove": "close a virtual display",
+  "notice.virtualDisplayFailed": "Couldn't {what} on the remote computer: {detail}",
   "notice.h264Undecodable": "This computer can't decode the H.264 video",
   "notice.codecFallback": "This computer can't decode {codec} video. Switched to {to}",
   "notice.noOpus": "This computer can't decode Opus, so remote sound can't be played",

@@ -862,6 +862,48 @@ test("找不到显示器时自动加虚拟显示器，不报没有显示器；�
   assert.equal(adds().length, 1, "到上限不再加");
 });
 
+test("关虚拟显示器：发关闭命令，对方回了列表就结束；对方说没关成就显示原因并解除等待", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  Object.assign(s, {
+    sid: 7, state: "live", notice: null, addingVirtualDisplay: false, removingVirtualDisplay: false,
+    displays: [{ index: 0, name: "VDD1", x: 0, y: 0, width: 1920, height: 1080, primary: true, virtual: true }],
+    layout() {}, updateView() {},
+  });
+  const removes = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "removeVirtualDisplay");
+
+  s.removeVirtualDisplay(0);
+  assert.equal(removes().length, 1);
+  assert.equal(s.removingVirtualDisplay, true);
+  s.removeVirtualDisplay(0);
+  assert.equal(removes().length, 1, "正在关时不重复发");
+
+  // 对方明确说没关成：解除等待、把原因告诉用户
+  s.onEvent({ type: "notice", notice: { kind: "virtualDisplayFailed", action: "remove", detail: "not a virtual display" } });
+  assert.equal(s.removingVirtualDisplay, false);
+  assert.deepEqual(plain(s.notice), { kind: "virtualDisplayFailed", action: "remove", detail: "not a virtual display" });
+  s.notice = null;
+
+  // 加上一块、对方回了列表：结束等待
+  s.removeVirtualDisplay(0);
+  s.onEvent({ type: "displays", current: 0, shown: [0], displays: [] });
+  assert.equal(s.removingVirtualDisplay, false);
+});
+
+test("加虚拟显示器失败：对方说没加成时解除转圈并显示原因", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  Object.assign(s, {
+    sid: 7, state: "live", notice: null, displays: [], maxVirtualDisplays: 4,
+    addingVirtualDisplay: false, virtualRequestAt: 0, removingVirtualDisplay: false, layout() {}, updateView() {},
+  });
+  s.addVirtualDisplay();
+  assert.equal(s.addingVirtualDisplay, true);
+  s.onEvent({ type: "notice", notice: { kind: "virtualDisplayFailed", action: "add", detail: "no driver" } });
+  assert.equal(s.addingVirtualDisplay, false, "不用等 6 秒超时");
+  assert.deepEqual(plain(s.notice), { kind: "virtualDisplayFailed", action: "add", detail: "no driver" });
+});
+
 test("对方电脑被标记成 Windows To Go 的提示：不盖住别的提示，关掉过就不再提示，和 Wi-Fi 的提示各管各的", () => {
   const h = sessionHarness();
   const s = h.session;

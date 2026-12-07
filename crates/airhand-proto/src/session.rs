@@ -478,6 +478,24 @@ pub enum Notice {
     /// 会话开始时是这样就发一次（重启之前不会变）
     #[n(8)]
     WindowsToGo,
+    /// 加 / 关虚拟显示器没成功（被控端没装驱动、权限不够、到上限了、或者不是虚拟显示器）。
+    /// `detail` 是排查用的技术信息：英文。`action` 说明这次是加还是关，控制端据此放开按钮
+    #[n(9)]
+    VirtualDisplayFailed {
+        #[n(0)]
+        detail: String,
+        #[n(1)]
+        action: VirtualDisplayAction,
+    },
+}
+
+/// 虚拟显示器的操作（见 [`Notice::VirtualDisplayFailed`]）
+#[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualDisplayAction {
+    #[n(0)]
+    Add,
+    #[n(1)]
+    Remove,
 }
 
 open_enum! {
@@ -792,6 +810,13 @@ pub enum ControllerMsg {
     /// 被控端不支持、或者已经到上限时什么也不做（能加几块在握手的 `max_virtual_displays` 里说了）
     #[n(15)]
     AddVirtualDisplay,
+    /// 关掉被控端加出来的第 `index` 块虚拟显示器（按控制端看到的显示器序号）。
+    /// 被控端不支持、或者那块不是虚拟显示器时什么也不做
+    #[n(16)]
+    RemoveVirtualDisplay {
+        #[n(0)]
+        index: u8,
+    },
 }
 
 impl ControllerMsg {
@@ -810,7 +835,8 @@ impl ControllerMsg {
             | Self::Mic { .. }
             | Self::Privacy { .. }
             | Self::Terminal(_)
-            | Self::AddVirtualDisplay => SessionLane::Control,
+            | Self::AddVirtualDisplay
+            | Self::RemoveVirtualDisplay { .. } => SessionLane::Control,
         }
     }
 }
@@ -1473,6 +1499,27 @@ mod tests {
         assert_eq!(add.lane(), SessionLane::Control);
         let back: ControllerMsg = minicbor::decode(&minicbor::to_vec(&add).unwrap()).unwrap();
         assert!(matches!(back, ControllerMsg::AddVirtualDisplay));
+        let remove = ControllerMsg::RemoveVirtualDisplay { index: 3 };
+        assert_eq!(remove.lane(), SessionLane::Control);
+        let back: ControllerMsg = minicbor::decode(&minicbor::to_vec(&remove).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            ControllerMsg::RemoveVirtualDisplay { index: 3 }
+        ));
+
+        // 虚拟显示器失败提示（带是加还是关）
+        let failed = Notice::VirtualDisplayFailed {
+            detail: "no driver".into(),
+            action: VirtualDisplayAction::Remove,
+        };
+        let back: Notice = minicbor::decode(&minicbor::to_vec(&failed).unwrap()).unwrap();
+        assert_eq!(
+            back,
+            Notice::VirtualDisplayFailed {
+                detail: "no driver".into(),
+                action: VirtualDisplayAction::Remove,
+            }
+        );
 
         // 按钮不认识的输入事件：解得出来，被控端不执行
         let e = InputEvent::MouseButton {

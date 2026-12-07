@@ -26,7 +26,7 @@ use airhand_link::host::{
 use airhand_proto::MAX_STREAMS;
 use airhand_proto::session::{
     DisplayInfo, HostHello, HostMsg, InputEvent, MicState, Notice, QualitySettings, StreamView,
-    stricter_short,
+    VirtualDisplayAction, stricter_short,
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -752,8 +752,22 @@ impl Platform for Desktop {
                 self.screens.set_privacy(on);
             }
             Request::AddVirtualDisplay => {
-                // 没有可采集的显示器时控制端也会自动发这个：能补就补，不能补就保持原来的提示
-                self.screens.add_virtual_display();
+                // 没有可采集的显示器时控制端也会自动发这个：能补就补，补不了就告诉控制端为什么
+                // （否则控制端只会转圈，然后什么也没发生）
+                if let Err(detail) = self.screens.add_virtual_display() {
+                    self.out.send(&notice(Notice::VirtualDisplayFailed {
+                        detail,
+                        action: VirtualDisplayAction::Add,
+                    }))?;
+                }
+            }
+            Request::RemoveVirtualDisplay(index) => {
+                if let Err(detail) = self.screens.remove_virtual_display(index) {
+                    self.out.send(&notice(Notice::VirtualDisplayFailed {
+                        detail,
+                        action: VirtualDisplayAction::Remove,
+                    }))?;
+                }
             }
             // 终端会话的请求由会话自己处理（见 airhand_link::host::terminal），到不了这里
             Request::Terminal(_) => {}

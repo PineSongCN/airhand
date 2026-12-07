@@ -137,7 +137,9 @@ export type RemoteNotice =
   /** 对方 Mac 走 Wi-Fi、AWDL（隔空投送等用的 Wi-Fi 直连）开着，画面可能周期性地卡顿；active 为 false 时撤下 */
   | { kind: "awdl"; active: boolean }
   /** 对方电脑（Windows）被标记成了 Windows To Go，系统不给用硬件编码器，画面只能软件编码 */
-  | { kind: "windowsToGo" };
+  | { kind: "windowsToGo" }
+  /** 加 / 关虚拟显示器没成功：action 是 add / remove，detail 是排查用的技术信息 */
+  | { kind: "virtualDisplayFailed"; action: "add" | "remove"; detail: string };
 
 export interface AppInfo {
   version: string;
@@ -577,6 +579,8 @@ export type Command =
   | { cmd: "privacy"; sid: number; on: boolean }
   /** 请被控端加一块虚拟显示器（没接显示器 / 显示器关了时补屏，也可以手动多开一块） */
   | { cmd: "addVirtualDisplay"; sid: number }
+  /** 请被控端关掉第 index 块虚拟显示器 */
+  | { cmd: "removeVirtualDisplay"; sid: number; index: number }
   /** 把这里复制的文本发给被控端（网页版：浏览器自己读剪贴板） */
   | { cmd: "clipboard"; sid: number; text: string }
   /** 打开 / 关闭剪贴板同步 */

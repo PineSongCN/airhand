@@ -1253,20 +1253,17 @@ kbd {
 .display-tabs::-webkit-scrollbar {
   display: none;
 }
-/* 标签右边的小按钮：加一块虚拟显示器（对方装了驱动才有） */
+/* 显示器标签右边的加号按钮：加一块虚拟显示器，常显 */
 .display-add {
   flex: none;
+  width: 30px;
   height: 30px;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 8px;
+  display: grid;
+  place-items: center;
   border-radius: 9px;
   border: 1px dashed var(--border-2);
   background: transparent;
   color: var(--text-3);
-  font-size: 12.5px;
-  white-space: nowrap;
   transition:
     background 0.12s,
     color 0.12s,
@@ -1283,11 +1280,6 @@ kbd {
 }
 .display-add.busy svg {
   animation: spin 1s linear infinite;
-}
-@container (max-width: 860px) {
-  .display-add span {
-    display: none;
-  }
 }
 .dtab {
   flex: none;
@@ -1369,9 +1361,21 @@ kbd {
 .dtab.popped .dtab-act {
   opacity: 1;
 }
-.dtab-act:hover {
+.dtab-act:hover:not(:disabled) {
   background: var(--press);
   color: var(--text);
+}
+.dtab-act:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+/* 虚拟显示器标签里的关闭按钮：平时也露出来（加出来的才关得掉） */
+.dtab .dtab-close {
+  opacity: 0.75;
+}
+.dtab:hover .dtab-close,
+.dtab:focus-within .dtab-close {
+  opacity: 1;
 }
 /* 工具栏窄了：名字换成号（提示里还有全名），等宽的标签窄一半 */
 @container (max-width: 860px) {

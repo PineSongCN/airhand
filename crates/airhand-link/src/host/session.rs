@@ -159,6 +159,8 @@ pub enum Request {
     Privacy(bool),
     /// 加一块虚拟显示器（不支持的平台什么也不做）
     AddVirtualDisplay,
+    /// 关掉第 `index` 块虚拟显示器（不支持的平台什么也不做）
+    RemoveVirtualDisplay(u8),
     /// 远程终端的请求：会话自己处理（[`super::terminal`]），不会到平台
     Terminal(TermRequest),
 }

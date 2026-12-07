@@ -210,6 +210,8 @@ impl Platform for Phone {
             Request::Mic(_) => {}
             // 手机没有防窥模式：不发 HostMsg::Privacy，控制端不会显示这个开关
             Request::Privacy(_) => {}
+            // 手机加 / 关不了虚拟显示器：能力字段是 0，控制端不会发这两个（发了也不做）
+            Request::AddVirtualDisplay | Request::RemoveVirtualDisplay(_) => {}
             // 手机开不了终端（Gate::terminal 默认不提供，终端会话进不来；终端的请求也不会到平台）
             Request::Terminal(_) => {}
         }

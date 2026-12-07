@@ -19,7 +19,7 @@ use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
     ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer, DisplayInfo, GamepadSupport,
     HostMsg, MAX_GAMEPADS, MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction,
-    VideoReport,
+    VideoReport, VirtualDisplayAction,
 };
 use airhand_proto::terminal::{TermError, TermEvent};
 use airhand_proto::{MAX_STREAMS, datagram};
@@ -373,6 +373,11 @@ pub enum NoticeView {
     },
     /// 对方电脑（Windows）被标记成了 Windows To Go，系统不给用硬件编码器，画面只能软件编码
     WindowsToGo,
+    /// 加 / 关虚拟显示器没成功。控制端据此放开按钮并显示原因
+    VirtualDisplayFailed {
+        detail: String,
+        action: String,
+    },
 }
 
 impl From<Notice> for NoticeView {
@@ -389,6 +394,13 @@ impl From<Notice> for NoticeView {
             }
             Notice::Awdl { active } => NoticeView::Awdl { active },
             Notice::WindowsToGo => NoticeView::WindowsToGo,
+            Notice::VirtualDisplayFailed { detail, action } => NoticeView::VirtualDisplayFailed {
+                detail,
+                action: match action {
+                    VirtualDisplayAction::Add => "add".to_string(),
+                    VirtualDisplayAction::Remove => "remove".to_string(),
+                },
+            },
         }
     }
 }
