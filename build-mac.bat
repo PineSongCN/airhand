@@ -54,14 +54,14 @@ if errorlevel 1 (
   goto :fail
 )
 
-set "URL=https://github.com/PineSongCN/airhand/actions?query=tag%%3A%TAG%"
+set "URL=https://github.com/PineSongCN/airhand/actions"
 if not defined AIRHAND_NO_OPEN start "" "%URL%"
 
 echo.
 echo [OK] Tag %TAG% pushed. GitHub Actions is building arm64 and x64 DMGs.
-echo      Run list (filtered by tag): %URL%
-echo      If a workflow-file link shows Not found, open Actions - All workflows instead:
-echo      https://github.com/PineSongCN/airhand/actions
+echo      Actions - All workflows: %URL%
+echo      Click "Build macOS installers" in the left sidebar to see this run.
+echo      GitHub Actions search does not support tag filtering yet, so don't use a ?query=tag: link.
 echo      When it finishes, download artifacts macos-arm64 / macos-x64 and unzip them to get the .dmg files.
 if not defined AIRHAND_NO_PAUSE pause
 exit /b 0
