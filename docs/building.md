@@ -57,7 +57,7 @@ npm run tauri build
 
 Double-click `build-host.bat` in the repository root to build an installer for updating a host computer. It adds the local MinGW/CMake tools and `%USERPROFILE%\.cargo\bin` to `PATH`, builds only the NSIS installer, and copies it to `dist\Airhand_<version>_x64-setup.exe` in the repository root. **Building does not need administrator rights**; copy the installer from `dist` to the remote computer and run it there to update the host.
 
-The script defaults to the relay `111.229.181.38:4433`. To use another relay, run `set AIRHAND_SERVER=your-relay:4433` in the current command prompt before double-clicking the script, or edit the default in the script. Pass a certificate fingerprint with `AIRHAND_SERVER_FP`; leaving it empty means trust on first connection.
+The script defaults to the relay `111.229.181.38:4433`. To use another relay, run `set AIRHAND_SERVER=your-relay:4433` in a command prompt and then run `D:\code\public\airhand\build-host.bat` from that same prompt (double-clicking in Explorer won't inherit the temporary variable), or edit the default in the script. Pass a certificate fingerprint with `AIRHAND_SERVER_FP`; leaving it empty means trust on first connection.
 
 macOS / Linux:
 
