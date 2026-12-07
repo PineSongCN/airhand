@@ -13,6 +13,14 @@ set "CLIENT=%ROOT%\client"
 rem Portable toolchain used on this machine: MinGW gcc/dlltool, pip cmake/ninja, cargo.
 set "PATH=%USERPROFILE%\.cargo\bin;%USERPROFILE%\.airhand-tools\mingw64\bin;%APPDATA%\Python\Python313\Scripts;%PATH%"
 
+rem Node.js: WorkBuddy-managed portable Node, then common system installs.
+set "NODE_DIR="
+for /d %%D in ("%USERPROFILE%\.workbuddy\binaries\node\versions\*") do if exist "%%D\npm.cmd" set "NODE_DIR=%%D"
+if defined NODE_DIR set "PATH=%NODE_DIR%;%PATH%"
+if exist "%ProgramFiles%\nodejs\npm.cmd" set "PATH=%ProgramFiles%\nodejs;%PATH%"
+if exist "%ProgramFiles(x86)%\nodejs\npm.cmd" set "PATH=%ProgramFiles(x86)%\nodejs;%PATH%"
+if exist "%LOCALAPPDATA%\Programs\nodejs\npm.cmd" set "PATH=%LOCALAPPDATA%\Programs\nodejs;%PATH%"
+
 if not exist "%CLIENT%\package.json" (
   echo [ERROR] Cannot find %CLIENT%\package.json
   goto :fail
@@ -20,7 +28,7 @@ if not exist "%CLIENT%\package.json" (
 
 where npm >nul 2>&1
 if errorlevel 1 (
-  echo [ERROR] npm not found. Install Node.js 20+ first.
+  echo [ERROR] npm not found. Install Node.js 20+ or check the Node.js PATH lines in build-host.bat.
   goto :fail
 )
 where cargo >nul 2>&1
