@@ -3,6 +3,8 @@ node_modules/
 client/dist/
 # 根目录一键打包脚本生成的安装包（build-host.bat）
 /dist/
+# 工作区记忆是本地工作日志，不进版本库
+.workbuddy/memory/
 client/src-tauri/gen/
 # Windows 安装包带的 usbip-win2：打包前由 client/scripts/fetch-usbip-win2.mjs 下载（见 client/src-tauri/windows/usbip/README.md）
 client/src-tauri/windows/usbip/usbip-win2-setup.exe*
