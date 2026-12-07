@@ -42,8 +42,11 @@ echo [INFO] This will push tag %TAG% to origin and trigger the macOS build on Gi
 echo [INFO] Only committed code is built.
 
 git tag -d "%TAG%" >nul 2>&1
-git tag -a "%TAG%" -m "Build macOS installers %TAG%"
-if errorlevel 1 goto :fail
+git tag "%TAG%"
+if errorlevel 1 (
+  echo [ERROR] Failed to create tag %TAG%.
+  goto :fail
+)
 git push origin "%TAG%"
 if errorlevel 1 (
   echo [ERROR] Failed to push tag. Check your Git remote/credentials.
