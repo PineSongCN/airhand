@@ -821,12 +821,22 @@ export class RemoteSession implements GamepadTarget {
   }
 
   /**
+   * 对方最多能加几块虚拟显示器。旧版本被控端没有能力字段，按已知上限试一次
+   * （对方不认识命令就什么也不会发生）。
+   */
+  get virtualDisplayLimit(): number {
+    return this.maxVirtualDisplays > 0 ? this.maxVirtualDisplays : 4;
+  }
+
+  /**
    * 请对方加一块虚拟显示器。没有可采集的显示器时也自动走这里：对方能补就直接补，不再报"没有显示器"。
-   * 对方的版本旧（没有能力字段）、已经到上限、或者正在加时都不发。
+   * 已经到上限、或者正在加时不发。旧版本被控端没有能力字段，按 Windows 上 Known 的上限试一次。
    */
   addVirtualDisplay() {
-    if (this.state !== "live" || this.sid === null || this.maxVirtualDisplays === 0) return;
-    if (this.addingVirtualDisplay || this.virtualDisplayCount >= this.maxVirtualDisplays) return;
+    if (this.state !== "live" || this.sid === null) return;
+    if (this.addingVirtualDisplay) return;
+    const limit = this.virtualDisplayLimit;
+    if (this.virtualDisplayCount >= limit) return;
     const now = Date.now();
     if (now - this.virtualRequestAt < 3000) return;
     this.virtualRequestAt = now;
