@@ -69,6 +69,8 @@ const DISPLAY_CHECK: Duration = Duration::from_secs(2);
 const MIC_CHECK: Duration = Duration::from_secs(5);
 /// macOS：会话开始时列不出显示器（睡着了）的话，叫醒它之后最多等这么久
 const WAKE_WAIT: Duration = Duration::from_secs(3);
+/// 虚拟显示器迟迟没出来：叫醒管理线程之后再等多久（不再一次等 15 秒）
+const RETRY_WAIT: Duration = Duration::from_secs(8);
 /// macOS：多久看一次是不是走 Wi-Fi、AWDL 开着（第一次在会话开始这么久之后：打开了暂停的话，先等它暂停上）
 const AWDL_CHECK: Duration = Duration::from_secs(5);
 /// 接不了手柄（缺驱动、没有权限）时隔多久再看一次，例如对方刚装好 usbip-win2
@@ -153,6 +155,7 @@ fn fallback_display() -> DisplayInfo {
         width: 1,
         height: 1,
         primary: true,
+        virtual_display: false,
     }
 }
 
@@ -598,6 +601,13 @@ impl Platform for Desktop {
                 "no displays, waiting for the virtual display"
             );
             displays = wait_for_displays(virtual_display::APPEAR_WAIT).await;
+            if displays.is_empty() {
+                // 偶尔驱动没按时认出来（显示器关着的常见情况）：叫醒管理线程再试一次，
+                // 不要直接告诉控制端“没有显示器”（见 virtual_display 模块说明）
+                info!(session_id = self.session_id, "the virtual display is late, retrying");
+                self.screens.retry_fill_in();
+                displays = wait_for_displays(RETRY_WAIT).await;
+            }
         } else if displays.is_empty() && cfg!(target_os = "macos") {
             // macOS：睡着的显示器可能列不出来（锁屏之后常见），上面刚叫醒它：等它亮起来，同样不先说"没有显示器"
             info!(
@@ -629,6 +639,7 @@ impl Platform for Desktop {
             shown: view.iter().map(|v| v.display).collect(),
             // 每个显示器一路：采集、编码各是各的（硬件编码器同时开不了那么多时自己退回软件编码）
             streams: MAX_STREAMS,
+            max_virtual_displays: virtual_display::max_virtual_displays(),
         }))?;
         if self.displays.is_empty() {
             self.out.send(&notice(Notice::NoDisplays))?;
@@ -740,6 +751,10 @@ impl Platform for Desktop {
                 self.presence.confirmed(self.session_id);
                 self.screens.set_privacy(on);
             }
+            Request::AddVirtualDisplay => {
+                // 没有可采集的显示器时控制端也会自动发这个：能补就补，不能补就保持原来的提示
+                self.screens.add_virtual_display();
+            }
             // 终端会话的请求由会话自己处理（见 airhand_link::host::terminal），到不了这里
             Request::Terminal(_) => {}
             Request::Mic(enabled) => {
@@ -832,7 +847,16 @@ impl Platform for Desktop {
                 .await
                 .unwrap_or_default();
                 // 列不出来（例如切换显示模式的瞬间）时保留原来的列表
-                if !now.is_empty() && now != self.displays {
+                if now.is_empty() {
+                    if !self.displays.is_empty() {
+                        // 显示器都关了 / 拔了：能补屏就叫醒管理线程再试，不先报"没有显示器"
+                        if self.screens.can_fill_in() {
+                            self.screens.retry_fill_in();
+                        } else {
+                            self.out.send(&notice(Notice::NoDisplays))?;
+                        }
+                    }
+                } else if now != self.displays {
                     let next = follow_view(&self.displays, &self.view, &now, fill_in.as_deref());
                     info!(session_id, ?now, view = ?next, "displays changed");
                     self.displays = now;
@@ -913,6 +937,7 @@ mod tests {
             width: w,
             height: h,
             primary: index == 0,
+            virtual_display: false,
         }
     }
 

@@ -53,6 +53,8 @@ export interface DisplayInfo {
   width: number;
   height: number;
   primary: boolean;
+  /** 这块是被控端加出来的虚拟显示器（旧版本没有这个字段） */
+  virtual?: boolean;
 }
 
 /**
@@ -472,6 +474,8 @@ export type SessionEvent =
       touch: boolean;
       /** 支持的系统操作 */
       actions: SystemAction[];
+      /** 对方最多能有几块虚拟显示器（0 = 不能加，旧版本没有这个字段） */
+      maxVirtualDisplays?: number;
     }
   | { type: "displays"; displays: DisplayInfo[]; current: number; shown: number[] }
   | {
@@ -571,6 +575,8 @@ export type Command =
   | { cmd: "mic"; sid: number; enabled: boolean }
   /** 打开 / 关闭被控端的防窥模式（对方的显示器黑屏、键盘鼠标不起作用） */
   | { cmd: "privacy"; sid: number; on: boolean }
+  /** 请被控端加一块虚拟显示器（没接显示器 / 显示器关了时补屏，也可以手动多开一块） */
+  | { cmd: "addVirtualDisplay"; sid: number }
   /** 把这里复制的文本发给被控端（网页版：浏览器自己读剪贴板） */
   | { cmd: "clipboard"; sid: number; text: string }
   /** 打开 / 关闭剪贴板同步 */

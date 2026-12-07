@@ -30,10 +30,10 @@ pub(super) type Target = (i64, u32);
 pub(super) struct Facts {
     /// 虚拟显示器的设备启用着
     pub enabled: bool,
-    /// Windows 认出了虚拟显示器的显示器（启用之后要一会儿）
-    pub virtual_connected: bool,
-    /// 虚拟显示器在桌面上
-    pub virtual_active: bool,
+    /// Windows 认出了几块虚拟显示器（启用之后要一会儿；一块输出在多条路径上出现，按输出去重）
+    pub virtual_connected: u8,
+    /// 桌面上有几块虚拟显示器
+    pub virtual_active: u8,
     /// 有本机的显示器在桌面上（接着的，见 `physical_stale`）
     pub physical_active: bool,
     /// 有拔掉了的本机显示器还在桌面上（见模块说明）
@@ -49,6 +49,8 @@ pub(super) struct Wants {
     pub privacy: bool,
     /// 有会话（或者最后一个会话刚结束不久）：要有显示器可看
     pub sessions: bool,
+    /// 控制端手动加的虚拟显示器总数（在没有显示器时还会至少补一块）
+    pub extras: u8,
 }
 
 /// 下一步
@@ -60,6 +62,8 @@ pub(super) enum Step {
     Wait,
     /// 启用虚拟显示器
     Enable,
+    /// 已经启用着，要改块数：停用、按新的块数写设置、再启用（见 `super::manager`）
+    Reconfigure(u8),
     /// 停用虚拟显示器
     Disable,
     /// 只留虚拟显示器在桌面上（防窥）
@@ -133,6 +137,25 @@ impl Plan {
         }
     }
 
+    /// 改块数失败过：等一会儿再试（别每半秒就停启一次设备）
+    pub fn reconfigure_failed(&mut self, now: Instant) {
+        self.retry_at = Some(now + RETRY);
+    }
+
+    /// 停用（或启用）成功了：清掉失败后的等待
+    pub fn enable_succeeded(&mut self) {
+        self.retry_at = None;
+    }
+
+
+    fn reconfigure(&self, now: Instant, count: u8) -> Step {
+        if self.retry_at.is_some_and(|t| now < t) {
+            Step::Backoff
+        } else {
+            Step::Reconfigure(count)
+        }
+    }
+
     pub fn step(&mut self, wants: Wants, f: &Facts, now: Instant) -> Step {
         if f.physical_stale && !f.physical_active {
             let since = *self.stale_since.get_or_insert(now);
@@ -154,22 +177,25 @@ impl Plan {
         if !f.physical_stale {
             self.pruned_at = None;
         }
+        let desired = desired(wants, f);
         if wants.privacy {
             self.headless = None;
             self.probing = None;
             if !f.enabled {
                 return Step::Enable;
             }
-            if !f.virtual_connected {
+            if f.virtual_connected == 0 {
                 return Step::Wait;
             }
-            if !self.isolated || !f.virtual_active || f.physical_active {
+            if f.virtual_connected < desired {
+                return self.reconfigure(now, desired);
+            }
+            if !self.isolated || f.virtual_active == 0 || f.physical_active {
                 return Step::Isolate;
             }
             return Step::Idle;
         }
         if !f.enabled {
-            self.retry_at = None;
             self.plugged_since = None;
             self.probe_seen = None;
         }
@@ -181,32 +207,44 @@ impl Plan {
             };
         }
         if !f.enabled {
+            if self.retry_at.is_some_and(|t| now < t) {
+                return Step::Backoff;
+            }
             if let Some(until) = self.probing {
                 if now < until && !f.physical_active {
                     return Step::Idle;
                 }
                 self.probing = None;
             }
-            if wants.sessions && !f.physical_active {
+            if desired > 0 {
                 self.headless = Some(f.physical_connected.clone());
                 return Step::Enable;
             }
             self.headless = None;
             return Step::Idle;
         }
-        // 启用着（补屏，或者进程启动之前就启用着）
-        if !wants.sessions {
-            return self.disable(now);
+        // 启用着：块数不对就停启一次（驱动只在启用时读设置文件）；还没认出来就等它出来
+        if desired > 0 && f.virtual_connected > 0 && f.virtual_connected != desired {
+            return self.reconfigure(now, desired);
         }
-        if f.physical_active {
-            let since = self.physical_since.unwrap_or(now);
-            return if now.saturating_duration_since(since) >= SETTLE {
-                self.disable(now)
-            } else {
-                Step::Idle
-            };
+        if desired == 0 {
+            if !wants.sessions {
+                return self.disable(now);
+            }
+            if f.physical_active {
+                let since = self.physical_since.unwrap_or(now);
+                return if now.saturating_duration_since(since) >= SETTLE {
+                    self.disable(now)
+                } else {
+                    Step::Idle
+                };
+            }
         }
-        if f.physical_stale && f.virtual_connected {
+        // 手动加的多块：本机的显示器也在桌面上，照常留着，不用再管补屏/撤桌面
+        if f.physical_active || desired > 1 {
+            return Step::Idle;
+        }
+        if f.physical_stale && f.virtual_connected > 0 {
             let due = self
                 .pruned_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= PRUNE_RETRY);
@@ -242,6 +280,16 @@ impl Plan {
     }
 }
 
+/// 现在一共要几块虚拟显示器（本机没显示器时自动补一块，加上控制端手动要的）
+pub(super) fn desired(wants: Wants, f: &Facts) -> u8 {
+    if wants.privacy {
+        // 防窥的时候桌面上有几块就用几块，至少一块
+        return f.virtual_active.max(1);
+    }
+    let fill = u8::from(wants.sessions && !f.physical_active);
+    (fill + wants.extras).min(super::MAX_VIRTUAL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,8 +299,8 @@ mod tests {
     fn facts(enabled: bool, virtual_active: bool, physical_active: bool) -> Facts {
         Facts {
             enabled,
-            virtual_connected: enabled,
-            virtual_active,
+            virtual_connected: if enabled { 1 } else { 0 },
+            virtual_active: if virtual_active { 1 } else { 0 },
             physical_active,
             physical_stale: false,
             physical_connected: if physical_active {
@@ -266,14 +314,17 @@ mod tests {
     const SESSION: Wants = Wants {
         privacy: false,
         sessions: true,
+        extras: 0,
     };
     const PRIVACY: Wants = Wants {
         privacy: true,
         sessions: true,
+        extras: 0,
     };
     const NOBODY: Wants = Wants {
         privacy: false,
         sessions: false,
+        extras: 0,
     };
 
     /// 显示器开着：什么也不做；关了电源（从桌面上没了）：补一个，开回来一会儿之后停用
@@ -306,6 +357,34 @@ mod tests {
         // 没有会话了：不补屏；补着的停用
         assert_eq!(p.step(NOBODY, &facts(false, false, false), t0), Step::Idle);
         assert_eq!(p.step(NOBODY, &facts(true, true, false), t0), Step::Disable);
+    }
+
+    /// 手动加虚拟显示器：本机有显示器也加，再加一块就停启一次改块数，会话结束收回去
+    #[test]
+    fn adds_and_removes_extra_virtual_displays() {
+        let mut p = Plan::default();
+        let t0 = Instant::now();
+        let one = Wants {
+            sessions: true,
+            extras: 1,
+            ..SESSION
+        };
+        assert_eq!(p.step(one, &facts(false, false, true), t0), Step::Enable);
+        let first = facts(true, true, true);
+        assert_eq!(p.step(one, &first, t0), Step::Idle);
+        let two = Wants {
+            extras: 2,
+            ..one
+        };
+        assert_eq!(p.step(two, &first, t0), Step::Reconfigure(2));
+        let both = Facts {
+            virtual_connected: 2,
+            virtual_active: 2,
+            ..facts(true, true, true)
+        };
+        assert_eq!(p.step(two, &both, t0), Step::Idle);
+        assert_eq!(p.step(NOBODY, &both, t0), Step::Disable);
+        assert_eq!(p.step(NOBODY, &facts(false, false, true), t0), Step::Idle);
     }
 
     /// 补着屏时接上了显示器、Windows 却没把它放回桌面（例如它的设置是"只在 2 上显示"，或者合着盖子）：
@@ -398,7 +477,7 @@ mod tests {
         );
         let waiting = Facts {
             enabled: true,
-            virtual_connected: false,
+            virtual_connected: 0,
             ..facts(true, false, true)
         };
         assert_eq!(p.step(PRIVACY, &waiting, t0), Step::Wait);

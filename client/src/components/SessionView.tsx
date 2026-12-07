@@ -38,6 +38,7 @@ import {
   IconMicOff,
   IconMonitor,
   IconMouse,
+  IconPlus,
   IconPointer,
   IconPopIn,
   IconPopOut,
@@ -273,6 +274,24 @@ export function SessionView({ s }: { s: RemoteSession }) {
       <header ref={toolbarRef} className={`toolbar ${revealed ? "revealed" : ""}`}>
         {/* 对方有好几个显示器时：左边平铺成标签，点哪个看哪个（放到单独的窗口里的也在这里，点它切过去） */}
         {s.displays.length > 1 && <DisplayTabs s={s} onToast={setToast} />}
+        {/* 对方能加虚拟显示器时：在显示器标签右边加一块（没显示器、显示器关了时也会自动补） */}
+        {s.maxVirtualDisplays > 0 && (
+          <button
+            className={`display-add ${s.addingVirtualDisplay ? "busy" : ""}`}
+            type="button"
+            title={
+              s.virtualDisplayCount >= s.maxVirtualDisplays
+                ? t("session.virtualDisplayLimit")
+                : t("session.addVirtualDisplay")
+            }
+            aria-label={t("session.addVirtualDisplay")}
+            disabled={s.addingVirtualDisplay || s.virtualDisplayCount >= s.maxVirtualDisplays}
+            onClick={() => s.addVirtualDisplay()}
+          >
+            <IconPlus size={14} />
+            <span>{t("session.addVirtualDisplayShort")}</span>
+          </button>
+        )}
         {/* 像浏览器的地址栏：连的是哪台、现在怎么样 */}
         <div className="addr">
           {immersive && multi ? (

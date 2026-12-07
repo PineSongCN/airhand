@@ -1253,6 +1253,42 @@ kbd {
 .display-tabs::-webkit-scrollbar {
   display: none;
 }
+/* 标签右边的小按钮：加一块虚拟显示器（对方装了驱动才有） */
+.display-add {
+  flex: none;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border-radius: 9px;
+  border: 1px dashed var(--border-2);
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12.5px;
+  white-space: nowrap;
+  transition:
+    background 0.12s,
+    color 0.12s,
+    border-color 0.12s;
+}
+.display-add:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--primary);
+  color: var(--text);
+}
+.display-add:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.display-add.busy svg {
+  animation: spin 1s linear infinite;
+}
+@container (max-width: 860px) {
+  .display-add span {
+    display: none;
+  }
+}
 .dtab {
   flex: none;
   height: 30px;

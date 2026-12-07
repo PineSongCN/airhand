@@ -252,6 +252,9 @@ pub enum SessionEvent {
         platform: Platform,
         touch: bool,
         actions: Vec<SystemAction>,
+        /// 被控端最多能同时有几块虚拟显示器（0 = 不能加；旧版本没有这个字段）
+        #[serde(default)]
+        max_virtual_displays: u8,
     },
     /// 第 `stream` 路画面的编码器（重新）建好了
     Encoder {
@@ -731,6 +734,7 @@ pub(super) async fn run(
                         platform: h.platform.or_linux(),
                         touch: h.touch,
                         actions: h.actions.into_iter().filter(|a| a.is_known()).collect(),
+                        max_virtual_displays: h.max_virtual_displays,
                     });
                 }
                 HostMsg::Displays {
@@ -1358,6 +1362,7 @@ mod tests {
             platform: Platform::Android,
             touch: true,
             actions: vec![SystemAction::Back, SystemAction::QuickSettings],
+            max_virtual_displays: 0,
         };
         let v = serde_json::to_value(&h).unwrap();
         assert_eq!(v["platform"], json!("android"));

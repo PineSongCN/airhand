@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use airhand_proto::session::{CursorShape, DisplayInfo};
 use anyhow::{Context, Result, anyhow, bail};
+use crate::host::virtual_display;
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
@@ -371,6 +372,7 @@ fn is_primary(desc: &DXGI_OUTPUT_DESC) -> bool {
 }
 
 pub fn displays() -> Result<Vec<DisplayInfo>> {
+    let virtuals = virtual_display::virtual_names();
     Ok(outputs()?
         .iter()
         .enumerate()
@@ -381,6 +383,7 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
                 .trim_end_matches('\0')
                 .trim_start_matches(r"\\.\")
                 .to_string();
+            let virtual_display = virtuals.contains(&name);
             DisplayInfo {
                 index: i as u8,
                 name,
@@ -389,6 +392,7 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
                 width: (r.right - r.left) as u32,
                 height: (r.bottom - r.top) as u32,
                 primary: is_primary(&o.desc),
+                virtual_display,
             }
         })
         .collect())

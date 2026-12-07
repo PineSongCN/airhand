@@ -836,6 +836,32 @@ test("对方 Mac 走 Wi-Fi 的提示：不盖住别的提示，撤下时只撤�
   assert.equal(s.notice?.kind, "noDisplays");
 });
 
+test("找不到显示器时自动加虚拟显示器，不报没有显示器；到上限就不再加", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  Object.assign(s, {
+    sid: 7, state: "live", notice: null, displays: [], maxVirtualDisplays: 4,
+    addingVirtualDisplay: false, virtualRequestAt: 0, layout() {}, updateView() {},
+  });
+  const adds = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "addVirtualDisplay");
+
+  s.onEvent({ type: "notice", notice: { kind: "noDisplays" } });
+  assert.equal(s.notice, null, "能补屏就不显示没有显示器");
+  assert.equal(adds().length, 1);
+  s.onEvent({ type: "notice", notice: { kind: "noDisplays" } });
+  assert.equal(adds().length, 1, "正在加时不重复发");
+
+  s.onEvent({
+    type: "displays", current: 0, shown: [0],
+    displays: [{ index: 0, name: "VDD1", x: 0, y: 0, width: 1920, height: 1080, primary: true, virtual: true }],
+  });
+  assert.equal(s.addingVirtualDisplay, false, "对方回了列表就解除进行中");
+  assert.equal(s.virtualDisplayCount, 1);
+  Object.assign(s, { maxVirtualDisplays: 1, virtualRequestAt: 0, addingVirtualDisplay: false });
+  s.addVirtualDisplay();
+  assert.equal(adds().length, 1, "到上限不再加");
+});
+
 test("对方电脑被标记成 Windows To Go 的提示：不盖住别的提示，关掉过就不再提示，和 Wi-Fi 的提示各管各的", () => {
   const h = sessionHarness();
   const s = h.session;

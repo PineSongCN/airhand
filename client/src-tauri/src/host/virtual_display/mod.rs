@@ -51,7 +51,7 @@ mod plan;
 #[cfg(windows)]
 mod topology;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,8 @@ const PRIVACY_HOLD_MAX: Duration = Duration::from_secs(90);
 const SESSION_LINGER: Duration = Duration::from_secs(30);
 /// 会话开始时没有显示器：最多等虚拟显示器这么久
 pub const APPEAR_WAIT: Duration = Duration::from_secs(15);
+/// 一块 MttVDD 设备最多能同时有几块虚拟显示器（驱动的设置文件里写的，控制端加的也算在内）
+pub const MAX_VIRTUAL: u8 = 4;
 
 /// 一个显示模式：虚拟显示器用和本机主显示器一样的（控制端看到的画面大小不变）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +110,8 @@ struct Hub {
 struct Wanted {
     /// 有哪些会话
     sessions: HashSet<u64>,
+    /// 控制端手动要的虚拟显示器（每个会话几块；会话结束就还回去）
+    extras: HashMap<u64, u8>,
     /// 打开了防窥的会话
     holders: HashSet<u64>,
     /// 打开防窥的会话都结束了：接着开着，直到 [`release_privacy`]（最多到这个时刻，见模块说明）
@@ -297,6 +301,51 @@ impl Lease {
     pub fn can_fill_in(&self) -> bool {
         HUB.wants.lock().unwrap().usable
     }
+
+    /// 没有可采集的显示器、但补屏还没认出来：叫醒管理线程再看一次（不加额外的块数）
+    pub fn retry_fill_in(&self) {
+        HUB.wants.lock().unwrap().poke();
+    }
+
+    /// 控制端点“新增虚拟显示器”（或者没有可采集的显示器时自动补）：驱动只在启用时读设置文件，
+    /// 管理线程会先停再启用，按新的块数重来（见 [`super::plan::Step::Reconfigure`]）。到上限就不加
+    pub fn add_virtual_display(&self) {
+        let mut w = HUB.wants.lock().unwrap();
+        if !w.sessions.contains(&self.session_id) || max_virtual_displays() == 0 {
+            return;
+        }
+        let n = w.extras.entry(self.session_id).or_default();
+        if *n < MAX_VIRTUAL {
+            *n += 1;
+            tracing::info!(session_id = self.session_id, count = *n, "the controller added a virtual display");
+        }
+        publish(&w);
+        w.poke();
+    }
+}
+
+/// 这台被控端最多能有几块虚拟显示器（0 = 不加；只有 Windows 装了驱动支持多块，macOS 的补屏是系统自带的一块）
+pub fn max_virtual_displays() -> u8 {
+    #[cfg(windows)]
+    {
+        if device::usable() { MAX_VIRTUAL } else { 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// 桌面上的虚拟显示器叫什么（和 `DisplayInfo::name` 一样）：让控制端标出哪些是加出来的
+pub fn virtual_names() -> HashSet<String> {
+    #[cfg(windows)]
+    {
+        topology::virtual_names()
+    }
+    #[cfg(not(windows))]
+    {
+        HashSet::new()
+    }
 }
 
 impl Drop for Lease {
@@ -304,6 +353,7 @@ impl Drop for Lease {
         let now = Instant::now();
         let mut w = HUB.wants.lock().unwrap();
         w.sessions.remove(&self.session_id);
+        w.extras.remove(&self.session_id);
         if w.holders.remove(&self.session_id) && w.holders.is_empty() {
             // 打开防窥的都走了：接着开着，远程控制结束了才关（先锁屏，或者给断线的重连的时间，见 host::ending）
             w.linger = Some(now + PRIVACY_HOLD_MAX);

@@ -588,6 +588,10 @@ pub struct HostHello {
     /// 只能看一个
     #[cbor(n(10), default)]
     pub streams: u8,
+    /// 这台被控端最多能同时有几块虚拟显示器（0 = 不能加，见 [`ControllerMsg::AddVirtualDisplay`]）。
+    /// 旧版本没有这个字段（默认 0），界面也就不显示新增按钮
+    #[cbor(n(11), default)]
+    pub max_virtual_displays: u8,
 }
 
 impl HostHello {
@@ -684,6 +688,10 @@ pub struct DisplayInfo {
     pub height: u32,
     #[n(6)]
     pub primary: bool,
+    /// 这块是 Airhand 加的虚拟显示器（控制端据此数已经加了几块）。旧版本没有这个字段，默认 `false`
+    #[cbor(n(7), default)]
+    #[serde(rename = "virtual", default)]
+    pub virtual_display: bool,
 }
 
 open_enum! {
@@ -780,6 +788,10 @@ pub enum ControllerMsg {
     /// 远程终端（见 [`crate::terminal`]）。不认识的（对方版本新增的）是 `None`：跳过
     #[n(14)]
     Terminal(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermRequest>),
+    /// 请被控端加一块虚拟显示器：没接显示器（或显示器关了电源）时补屏，也可以手动多开一块。
+    /// 被控端不支持、或者已经到上限时什么也不做（能加几块在握手的 `max_virtual_displays` 里说了）
+    #[n(15)]
+    AddVirtualDisplay,
 }
 
 impl ControllerMsg {
@@ -797,7 +809,8 @@ impl ControllerMsg {
             | Self::Direct(_)
             | Self::Mic { .. }
             | Self::Privacy { .. }
-            | Self::Terminal(_) => SessionLane::Control,
+            | Self::Terminal(_)
+            | Self::AddVirtualDisplay => SessionLane::Control,
         }
     }
 }
@@ -1373,6 +1386,7 @@ mod tests {
             actions: vec![SystemAction::Unknown(40), SystemAction::Home],
             shown: vec![0],
             streams: 9,
+            max_virtual_displays: 4,
         };
         let back: HostHello = minicbor::decode(&minicbor::to_vec(&hello).unwrap()).unwrap();
         assert_eq!(back.codecs, hello.codecs);
@@ -1382,6 +1396,7 @@ mod tests {
         assert_eq!(back.shown, [0]);
         // 最多几路不超过本端的上限；不说（0）就是只能看一个
         assert_eq!(back.max_streams(), crate::MAX_STREAMS);
+        assert_eq!(back.max_virtual_displays, 4);
         let one = HostHello { streams: 0, ..back };
         assert_eq!(one.max_streams(), 1);
 
@@ -1454,6 +1469,10 @@ mod tests {
         assert_eq!(on.lane(), SessionLane::Control);
         let back: ControllerMsg = minicbor::decode(&minicbor::to_vec(&on).unwrap()).unwrap();
         assert!(matches!(back, ControllerMsg::Privacy { on: true }));
+        let add = ControllerMsg::AddVirtualDisplay;
+        assert_eq!(add.lane(), SessionLane::Control);
+        let back: ControllerMsg = minicbor::decode(&minicbor::to_vec(&add).unwrap()).unwrap();
+        assert!(matches!(back, ControllerMsg::AddVirtualDisplay));
 
         // 按钮不认识的输入事件：解得出来，被控端不执行
         let e = InputEvent::MouseButton {

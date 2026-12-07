@@ -199,9 +199,10 @@ const COMMON: [(u32, u32); 10] = [
     (3440, 1440),
 ];
 
-/// 设置文件的内容：一个显示器，`mode` 排第一（首选），再加上几个常见的分辨率（都是 60 Hz）。
+/// 设置文件的内容：`count` 个显示器，`mode` 排第一（首选），再加上几个常见的分辨率（都是 60 Hz）。
 /// 不写全局的刷新率：驱动会把它们和每个分辨率组合一遍，和单独写的重复
-pub(super) fn settings_xml(mode: Mode) -> String {
+pub(super) fn settings_xml(mode: Mode, count: u8) -> String {
+    let count = count.clamp(1, super::MAX_VIRTUAL);
     let mut list: Vec<(u32, u32, Vec<u32>)> = Vec::new();
     let mut rates = vec![mode.hz.clamp(24, 240)];
     if rates[0] != 60 {
@@ -213,10 +214,10 @@ pub(super) fn settings_xml(mode: Mode) -> String {
             list.push((w, h, vec![60]));
         }
     }
-    let mut out = String::from(
+    let mut out = format!(
         "<?xml version='1.0' encoding='utf-8'?>\n\
          <!-- Written by Airhand before it enables its virtual display: edits are overwritten. -->\n\
-         <vdd_settings>\n    <monitors>\n        <count>1</count>\n    </monitors>\n\
+         <vdd_settings>\n    <monitors>\n        <count>{count}</count>\n    </monitors>\n\
          \x20   <gpu>\n        <friendlyname>default</friendlyname>\n    </gpu>\n    <resolutions>\n",
     );
     for (w, h, rates) in list {
@@ -273,10 +274,11 @@ fn make_settings_dir() -> Result<PathBuf> {
 }
 
 /// 重写设置文件（启用之前，见模块说明）
-pub(super) fn write_settings(mode: Mode) -> Result<()> {
+pub(super) fn write_settings(mode: Mode, count: u8) -> Result<()> {
     let dir = make_settings_dir()?;
     let path = dir.join("vdd_settings.xml");
-    std::fs::write(&path, settings_xml(mode)).with_context(|| format!("writing {}", path.display()))
+    std::fs::write(&path, settings_xml(mode, count))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 // ───────────────────────────── 安装 / 卸载 ─────────────────────────────
@@ -434,7 +436,7 @@ pub fn install(inf: &Path) -> Result<Installed> {
         return Ok(Installed::Foreign);
     }
     // 设置文件先写好：设备第一次启动时就读到它
-    write_settings(Mode::default())?;
+    write_settings(Mode::default(), 1)?;
     let dir = settings_dir();
     RegKey::predef(HKEY_LOCAL_MACHINE)
         .create_subkey(DRIVER_KEY)
@@ -540,11 +542,14 @@ mod tests {
     /// 想要的分辨率排第一（驱动把第一个当作首选），常见的分辨率不重复，没有全局的刷新率
     #[test]
     fn settings_put_the_wanted_mode_first() {
-        let xml = settings_xml(Mode {
-            width: 2560,
-            height: 1440,
-            hz: 144,
-        });
+        let xml = settings_xml(
+            Mode {
+                width: 2560,
+                height: 1440,
+                hz: 144,
+            },
+            1,
+        );
         let first = xml.find("<width>").unwrap();
         assert!(xml[first..].starts_with("<width>2560</width>\n            <height>1440</height>\n            <refresh_rate>144</refresh_rate>\n            <refresh_rate>60</refresh_rate>"));
         assert_eq!(
@@ -557,7 +562,8 @@ mod tests {
         assert!(xml.contains("<count>1</count>"));
         // XML 注释里不能有 --
         assert!(!xml.replace("<!--", "").replace("-->", "").contains("--"));
-        let plain = settings_xml(Mode::default());
+        let plain = settings_xml(Mode::default(), 1);
+        assert!(settings_xml(Mode::default(), 3).contains("<count>3</count>"));
         assert_eq!(
             plain.matches("<refresh_rate>60</refresh_rate>").count(),
             COMMON.len()

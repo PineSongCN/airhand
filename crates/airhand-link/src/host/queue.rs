@@ -275,6 +275,7 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: true,
+            virtual_display: false,
         }
     }
 
@@ -299,6 +300,7 @@ mod tests {
             actions: vec![],
             shown: vec![0],
             streams: 1,
+            max_virtual_displays: 0,
         })
     }
 

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use super::block::Blocker;
-use super::plan::{Plan, Step, Wants};
+use super::plan::{Plan, Step, Wants, desired};
 use super::{HUB, Mode, device, fail, topology};
 use crate::host::desktop;
 
@@ -60,6 +60,11 @@ fn run() {
             let wants = Wants {
                 privacy: w.privacy(now),
                 sessions: w.sessions(now),
+                extras: w
+                    .extras
+                    .values()
+                    .fold(0u8, |a, b| a.saturating_add(*b))
+                    .min(super::MAX_VIRTUAL),
             };
             (wants, w.stopping)
         };
@@ -108,8 +113,8 @@ fn run() {
             Step::Idle => {
                 busy = false;
                 failures = 0;
-                if facts.virtual_active && !mode_set {
-                    match topology::apply_mode(mode) {
+                if facts.virtual_active > 0 && !mode_set {
+                    match topology::apply_modes(mode) {
                         Ok(true) => mode_set = true,
                         Ok(false) => {}
                         Err(e) => {
@@ -129,12 +134,14 @@ fn run() {
                 }
             }
             Step::Enable => {
-                info!(?mode, "enabling the virtual display");
-                if let Err(e) = device::write_settings(mode) {
+                let count = desired(wants, &facts).max(1);
+                info!(?mode, count, "enabling the virtual display");
+                if let Err(e) = device::write_settings(mode, count) {
                     warn!("{e:#}");
                 }
                 match device::set_enabled(true) {
                     Ok(()) => {
+                        plan.enable_succeeded();
                         enabled_at = Some(now);
                         mode_set = false;
                         bump();
@@ -147,10 +154,43 @@ fn run() {
                     }
                 }
             }
+            Step::Reconfigure(count) => {
+                // 驱动只在启用时读设置文件：先停用、按新的块数写，再启用
+                info!(count, "changing the number of virtual displays");
+                let mut ok = true;
+                if let Err(e) = device::set_enabled(false) {
+                    warn!("can't stop the virtual display: {e:#}");
+                    ok = false;
+                } else {
+                    plan.enable_succeeded();
+                }
+                if ok && let Err(e) = device::write_settings(mode, count) {
+                    warn!("{e:#}");
+                    ok = false;
+                }
+                if ok {
+                    match device::set_enabled(true) {
+                        Ok(()) => {
+                            plan.enable_succeeded();
+                            enabled_at = Some(now);
+                            mode_set = false;
+                            bump();
+                        }
+                        Err(e) => {
+                            warn!("can't start the virtual display: {e:#}");
+                            ok = false;
+                        }
+                    }
+                }
+                if !ok {
+                    plan.reconfigure_failed(now);
+                }
+            }
             Step::Disable => {
                 info!("disabling the virtual display");
                 match device::set_enabled(false) {
                     Ok(()) => {
+                        plan.enable_succeeded();
                         enabled_at = None;
                         bump();
                     }
