@@ -53,6 +53,12 @@ $env:AIRHAND_SERVER_FP = "<服务器证书指纹>"
 npm run tauri build
 ```
 
+#### 一键打包（本机 Windows）
+
+仓库根目录的 `build-host.bat` 可以直接双击运行，用来给被控端更新安装包。它会把本机 MinGW/CMake 工具路径和 `%USERPROFILE%\.cargo\bin` 加进 `PATH`，只构建 NSIS 安装包，然后复制到根目录 `dist\Airhand_<版本>_x64-setup.exe`。**构建不需要管理员权限**；把 `dist` 里的安装包拷到被控端电脑运行即可更新被控端。
+
+脚本默认使用中转服务器 `111.229.181.38:4433`。要换成别的服务器，先在当前命令行执行 `set AIRHAND_SERVER=你的服务器:4433` 再双击脚本，或者直接改脚本里的默认值。证书指纹用 `AIRHAND_SERVER_FP` 传入，留空时是首次连接信任。
+
 macOS / Linux：
 
 ```bash
