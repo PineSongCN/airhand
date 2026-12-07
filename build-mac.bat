@@ -51,12 +51,14 @@ if errorlevel 1 (
   goto :fail
 )
 
-set "URL=https://github.com/PineSongCN/airhand/actions/workflows/build-mac.yml"
+set "URL=https://github.com/PineSongCN/airhand/actions?query=tag%%3A%TAG%"
 if not defined AIRHAND_NO_OPEN start "" "%URL%"
 
 echo.
 echo [OK] Tag %TAG% pushed. GitHub Actions is building arm64 and x64 DMGs.
-echo      Workflow: %URL%
+echo      Run list (filtered by tag): %URL%
+echo      If a workflow-file link shows Not found, open Actions - All workflows instead:
+echo      https://github.com/PineSongCN/airhand/actions
 echo      When it finishes, download artifacts macos-arm64 / macos-x64 and unzip them to get the .dmg files.
 if not defined AIRHAND_NO_PAUSE pause
 exit /b 0
