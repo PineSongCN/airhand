@@ -805,6 +805,14 @@ mod tests {
             request(ControllerMsg::Privacy { on: false }),
             Some(Request::Privacy(false))
         );
+        assert_eq!(
+            request(ControllerMsg::AddVirtualDisplay),
+            Some(Request::AddVirtualDisplay)
+        );
+        assert_eq!(
+            request(ControllerMsg::RemoveVirtualDisplay { index: 2 }),
+            Some(Request::RemoveVirtualDisplay(2))
+        );
         let wild = QualitySettings {
             fps: 0,
             ..QualitySettings::default()

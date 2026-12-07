@@ -1237,7 +1237,7 @@ kbd {
   background: var(--surface);
   color: var(--text);
 }
-/* 显示器标签（对方有好几个显示器时）：平铺在工具栏左边，点一下换一个 */
+/* 显示器标签：在控制码右边平铺，点一下换一个 */
 .display-tabs {
   flex: 0 1 auto;
   min-width: 0;

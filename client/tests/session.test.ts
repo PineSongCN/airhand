@@ -862,6 +862,25 @@ test("找不到显示器时自动加虚拟显示器，不报没有显示器；�
   assert.equal(adds().length, 1, "到上限不再加");
 });
 
+test("手动点加号：发加屏命令，对方回了带虚拟显示器的列表就结束等待", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const physical = { index: 0, name: "A", x: 0, y: 0, width: 1920, height: 1080, primary: true };
+  const virtual = { index: 1, name: "VDD1", x: 1920, y: 0, width: 1920, height: 1080, primary: false, virtual: true };
+  Object.assign(s, {
+    sid: 7, state: "live", notice: null, displays: [physical], maxVirtualDisplays: 4,
+    addingVirtualDisplay: false, virtualRequestAt: 0, layout() {}, updateView() {},
+  });
+
+  s.addVirtualDisplay();
+  assert.deepEqual(h.calls.filter((c) => Array.isArray(c) && c[0] === "addVirtualDisplay"), [["addVirtualDisplay", 7]]);
+  assert.equal(s.addingVirtualDisplay, true);
+
+  s.onEvent({ type: "displays", current: 0, shown: [0], displays: [physical, virtual] });
+  assert.equal(s.addingVirtualDisplay, false, "收到新列表就撤掉 loading");
+  assert.equal(s.virtualDisplayCount, 1, "新列表里标了 virtual 的才算加上");
+});
+
 test("关虚拟显示器：发关闭命令，对方回了列表就结束；对方说没关成就显示原因并解除等待", () => {
   const h = sessionHarness();
   const s = h.session;

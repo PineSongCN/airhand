@@ -273,19 +273,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
     <div className={`session-view ${immersive ? "immersive" : ""}`}>
       {immersive && <div className="hot-edge" />}
       <header ref={toolbarRef} className={`toolbar ${revealed ? "revealed" : ""}`}>
-        {/* 显示器标签常显：左边平铺，点哪个看哪个（放到单独的窗口里的也在这里，点它切过去） */}
-        <DisplayTabs s={s} onToast={setToast} />
-        {/* 新增虚拟显示器：显示器标签右边的加号按钮，常显（没显示器、显示器关了时也会自动补） */}
-        <button
-          className={`display-add ${s.addingVirtualDisplay ? "busy" : ""}`}
-          type="button"
-          title={t("session.addVirtualDisplay")}
-          aria-label={t("session.addVirtualDisplay")}
-          disabled={s.addingVirtualDisplay}
-          onClick={() => s.addVirtualDisplay()}
-        >
-          <IconPlus size={16} />
-        </button>
         {/* 像浏览器的地址栏：连的是哪台、现在怎么样 */}
         <div className="addr">
           {immersive && multi ? (
@@ -314,6 +301,19 @@ export function SessionView({ s }: { s: RemoteSession }) {
           >
             {fmtCode(s.code)}
           </span>
+          {/* 显示器标签在控制码右边常显：点哪个看哪个（放到单独窗口里的点它切过去） */}
+          <DisplayTabs s={s} onToast={setToast} />
+          {/* 新增虚拟显示器：显示器标签右边的加号按钮，常显 */}
+          <button
+            className={`display-add ${s.addingVirtualDisplay ? "busy" : ""}`}
+            type="button"
+            title={t("session.addVirtualDisplay")}
+            aria-label={t("session.addVirtualDisplay")}
+            disabled={s.addingVirtualDisplay}
+            onClick={() => s.addVirtualDisplay()}
+          >
+            <IconPlus size={16} />
+          </button>
 
           <div className="addr-stats">
             {live ? (

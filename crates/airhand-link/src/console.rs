@@ -1048,6 +1048,20 @@ mod tests {
                 stream: 0
             })
         ));
+        // 界面的加号 / 关闭按钮发的命令（client/src/lib/api.ts 的 Command）
+        let r: Request =
+            serde_json::from_str(r#"{"id":5,"cmd":"addVirtualDisplay","sid":7}"#).unwrap();
+        assert!(matches!(
+            r.call,
+            Call::Session(Command::AddVirtualDisplay { sid: 7 })
+        ));
+        let r: Request =
+            serde_json::from_str(r#"{"id":6,"cmd":"removeVirtualDisplay","sid":7,"index":2}"#)
+                .unwrap();
+        assert!(matches!(
+            r.call,
+            Call::Session(Command::RemoveVirtualDisplay { sid: 7, index: 2 })
+        ));
         let r: Request = serde_json::from_str(r#"{"id":4,"cmd":"ping"}"#).unwrap();
         assert!(matches!(r.call, Call::Ping));
         assert!(serde_json::from_str::<Request>(r#"{"id":1,"cmd":"nope"}"#).is_err());

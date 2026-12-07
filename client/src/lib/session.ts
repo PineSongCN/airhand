@@ -77,6 +77,8 @@ export const SCALE_MODES: ScaleMode[] = ["fit", "native"];
 /** 本地放大的倍率（原始大小的几倍，显示方式菜单里列的几档）：只放大控制端已收到的画面，不改变被控端的分辨率 */
 export const ZOOM_LEVELS = [1.5, 2, 2.5, 3, 3.5, 4] as const;
 const MAX_ZOOM = ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
+/** 虚拟显示器要停启驱动、等 Windows 认出来，6 秒太早：常常见到失败时它还在加 */
+const VIRTUAL_DISPLAY_WAIT_MS = 20_000;
 
 export interface Stats {
   fps: number;
@@ -858,17 +860,19 @@ export class RemoteSession implements GamepadTarget {
     this.addingVirtualDisplay = true;
     this.command({ cmd: "addVirtualDisplay", sid: this.sid });
     this.emit();
-    // 对方加了显示器会发 displays 事件；没回（旧版本）就过一会儿放开按钮并说明没加上
+    // 对方加了显示器会发 displays 事件；一直没回（旧版本 / 驱动没装上）就放开按钮并说明没加上
     clearTimeout(this.virtualTimer);
     this.virtualTimer = setTimeout(() => {
       if (this.addingVirtualDisplay) {
-        this.notice = this.displays.length === 0
-          ? { kind: "noDisplays" }
-          : { kind: "virtualDisplayFailed", action: "add", detail: "no reply from the remote computer" };
+        this.notice = {
+          kind: "virtualDisplayFailed",
+          action: "add",
+          detail: "the remote computer didn't report a new display in time",
+        };
         this.addingVirtualDisplay = false;
         this.emit();
       }
-    }, 6000);
+    }, VIRTUAL_DISPLAY_WAIT_MS);
   }
 
   /**
@@ -887,12 +891,12 @@ export class RemoteSession implements GamepadTarget {
         this.notice = {
           kind: "virtualDisplayFailed",
           action: "remove",
-          detail: "no reply from the remote computer",
+          detail: "the remote computer didn't report the display change in time",
         };
         this.removingVirtualDisplay = false;
         this.emit();
       }
-    }, 6000);
+    }, VIRTUAL_DISPLAY_WAIT_MS);
   }
 
   /** 音画同步当前是否生效（开关打开且正在播放声音） */
