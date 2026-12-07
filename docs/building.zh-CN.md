@@ -89,6 +89,8 @@ npm run tauri build
 
 ### macOS 说明
 
+在 Windows 上不能直接打 `.dmg`，但仓库根目录的 `build-mac.bat`（桌面启动器 `Build Airhand Mac.bat`）会推送一个 `mac-<时间戳>` tag，触发 GitHub Actions 的 `build-mac.yml` 在 macOS runner 上同时构建 arm64 和 x64 两个 DMG。等 workflow 跑完，从对应 run 的 Artifacts 下载 `macos-arm64` / `macos-x64`，解压就是 `.dmg`。这个 workflow 复用发布流程的 `xcode-27` runner，换仓库时要有同名 runner 或改 `runs-on`。它打包的是**当前已提交的代码**，先提交并推送改动再运行。
+
 - 只要 .app 时用 `npm run tauri build -- --bundles app`；构建的是本机的架构（Apple 芯片是 arm64）
 - 程序只做了临时签名（ad-hoc），没有经过 Apple 公证：下载或隔空投送到别的 Mac 上会打不开（提示“已损坏”或“无法验证”，在访达里右键 → 打开也没用），要先执行一次 `xattr -dr com.apple.quarantine /Applications/Airhand.app`
 - 系统按签名记住授予的权限，而临时签名每次构建都会变：重新构建后要在“系统设置 → 隐私与安全性”里把 Airhand 删掉再重新授权。长期使用的话，在 `client/src-tauri/tauri.macos.conf.json` 里把 `signingIdentity` 换成自己的开发者证书

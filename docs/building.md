@@ -89,6 +89,8 @@ The output is under `client/src-tauri/target/release/`:
 
 ### macOS notes
 
+Windows cannot cross-compile `.dmg` bundles, but `build-mac.bat` in the repository root (desktop launcher `Build Airhand Mac.bat`) pushes a `mac-<timestamp>` tag that triggers `build-mac.yml` on GitHub Actions. It builds both arm64 and x64 DMGs on a macOS runner; when the workflow finishes, download the `macos-arm64` / `macos-x64` artifacts from that run and unzip them to get the `.dmg` files. The workflow reuses the release job's `xcode-27` runner, so a fork needs a runner with that label or a changed `runs-on`. It builds the **committed code**, so commit and push your changes first.
+
 - For just the .app use `npm run tauri build -- --bundles app`; it is built for the machine's own architecture (arm64 on Apple silicon)
 - The app is only ad-hoc signed, not notarized: a copy downloaded or AirDropped to another Mac won't open ("damaged" / "can't be verified"; right-click → Open doesn't help either), so run `xattr -dr com.apple.quarantine /Applications/Airhand.app` once first
 - macOS remembers granted permissions by code signature, and an ad-hoc signature changes with every build: after rebuilding, remove Airhand in System Settings → Privacy & Security and grant the permissions again. For long-term use, put your own Developer ID in `signingIdentity` in `client/src-tauri/tauri.macos.conf.json`
