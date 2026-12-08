@@ -10,8 +10,27 @@ cd /d "%~dp0"
 set "ROOT=%CD%"
 set "CLIENT=%ROOT%\client"
 
-rem Portable toolchain used on this machine: MinGW gcc/dlltool, pip cmake/ninja, cargo.
-set "PATH=%USERPROFILE%\.cargo\bin;%USERPROFILE%\.airhand-tools\mingw64\bin;%APPDATA%\Python\Python313\Scripts;%PATH%"
+rem Toolchain: cargo first, then MinGW gcc/dlltool and cmake/ninja.
+rem The portable .airhand-tools / pip paths are tried first. On machines where
+rem they are absent (gcc.exe not found), fall back to the CLion-bundled toolchain.
+rem Override any of them with AIRHAND_MINGW / AIRHAND_CMAKE / AIRHAND_NINJA.
+set "TOOLCHAIN_EXTRA=%USERPROFILE%\.airhand-tools\mingw64\bin;%APPDATA%\Python\Python313\Scripts"
+set "CLION=D:\software\CLion 2025.3.1\bin"
+if exist "%CLION%\mingw\bin\gcc.exe" set "TOOLCHAIN_EXTRA=%TOOLCHAIN_EXTRA%;%CLION%\mingw\bin"
+if exist "%CLION%\cmake\win\x64\bin\cmake.exe" set "TOOLCHAIN_EXTRA=%TOOLCHAIN_EXTRA%;%CLION%\cmake\win\x64\bin"
+if exist "%CLION%\ninja\win\x64\ninja.exe" set "TOOLCHAIN_EXTRA=%TOOLCHAIN_EXTRA%;%CLION%\ninja\win\x64"
+if defined AIRHAND_MINGW set "TOOLCHAIN_EXTRA=%AIRHAND_MINGW%;%TOOLCHAIN_EXTRA%"
+if defined AIRHAND_CMAKE set "TOOLCHAIN_EXTRA=%AIRHAND_CMAKE%;%TOOLCHAIN_EXTRA%"
+if defined AIRHAND_NINJA set "TOOLCHAIN_EXTRA=%AIRHAND_NINJA%;%TOOLCHAIN_EXTRA%"
+set "PATH=%USERPROFILE%\.cargo\bin;%TOOLCHAIN_EXTRA%;%PATH%"
+
+rem Use Ninja consistently (CMake remembers the generator in CMakeCache.txt;
+rem a leftover cache from a different generator makes the build fail).
+set "CMAKE_GENERATOR=Ninja"
+for /d %%H in ("%CLIENT%\src-tauri\target\release\build\opusic-sys\*") do (
+  if exist "%%H\out\build\CMakeCache.txt" del /F /Q "%%H\out\build\CMakeCache.txt" >nul 2>&1
+  if exist "%%H\out\build\CMakeFiles" rmdir /S /Q "%%H\out\build\CMakeFiles" >nul 2>&1
+)
 
 rem Node.js: WorkBuddy-managed portable Node, then common system installs.
 set "NODE_DIR="
@@ -35,6 +54,17 @@ where cargo >nul 2>&1
 if errorlevel 1 (
   echo [ERROR] cargo not found. Install Rust first.
   goto :fail
+)
+
+rem Sync MinGW runtime DLLs from the active toolchain into windows/mingw/.
+rem Import names differ between toolchains (plain vs _64-suffixed) and the
+rem C++ runtime has transitive deps (libstdc++ -> libgcc_s -> libwinpthread),
+rem so copy EVERY lib*.dll from the active toolchain rather than a fixed list.
+rem tauri.windows.conf.json bundles windows/mingw/* as a whole.
+set "GCC_BIN="
+for /f "delims=" %%G in ('where gcc 2^>nul') do if not defined GCC_BIN set "GCC_BIN=%%~dpG"
+if defined GCC_BIN (
+  for %%F in ("%GCC_BIN%lib*.dll") do if exist "%%F" copy /Y "%%F" "%CLIENT%\src-tauri\windows\mingw\" >nul
 )
 
 if not defined AIRHAND_SERVER set "AIRHAND_SERVER=111.229.181.38:4433"
@@ -69,10 +99,16 @@ if not defined SETUP (
 )
 
 if not exist "%ROOT%\dist" mkdir "%ROOT%\dist"
+for %%F in ("%SETUP%") do set "SETUP_NAME=%%~nxF"
+rem Keep only the latest installer in dist. Stale packages are confusing and
+rem could be installed by mistake. Skip locked ones (e.g. an open installer)
+rem with a warning instead of failing the whole build.
+for %%F in ("%ROOT%\dist\Airhand_*.exe") do (
+  if /I not "%%~nxF"=="%SETUP_NAME%" del /F /Q "%%F" >nul 2>&1
+  if exist "%%F" echo [WARN] Cannot remove locked stale package: %%~nxF
+)
 copy /Y "%SETUP%" "%ROOT%\dist\" >nul
 if errorlevel 1 goto :fail
-
-for %%F in ("%SETUP%") do set "SETUP_NAME=%%~nxF"
 if not defined AIRHAND_NO_OPEN start "" "%ROOT%\dist"
 echo.
 echo [OK] Installer: %ROOT%\dist\%SETUP_NAME%

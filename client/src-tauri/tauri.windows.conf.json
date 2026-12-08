@@ -10,8 +10,7 @@
       "windows/vdd/MttVDD.dll": "vdd/MttVDD.dll",
       "windows/vdd/LICENSE.txt": "vdd/LICENSE.txt",
       "windows/usbip/LICENSE.txt": "usbip/LICENSE.txt",
-      "windows/mingw/libstdc++_64-6.dll": "libstdc++_64-6.dll",
-      "windows/mingw/libgcc_s_seh_64-1.dll": "libgcc_s_seh_64-1.dll"
+      "windows/mingw/*": "./"
     }
   }
 }

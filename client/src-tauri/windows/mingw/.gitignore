@@ -1,0 +1,3 @@
+# MinGW runtime DLLs are synced from the active toolchain at build time by
+# build-host.bat. Do not commit machine-specific binaries (libstdc++ is ~26 MB).
+lib*.dll
