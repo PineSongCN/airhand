@@ -85,7 +85,10 @@ pub fn lookup(code: &str) -> Option<Key> {
         "F8" => Scan(0x42, false),
         "F9" => Scan(0x43, false),
         "F10" => Scan(0x44, false),
-        "NumLock" => Scan(0x45, true),
+        // NumLock 不是 E0 扩展键（微软 Keyboard Input Overview 的 Extended-Key Flag）：
+        // 0x45 才是 NumLock，E0 45 是 Pause 的兼容码。写成扩展键会让远端按 NumLock 变成 Pause，
+        // NumLock 状态切不过来，小键盘数字就被当成 Home / 方向键。
+        "NumLock" => Scan(0x45, false),
         "ScrollLock" => Scan(0x46, false),
         "Numpad7" => Scan(0x47, false),
         "Numpad8" => Scan(0x48, false),
@@ -248,8 +251,8 @@ pub fn code(scan: u16, extended: bool) -> Option<&'static str> {
         (0x42, false) => "F8",
         (0x43, false) => "F9",
         (0x44, false) => "F10",
-        // NumLock 是 E0 扩展键（和 Pause 共用 0x45，Pause 没有扩展标志，见上面的 `Vk`）
-        (0x45, true) => "NumLock",
+        // NumLock 不是 E0 扩展键：0x45 是 NumLock，E0 45 是 Pause 的兼容码（见 `lookup`）
+        (0x45, false) => "NumLock",
         (0x46, false) => "ScrollLock",
         (0x47, false) => "Numpad7",
         (0x48, false) => "Numpad8",
@@ -331,4 +334,34 @@ pub fn code(scan: u16, extended: bool) -> Option<&'static str> {
         _ => return None,
     };
     Some(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Key, code, lookup};
+
+    /// NumLock 不是扩展键，E0 45 是 Pause 的兼容码（微软 Keyboard Input Overview）。
+    #[test]
+    fn numlock_is_not_extended() {
+        assert_eq!(lookup("NumLock"), Some(Key::Scan(0x45, false)));
+        // 控制端键盘钩子会把扫描码转回 code，两张表必须一致
+        assert_eq!(code(0x45, false), Some("NumLock"));
+        assert_eq!(code(0x45, true), None);
+    }
+
+    /// 小键盘上只有除号和回车是 E0 扩展键，数字、小数点、运算符都不是。
+    #[test]
+    fn numpad_extended_flags() {
+        assert_eq!(lookup("NumpadDivide"), Some(Key::Scan(0x35, true)));
+        assert_eq!(lookup("NumpadEnter"), Some(Key::Scan(0x1C, true)));
+        for code in [
+            "Numpad0", "Numpad1", "Numpad5", "Numpad9", "NumpadDecimal",
+            "NumpadAdd", "NumpadSubtract", "NumpadMultiply", "NumpadEqual",
+        ] {
+            assert!(
+                matches!(lookup(code), Some(Key::Scan(_, false))),
+                "{code} should not be an extended key"
+            );
+        }
+    }
 }
