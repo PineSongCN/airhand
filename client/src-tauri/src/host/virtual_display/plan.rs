@@ -83,10 +83,10 @@ pub(super) enum Step {
 pub(super) const SETTLE: Duration = Duration::from_secs(2);
 /// 补着屏时接上了新的显示器：停用虚拟显示器之后等这么久，Windows 还没把它放回桌面就再补屏
 pub(super) const PROBE: Duration = Duration::from_secs(8);
-    /// 撤下拔掉的显示器没成（或者 Windows 又把它放回去了）：过这么久再试
-    pub(super) const PRUNE_RETRY: Duration = Duration::from_secs(5);
-    /// 认出了虚拟显示器、它却没接到桌面：过这么久再试着接一次（别每半秒改一次显示设置）
-    pub(super) const ACTIVATE_RETRY: Duration = Duration::from_secs(5);
+/// 撤下拔掉的显示器没成（或者 Windows 又把它放回去了）：过这么久再试
+pub(super) const PRUNE_RETRY: Duration = Duration::from_secs(5);
+/// 认出了虚拟显示器、它却没接到桌面：过这么久再试着接一次（别每半秒改一次显示设置）
+pub(super) const ACTIVATE_RETRY: Duration = Duration::from_secs(5);
 /// 桌面上的本机显示器看起来拔掉了这么久才算（插拔的那一下设备节点可能一闪而过：别为它把好好的显示器撤下来）
 pub(super) const STALE_SETTLE: Duration = Duration::from_secs(2);
 /// 停用虚拟显示器失败了：过这么久再试。显示器刚插上、Windows 还在处理时停用会失败（实测：等了 5 秒，
@@ -153,7 +153,6 @@ impl Plan {
     pub fn enable_succeeded(&mut self) {
         self.retry_at = None;
     }
-
 
     fn reconfigure(&self, now: Instant, count: u8) -> Step {
         if self.retry_at.is_some_and(|t| now < t) {
@@ -258,9 +257,9 @@ impl Plan {
             && f.virtual_connected > 0
             && f.virtual_active == 0
         {
-            let due = self.activating_at.is_none_or(|t| {
-                now.saturating_duration_since(t) >= ACTIVATE_RETRY
-            });
+            let due = self
+                .activating_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= ACTIVATE_RETRY);
             if due {
                 self.activating_at = Some(now);
                 return Step::Activate;
@@ -398,10 +397,7 @@ mod tests {
         assert_eq!(p.step(one, &facts(false, false, true), t0), Step::Enable);
         let first = facts(true, true, true);
         assert_eq!(p.step(one, &first, t0), Step::Idle);
-        let two = Wants {
-            extras: 2,
-            ..one
-        };
+        let two = Wants { extras: 2, ..one };
         assert_eq!(p.step(two, &first, t0), Step::Reconfigure(2));
         let both = Facts {
             virtual_connected: 2,
@@ -639,6 +635,9 @@ mod tests {
             ..connected_two.clone()
         };
         assert_eq!(p.step(two, &active, t0), Step::Idle);
-        assert_eq!(p.step(two, &connected_two, t0 + ACTIVATE_RETRY), Step::Activate);
+        assert_eq!(
+            p.step(two, &connected_two, t0 + ACTIVATE_RETRY),
+            Step::Activate
+        );
     }
 }

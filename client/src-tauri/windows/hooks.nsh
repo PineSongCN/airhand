@@ -20,6 +20,12 @@
 ; * 升级：复制文件之前运行旧版本的 `--stop`：停下这一份 Airhand（它的服务、托盘），否则 airhand.exe 正在使用，无法覆盖。
 ;   升级前本会话里开着托盘的话（它等着的命名事件 Local\Airhand.Quit 在），装好后以登录的用户的身份重新打开：
 ;   远程帮别人升级时，连接随之恢复；
+; * 命令行静默安装（`setup.exe /S`）：没有界面，按已有的安装选择方式、检查目录（/D=），复制文件前 --stop，装好服务 / 托盘之后
+;   再以登录用户的身份打开主窗口；不问虚拟显示器驱动、usbip-win2，不卸载旧版本（保留 config.toml）；
+; * 快速安装：检测到旧版本时安装包首页多一个"快速安装"按钮，点了之后退出当前安装窗口，另起一个 /S /P /UPDATE
+;   静默安装：关闭正在运行的 Airhand → 覆盖更新 → 启动服务 / 托盘并打开主窗口，不再问也不再点。
+;   这里不在页面回调里改模板的 $PassiveMode / $UpdateMode：hooks 比模板的 Var 声明早，那样引用会被编译器忽略；
+;   这两种方式和应用内自动更新的 /P 一样，都不额外要求用户确认；
 ; * 卸载：运行 `--uninstall`：删除这一份注册的服务、启动项、安装位置记录，让它的托盘退出。
 ; 卸载（不是升级）时还删除安装目录里程序运行时生成的文件（config.toml）、安装程序和 Tauri 记下的注册表项和应用数据目录
 ; （不管有没有勾选"删除应用程序数据"）、防火墙里为 airhand.exe 添加的规则、任务管理器"启动应用"里对它的启用 / 禁用记录
@@ -89,7 +95,8 @@ Var AirhandAdmin
 Var AirhandExisting
 ; 1：升级前本会话里开着托盘，装好后重新打开
 Var AirhandRelaunch
-
+; 静默安装时暂存 /D= 或注册表恢复出来的安装目录
+Var AirhandSavedDir
 ; 安装方式页面（MultiUser.nsh）上的说明：写清楚两种方式的区别
 LangString AirhandModeTop 2052 "为所有用户安装：Airhand 作为系统服务运行，锁屏、登录界面和 UAC 确认框也能被远程控制，开机后不用登录就能连上。$\r$\n$\r$\n仅为我安装：不需要管理员权限，但上面这些都不行，以管理员身份运行的窗口也只能看、不能操作。"
 LangString AirhandModeTop 1033 "For all users: Airhand runs as a system service, so the lock screen, the sign-in screen and UAC prompts can be controlled too, even before anyone signs in.$\r$\n$\r$\nJust for me: no administrator rights needed, but none of the above, and windows running as administrator can only be viewed."
@@ -116,6 +123,13 @@ LangString AirhandUserFailed 2052 "无法完成 Airhand 的安装（$0），Airh
 LangString AirhandUserFailed 1033 "Can't finish installing Airhand ($0), it won't run."
 LangString AirhandServiceFailed 2052 "无法安装 Airhand 系统服务（$0），本机将不能被远程控制。"
 LangString AirhandServiceFailed 1033 "Can't install the Airhand system service ($0), this computer can't be controlled remotely."
+; 检测到旧版本时的"快速安装"页面（见文件开头）
+LangString AirhandQuickTitle 2052 "快速安装"
+LangString AirhandQuickTitle 1033 "Quick install"
+LangString AirhandQuickText 2052 "检测到这台电脑上已经安装了 Airhand。$\r$\n$\r$\n点下面的按钮会自动关闭正在运行的 Airhand、完成更新，然后启动服务并打开主窗口。$\r$\n$\r$\n你的控制码和设置会保留，不需要再做其他操作。"
+LangString AirhandQuickText 1033 "An existing Airhand installation was detected.$\r$\n$\r$\nClick the button below to close the running Airhand, update it, then start the service and open the app. Your code and settings are kept; no further action is needed."
+LangString AirhandQuickButton 2052 "快速安装"
+LangString AirhandQuickButton 1033 "Quick install"
 
 ; 虚拟显示器驱动（见文件开头）
 LangString AirhandAskVdd 2052 "要安装虚拟显示器驱动吗？$\r$\n$\r$\n装上之后：$\r$\n• 这台电脑的显示器关了电源（或者没接显示器）也能被远程控制；$\r$\n• 控制端可以打开防窥模式：这台电脑的显示器全部黑屏、键盘鼠标不起作用，只有控制端看得到、操作得了。$\r$\n$\r$\n驱动来自开源项目 Virtual Display Driver（MIT 许可），平时停用着，不显示任何东西。Windows 可能会问是否安装发布者为$\"SignPath Foundation$\"的设备软件，请选择安装。$\r$\n$\r$\n以后也可以以管理员身份运行 airhand.exe --install-vdd 安装；卸载 Airhand 时可以选择一起删除。"
@@ -170,6 +184,48 @@ Function AirhandGuiInit
   Call AirhandCheckRunning
   Pop $0
 FunctionEnd
+
+; 检测到旧版本时的"快速安装"页面：点按钮后退出，另起一个静默安装进程做剩下的事。
+; 不在页面回调里给 $PassiveMode / $UpdateMode 赋值：hooks 比模板的 Var 声明早，
+; 那里引用这两个变量会被编译器当成未知变量忽略（见文件开头）。
+Function AirhandQuickPage
+  ${If} ${Silent}
+    Abort
+  ${EndIf}
+  ${If} $AirhandExisting == ""
+    Abort
+  ${EndIf}
+  Push $0
+  ClearErrors
+  ${GetOptions} $CMDLINE "/P" $0
+  ${IfNot} ${Errors}
+    ; 被动安装（应用内自动更新）：不显示这一页，照模板跳过
+    Pop $0
+    Abort
+  ${EndIf}
+  Pop $0
+  !insertmacro MUI_HEADER_TEXT "$(AirhandQuickTitle)" "$(AirhandQuickTitle)"
+  nsDialogs::Create 1018
+  Pop $0
+  ${NSD_CreateLabel} 0 0 100% 70u "$(AirhandQuickText)"
+  Pop $0
+  ${NSD_CreateButton} 0 80u 120u 16u "$(AirhandQuickButton)"
+  Pop $0
+  ${NSD_OnClick} $0 AirhandQuickStart
+  nsDialogs::Show
+  Pop $0
+FunctionEnd
+
+Function AirhandQuickStart
+  Push $0
+  ; /S 静默、/P 让模板跳过所有页面、/UPDATE 让模板不卸载旧版本（保留 config.toml）。
+  ; 新进程继承本进程的权限（为所有用户安装时本进程已提权），--stop / 覆盖 / 装好后打开主窗口都走静默安装那条路径。
+  Exec '"$EXEPATH" /S /P /UPDATE'
+  Pop $0
+  Quit
+FunctionEnd
+
+Page custom AirhandQuickPage
 
 ; 有没有管理员权限（和 MultiUser.nsh 的判断一样）
 !macro AIRHAND_CHECK_ADMIN UN
@@ -394,6 +450,16 @@ Function AirhandQuitBeforeInstall
   RMDir $INSTDIR
   Quit
 FunctionEnd
+; 静默安装时留住 /D= 或模板从注册表恢复出来的目录：AirhandBindInstall 会调用 MultiUser 的函数，
+; 那些函数会把 $INSTDIR 重置成默认值（Program Files / LOCALAPPDATA）。模板初始化时的占位目录可以丢。
+Function AirhandSaveInstDir
+  StrCpy $AirhandSavedDir $INSTDIR 12
+  ${If} $AirhandSavedDir == "placeholder\"
+    StrCpy $AirhandSavedDir ""
+  ${Else}
+    StrCpy $AirhandSavedDir $INSTDIR
+  ${EndIf}
+FunctionEnd
 !macro NSIS_HOOK_PREINSTALL
   ; 旧版本的卸载程序已经运行完了：清掉只给它用的环境变量，之后打开的 Airhand 不再继承（见文件开头）
   System::Call 'kernel32::SetEnvironmentVariableW(w "AIRHAND_UPGRADE", p 0)'
@@ -401,7 +467,11 @@ FunctionEnd
   ; 静默安装（/S）没有界面初始化：在这里按已有的安装选择方式、检查安装目录。不能问用户，需要管理员权限而没有、
   ; 或者目录不合适（/D= 指定的）时失败
   ${If} ${Silent}
+    Call AirhandSaveInstDir
     Call AirhandBindInstall
+    ${If} $AirhandSavedDir != ""
+      StrCpy $INSTDIR $AirhandSavedDir
+    ${EndIf}
     ${If} $AirhandExisting == "AllUsers"
     ${AndIf} $AirhandAdmin != 1
       SetErrorLevel 740 ; ERROR_ELEVATION_REQUIRED
@@ -510,9 +580,11 @@ FunctionEnd
       MessageBox MB_ICONEXCLAMATION "$(AirhandServiceFailed)" /SD IDOK
     ${EndIf}
   ${EndIf}
-  ; 升级前本会话里开着托盘：以登录的用户的身份重新打开（不是提升了权限的安装程序的身份）。
-  ; 完成页上勾着"运行 Airhand"的话还会再打开一次，单实例只留一个
-  ${If} $AirhandRelaunch = 1
+  ; 更新完成后打开主窗口：命令行静默安装（/S）、点了"快速安装"、或者升级前本会话里开着托盘。
+  ; 以登录的用户的身份打开（不是提升了权限的安装程序的身份）；完成页上勾着"运行 Airhand"的话还会再打开一次，单实例只留一个
+  ${If} ${Silent}
+  ${OrIf} $AirhandRelaunch = 1
+    DetailPrint "Starting Airhand…"
     nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
   ${EndIf}
 !macroend

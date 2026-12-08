@@ -106,6 +106,12 @@ Released builds of Airhand check GitHub Releases ([sqlpxc/airhand](https://githu
 - The channel and automatic checks are saved as `update_channel` and `check_updates` in `config.toml` (shared by all accounts when installed for all users). Downloads go to the temporary folder and are deleted on a later start
 - Only released builds (built by GitHub Actions) check for updates; your own builds don't by default and have no update options, see [Building → Updates](building.md#updates)
 
+### Silent and quick install on Windows
+
+- **Silent install from the command line**: `Airhand_<version>_x64-setup.exe /S` (add `/D=folder` to choose the install directory, at the end of the command line). When an older version is found it upgrades the same way it was installed, closes the running Airhand before copying files, and starts the service/tray and opens the main window afterwards. It doesn't ask about the virtual display or gamepad drivers and doesn't uninstall the old version, so `config.toml` (your code and settings) is kept. An all-users installation needs administrator rights: run the command line as administrator; without them it fails silently with exit code 740
+- **Quick install**: double-click the installer and, when an existing Airhand is detected, the first page shows a **Quick install** button. Clicking it skips all remaining pages and does the same as `/S`: close the running Airhand → upgrade → start the service/tray and open the main window, with no further questions or "Next" clicks. Without clicking it the normal installer flow (including "uninstall first") is unchanged
+- In-app updates (`/P`), silent installs (`/S`) and quick installs all open the main window afterwards. Any remote control session in progress is interrupted, and controllers reconnect automatically
+
 ## Configuration file
 
 Everything Airhand saves is in one `config.toml` (with comments). Settings → About in the main window also shows where it is:
