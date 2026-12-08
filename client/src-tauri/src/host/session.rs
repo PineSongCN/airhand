@@ -258,6 +258,8 @@ struct Desktop {
     /// 防窥模式的状态变了、改过显示设置
     privacy_changes: watch::Receiver<Privacy>,
     display_changes: watch::Receiver<u64>,
+    /// 异步补屏失败的原因（管理线程报上来的，同步校验失败在请求处理处直接回）
+    virtual_failures: watch::Receiver<Option<(VirtualDisplayAction, String)>>,
     /// 告诉过控制端的防窥状态（一样的不再发）
     privacy_sent: Option<Privacy>,
     /// 控制端在握手里要了防窥模式：确认了握手才打开（重放的握手消息不能让本机黑屏）
@@ -326,6 +328,8 @@ enum Tick {
     MicCheck,
     /// 防窥模式的状态变了
     Privacy,
+    /// 异步补屏失败了：把具体原因告诉控制端
+    VirtualDisplayFailed,
     /// 该看看是不是走 Wi-Fi、AWDL 开着了（macOS）
     Awdl,
     /// 这台电脑能不能接手柄变了（插不上、又插上了）
@@ -377,6 +381,7 @@ impl Desktop {
             },
             privacy_changes: screens.privacy_changes(),
             display_changes: screens.display_changes(),
+            virtual_failures: screens.failures(),
             screens,
             privacy_sent: None,
             privacy_at_start: false,
@@ -818,6 +823,8 @@ impl Platform for Desktop {
             _ = self.mic.owner.changed(), if self.mic.waiting() => Tick::MicCheck,
             _ = self.mic.tick.tick(), if self.mic.missing() => Tick::MicCheck,
             _ = self.privacy_changes.changed() => Tick::Privacy,
+            // 异步补屏失败：把被控端的具体原因回给控制端，别让它只等超时
+            _ = self.virtual_failures.changed() => Tick::VirtualDisplayFailed,
             // 虚拟显示器改了显示设置：马上重新列出显示器，不等定时检查
             _ = self.display_changes.changed() => Tick::Displays,
             () = awdl_due(&mut self.awdl_tick) => Tick::Awdl,
@@ -902,6 +909,12 @@ impl Platform for Desktop {
             }
             Tick::Mic(status) => self.send_mic(status)?,
             Tick::Privacy => self.send_privacy()?,
+            Tick::VirtualDisplayFailed => {
+                if let Some((action, detail)) = self.virtual_failures.borrow_and_update().clone() {
+                    self.out
+                        .send(&notice(Notice::VirtualDisplayFailed { detail, action }))?;
+                }
+            }
             Tick::Gamepad => {
                 let status = self.gamepad_changes.borrow_and_update().clone();
                 self.send_gamepad(status)?;

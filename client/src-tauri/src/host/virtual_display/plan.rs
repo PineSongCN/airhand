@@ -13,7 +13,8 @@
 //!   （例如重新打开了显示器的电源）也停用一下，让 Windows 把它放回桌面；先等一会儿（Windows 可能自己就放回去了，
 //!   它还在处理新显示器的时候停用常常失败）。放不回去（例如合着笔记本的盖子，接着但不能用）就过一会儿再补，
 //!   直到接着的显示器又有变化才再试。停用失败了过一会儿再试（[`Plan::disable_failed`]：只试一次的话虚拟显示器
-//!   就一直留着，接回来的显示器用不上）。最后一个会话结束后再留一会儿（等断线重连）；
+//!   就一直留着，接回来的显示器用不上）。Windows 认出了虚拟显示器却没把它接到桌面上（合盖、没有物理屏）
+//!   时主动接一次，不然桌面一直是空的（[`Step::Activate`]）。最后一个会话结束后再留一会儿（等断线重连）；
 //! * **拔掉的显示器还在桌面上**：拔掉最后一个显示器时 Windows 可能不改显示设置（实测：合着盖的笔记本拔掉 HDMI，
 //!   NVIDIA），那条路径照样在桌面上，画面都在它上面、再也不动了（见 `super::topology::monitor`）。
 //!   它不算本机的显示器在桌面上（连着 [`STALE_SETTLE`] 都是这样才算）：补屏。虚拟显示器出来时 Windows 实测会自己
@@ -72,6 +73,8 @@ pub(super) enum Step {
     Restore,
     /// 补着屏：把拔掉了、还在桌面上的本机显示器撤下来，只留虚拟显示器（见模块说明）
     Prune,
+    /// 虚拟显示器认出来了却没接到桌面（合盖、没有物理屏）：主动把它接上（见 [`Plan::step`]）
+    Activate,
     /// 停用虚拟显示器刚失败了：等一会儿再试（见 [`Plan::disable_failed`]）
     Backoff,
 }
@@ -80,8 +83,10 @@ pub(super) enum Step {
 pub(super) const SETTLE: Duration = Duration::from_secs(2);
 /// 补着屏时接上了新的显示器：停用虚拟显示器之后等这么久，Windows 还没把它放回桌面就再补屏
 pub(super) const PROBE: Duration = Duration::from_secs(8);
-/// 撤下拔掉的显示器没成（或者 Windows 又把它放回去了）：过这么久再试
-pub(super) const PRUNE_RETRY: Duration = Duration::from_secs(5);
+    /// 撤下拔掉的显示器没成（或者 Windows 又把它放回去了）：过这么久再试
+    pub(super) const PRUNE_RETRY: Duration = Duration::from_secs(5);
+    /// 认出了虚拟显示器、它却没接到桌面：过这么久再试着接一次（别每半秒改一次显示设置）
+    pub(super) const ACTIVATE_RETRY: Duration = Duration::from_secs(5);
 /// 桌面上的本机显示器看起来拔掉了这么久才算（插拔的那一下设备节点可能一闪而过：别为它把好好的显示器撤下来）
 pub(super) const STALE_SETTLE: Duration = Duration::from_secs(2);
 /// 停用虚拟显示器失败了：过这么久再试。显示器刚插上、Windows 还在处理时停用会失败（实测：等了 5 秒，
@@ -100,6 +105,8 @@ pub(super) struct Plan {
     physical_since: Option<Instant>,
     /// 上次撤下拔掉的显示器的时刻
     pruned_at: Option<Instant>,
+    /// 上次试着把认出来的虚拟显示器接到桌面的时刻
+    activating_at: Option<Instant>,
     /// 桌面上的本机显示器看起来都拔掉了（`physical_stale`、没有 `physical_active`）的时刻
     stale_since: Option<Instant>,
     /// 补着屏时接上了新的显示器的时刻（等 [`SETTLE`] 再停用虚拟显示器：Windows 可能自己就把它放回桌面了）
@@ -177,6 +184,9 @@ impl Plan {
         if !f.physical_stale {
             self.pruned_at = None;
         }
+        if f.physical_active || f.virtual_active > 0 {
+            self.activating_at = None;
+        }
         let desired = desired(wants, f);
         if wants.privacy {
             self.headless = None;
@@ -238,6 +248,22 @@ impl Plan {
                 } else {
                     Step::Idle
                 };
+            }
+        }
+        // 合盖、没接显示器的时候，Windows 认出了虚拟显示器却不一定把它接到桌面上：
+        // 没有 active 的输出，DXGI 就列不出画面，补屏等于没做。这里主动接一次。
+        // 放在 `desired > 1` 的 Idle 之前：手动加的多块也会走到这里。
+        if !f.physical_active
+            && !f.physical_stale
+            && f.virtual_connected > 0
+            && f.virtual_active == 0
+        {
+            let due = self.activating_at.is_none_or(|t| {
+                now.saturating_duration_since(t) >= ACTIVATE_RETRY
+            });
+            if due {
+                self.activating_at = Some(now);
+                return Step::Activate;
             }
         }
         // 手动加的多块：本机的显示器也在桌面上，照常留着，不用再管补屏/撤桌面
@@ -578,5 +604,41 @@ mod tests {
             p.step(SESSION, &facts(false, false, false), t0),
             Step::Enable
         );
+    }
+
+    /// 合盖、没有物理屏：虚拟显示器认出来了却没接到桌面上：主动接一次；没留住就过一会儿再接
+    #[test]
+    fn activates_a_virtual_display_left_off_the_desktop() {
+        let mut p = Plan::default();
+        let t0 = Instant::now();
+        let connected = Facts {
+            enabled: true,
+            virtual_connected: 1,
+            ..Facts::default()
+        };
+        assert_eq!(p.step(SESSION, &connected, t0), Step::Activate);
+        assert_eq!(p.step(SESSION, &connected, t0), Step::Idle);
+        assert_eq!(
+            p.step(SESSION, &connected, t0 + ACTIVATE_RETRY),
+            Step::Activate
+        );
+        // 手动加过一块（desired = 2）也一样，不会在 `desired > 1` 那里 Idle
+        let mut p = Plan::default();
+        let two = Wants {
+            extras: 1,
+            ..SESSION
+        };
+        let connected_two = Facts {
+            virtual_connected: 2,
+            ..connected
+        };
+        assert_eq!(p.step(two, &connected_two, t0), Step::Activate);
+        // 接上桌面之后不用再管；掉下来再接一次
+        let active = Facts {
+            virtual_active: 2,
+            ..connected_two.clone()
+        };
+        assert_eq!(p.step(two, &active, t0), Step::Idle);
+        assert_eq!(p.step(two, &connected_two, t0 + ACTIVATE_RETRY), Step::Activate);
     }
 }

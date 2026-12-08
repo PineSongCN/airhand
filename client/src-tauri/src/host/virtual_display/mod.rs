@@ -55,7 +55,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use airhand_proto::session::PrivacyState;
+use airhand_proto::session::{PrivacyState, VirtualDisplayAction};
 use tokio::sync::watch;
 
 /// 这个平台有防窥模式（告诉控制端它的状态，控制端才显示这个开关）
@@ -104,6 +104,8 @@ struct Hub {
     privacy: watch::Sender<Privacy>,
     /// 改过显示设置、启用停用过虚拟显示器就加一：会话据此马上重新列出显示器
     displays: watch::Sender<u64>,
+    /// 异步补屏失败的原因：同步校验失败由会话直接回传，异步的走这里告诉控制端
+    failure: watch::Sender<Option<(VirtualDisplayAction, String)>>,
 }
 
 #[derive(Default)]
@@ -171,6 +173,7 @@ static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
         detail: None,
     }),
     displays: watch::Sender::new(0),
+    failure: watch::Sender::new(None),
 });
 
 /// 被控端的设置允许防窥模式
@@ -216,6 +219,14 @@ fn fail(detail: String) {
     w.linger = None;
     w.failed = Some(detail);
     publish(&w);
+}
+
+/// 异步补屏 / 改块数失败：把原因告诉控制端（同步校验失败由 `host::session` 直接回传）
+#[cfg(windows)]
+pub(super) fn report_failure(action: VirtualDisplayAction, detail: String) {
+    tracing::warn!("virtual display {action:?} failed: {detail}");
+    // send_modify 每次都通知（send 遇到相同值会静默）；重复失败也要让控制端知道
+    let _ = HUB.failure.send_modify(|v| *v = Some((action, detail)));
 }
 
 /// 一个会话对虚拟显示器的需要（见模块说明）。丢掉时离开
@@ -295,6 +306,11 @@ impl Lease {
     /// 改过显示设置了（会话马上重新列出显示器）
     pub fn display_changes(&self) -> watch::Receiver<u64> {
         HUB.displays.subscribe()
+    }
+
+    /// 异步补屏失败的原因变了（失败时给控制端发 `VirtualDisplayFailed`）
+    pub fn failures(&self) -> watch::Receiver<Option<(VirtualDisplayAction, String)>> {
+        HUB.failure.subscribe()
     }
 
     /// 能补一块虚拟显示器（会话开始时没有显示器的话值得等它，见 [`APPEAR_WAIT`]）

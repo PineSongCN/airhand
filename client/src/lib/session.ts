@@ -698,6 +698,10 @@ export class RemoteSession implements GamepadTarget {
         if (ev.displays.some((d) => d.virtual)) {
           clearTimeout(this.virtualTimer);
           this.addingVirtualDisplay = false;
+          // 晚到的成功也撤掉黄条（显示器其实加出来了，只是比 20 秒的提示慢）
+          if (this.notice?.kind === "virtualDisplayFailed" && this.notice.action === "add") {
+            this.notice = null;
+          }
         }
         if (this.removingVirtualDisplay) {
           // 有虚拟显示器被关掉、这个会话已经没有虚拟的了：结束等待（还在加就继续等）

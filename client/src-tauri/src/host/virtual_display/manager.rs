@@ -6,7 +6,9 @@
 
 use std::time::{Duration, Instant};
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+
+use airhand_proto::session::VirtualDisplayAction;
 
 use super::block::Blocker;
 use super::plan::{Plan, Step, Wants, desired};
@@ -113,6 +115,10 @@ fn run() {
             Step::Idle => {
                 busy = false;
                 failures = 0;
+                // 补屏卡住时（VDD 启用着却没有输出上桌面）这里每轮留一条，方便 DebugView 定位
+                if facts.enabled && facts.virtual_active == 0 && !facts.physical_active {
+                    debug!(?facts, "no display on the desktop");
+                }
                 if facts.virtual_active > 0 && !mode_set {
                     match topology::apply_modes(mode) {
                         Ok(true) => mode_set = true,
@@ -138,6 +144,10 @@ fn run() {
                 info!(?mode, count, "enabling the virtual display");
                 if let Err(e) = device::write_settings(mode, count) {
                     warn!("{e:#}");
+                    super::report_failure(
+                        VirtualDisplayAction::Add,
+                        crate::host::capture::wire_detail(&e),
+                    );
                 }
                 match device::set_enabled(true) {
                     Ok(()) => {
@@ -148,8 +158,10 @@ fn run() {
                     }
                     Err(e) => {
                         warn!("{e:#}");
+                        let detail = crate::host::capture::wire_detail(&e);
+                        super::report_failure(VirtualDisplayAction::Add, detail.clone());
                         if wants.privacy {
-                            fail(crate::host::capture::wire_detail(&e));
+                            fail(detail);
                         }
                     }
                 }
@@ -160,12 +172,20 @@ fn run() {
                 let mut ok = true;
                 if let Err(e) = device::set_enabled(false) {
                     warn!("can't stop the virtual display: {e:#}");
+                    super::report_failure(
+                        VirtualDisplayAction::Add,
+                        crate::host::capture::wire_detail(&e),
+                    );
                     ok = false;
                 } else {
                     plan.enable_succeeded();
                 }
                 if ok && let Err(e) = device::write_settings(mode, count) {
                     warn!("{e:#}");
+                    super::report_failure(
+                        VirtualDisplayAction::Add,
+                        crate::host::capture::wire_detail(&e),
+                    );
                     ok = false;
                 }
                 if ok {
@@ -178,6 +198,10 @@ fn run() {
                         }
                         Err(e) => {
                             warn!("can't start the virtual display: {e:#}");
+                            super::report_failure(
+                                VirtualDisplayAction::Add,
+                                crate::host::capture::wire_detail(&e),
+                            );
                             ok = false;
                         }
                     }
@@ -240,7 +264,29 @@ fn run() {
                         mode_set = false;
                         bump();
                     }
-                    Err(e) => warn!("{e:#}"),
+                    Err(e) => {
+                        warn!("{e:#}");
+                        super::report_failure(
+                            VirtualDisplayAction::Add,
+                            crate::host::capture::wire_detail(&e),
+                        );
+                    }
+                }
+            }
+            Step::Activate => {
+                info!("the virtual display is connected but not on the desktop, attaching it");
+                match topology::isolate() {
+                    Ok(()) => {
+                        mode_set = false;
+                        bump();
+                    }
+                    Err(e) => {
+                        warn!("displays: {} — {e:#}", topology::describe());
+                        super::report_failure(
+                            VirtualDisplayAction::Add,
+                            crate::host::capture::wire_detail(&e),
+                        );
+                    }
                 }
             }
             Step::Restore => {
