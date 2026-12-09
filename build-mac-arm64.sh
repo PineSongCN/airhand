@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# 在本机 Apple Silicon 上打包 Airhand 的 macOS arm64 DMG。
+# 用法：./build-mac-arm64.sh
+# 可用 AIRHAND_SERVER / AIRHAND_SERVER_FP 覆盖默认的服务器地址与证书指纹。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT"
+
+export AIRHAND_SERVER="${AIRHAND_SERVER:-111.229.181.38:4433}"
+export PATH="$HOME/.local/bin:$PATH"
+
+for cmd in node npm npx python3 rustup rustc cargo git curl hdiutil; do
+  command -v "$cmd" >/dev/null 2>&1 || { echo "[ERROR] 缺少命令: $cmd" >&2; exit 1; }
+done
+
+# Rust 需要 1.85+（项目使用 edition 2024）。
+rust_minor="$(rustc -V | awk '{print $2}' | cut -d. -f2)"
+if (( rust_minor < 85 )); then
+  echo "[INFO] Rust 版本偏低，升级 stable"
+  rustup update stable
+fi
+
+# Homebrew 在受限环境里可能装不了，优先用 pip 的用户目录。
+if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+  echo "[INFO] 安装 cmake / ninja 到用户目录"
+  python3 -m pip install --user cmake ninja
+fi
+
+# Cargo 会改写 Cargo.lock，构建结束后还原（如果用户本来就有改动则不动）。
+lock_clean=1
+git diff --quiet -- client/src-tauri/Cargo.lock || lock_clean=0
+tmp_dirs=()
+cleanup() {
+  if (( lock_clean )); then
+    git restore -- client/src-tauri/Cargo.lock 2>/dev/null || true
+  else
+    echo "[WARN] client/src-tauri/Cargo.lock 原本就有改动，未自动还原" >&2
+  fi
+  for dir in "${tmp_dirs[@]}"; do
+    rm -rf "$dir"
+  done
+}
+trap cleanup EXIT
+
+echo "[INFO] 安装前端依赖"
+npm ci --no-audit --no-fund --prefix client
+
+# GitHub 代理不通时，codeload 直连通常仍可用：把 airhand-dock v0.3.0
+# 下载到本地，用临时 CARGO_HOME 里的 patch 替换 git 依赖，不改仓库文件。
+DOCK_DIR="${TMPDIR:-/tmp}/airhand-dock-v0.3.0"
+if [[ ! -f "$DOCK_DIR/Cargo.toml" ]]; then
+  echo "[INFO] 下载 airhand-dock v0.3.0 源码"
+  mkdir -p "$DOCK_DIR"
+  curl --noproxy '*' -fsSL \
+    https://codeload.github.com/sqlpxc/airhand-dock/tar.gz/refs/tags/v0.3.0 \
+    -o "$DOCK_DIR.tar.gz"
+  tar -xzf "$DOCK_DIR.tar.gz" -C "$DOCK_DIR" --strip-components=1
+fi
+
+cargo_home="$(mktemp -d)"
+tmp_dirs+=("$cargo_home")
+mkdir -p "$cargo_home"
+ln -sfn "${CARGO_HOME:-$HOME/.cargo}/registry" "$cargo_home/registry"
+printf '[patch."https://github.com/sqlpxc/airhand-dock"]\nairhand-dock = { path = "%s/crates/airhand-dock" }\n' \
+  "$DOCK_DIR" > "$cargo_home/config.toml"
+export CARGO_HOME="$cargo_home"
+
+VERSION="$(node -p 'require("./client/src-tauri/tauri.conf.json").version')"
+DMG_DIR="client/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg"
+APP_DIR="client/src-tauri/target/aarch64-apple-darwin/release/bundle/macos"
+DMG="$DMG_DIR/Airhand_${VERSION}_aarch64.dmg"
+
+echo "[INFO] 构建 Tauri 应用（$VERSION, arm64）"
+# 只让 Tauri 生成并签名 .app：它的 create-dmg 在本机要么 grep 正则报错，
+# 要么 Finder AppleScript 超时（-1712），都只是 DMG 美化步骤，跳过即可。
+rm -f "$DMG"
+set +e
+( cd client && npx tauri build --bundles app --target aarch64-apple-darwin )
+build_rc=$?
+set -e
+
+if [[ ! -x "$APP_DIR/Airhand.app/Contents/MacOS/airhand" ]]; then
+  echo "[ERROR] 编译失败，未生成 Airhand.app" >&2
+  exit "$build_rc"
+fi
+
+# 先卸载可能残留的临时卷，避免反复运行后堆积。
+for vol in /Volumes/dmg.*; do
+  [[ -d "$vol" ]] && hdiutil detach "$vol" -force >/dev/null 2>&1 || true
+done
+src="$(mktemp -d)"
+tmp_dirs+=("$src")
+cp -a "$APP_DIR/Airhand.app" "$src/"
+ln -s /Applications "$src/Applications"
+echo "[INFO] 用 hdiutil 生成 DMG"
+hdiutil create -srcfolder "$src" -volname Airhand -ov -format UDZO "$DMG"
+
+mkdir -p dist
+cp -f "$DMG" "dist/Airhand_${VERSION}_macos-arm64.dmg"
+echo "[OK] 产物: $ROOT/dist/Airhand_${VERSION}_macos-arm64.dmg"

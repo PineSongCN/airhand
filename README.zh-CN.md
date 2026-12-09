@@ -163,6 +163,7 @@ AIRHAND_SERVER=relay.example.com:4433 AIRHAND_SERVER_FP=<指纹> docker compose 
 | [安全](docs/security.zh-CN.md) | 加密和证书固定、防暴力猜码、控制码和重连凭证 |
 | [已知限制](docs/limitations.zh-CN.md) | 按平台列出的已知问题 |
 | [开发](docs/development.zh-CN.md) | 测试、调试工具、项目约定 |
+| [排障记录](docs/troubleshooting.zh-CN.md) | 合盖笔记本虚拟显示器补屏失败问题的诊断、修复与验证全过程 |
 
 ## 安全须知
 
