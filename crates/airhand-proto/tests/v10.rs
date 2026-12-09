@@ -466,3 +466,20 @@ fn stream_reports_and_quality_keep_their_wire_encoding() {
         "82038186181e190fa0190438f500f5"
     );
 }
+
+#[test]
+fn clipboard_images_keep_their_message_numbers() {
+    let host = HostMsg::ClipboardImage { png: vec![1, 2, 3] };
+    let wire = framing::to_vec(&host);
+    assert_eq!(hex(&wire), "82128143010203");
+    let back: HostMsg = framing::decode_known(&wire).unwrap();
+    assert!(matches!(back, HostMsg::ClipboardImage { png } if png == vec![1, 2, 3]));
+    assert!(matches!(host.lane(), SessionLane::Bulk));
+
+    let ctrl = ControllerMsg::ClipboardImage { png: vec![1, 2, 3] };
+    let wire = framing::to_vec(&ctrl);
+    assert_eq!(hex(&wire), "82118143010203");
+    let back: ControllerMsg = framing::decode_known(&wire).unwrap();
+    assert!(matches!(back, ControllerMsg::ClipboardImage { png } if png == vec![1, 2, 3]));
+    assert!(matches!(ctrl.lane(), SessionLane::Bulk));
+}

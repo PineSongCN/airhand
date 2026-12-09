@@ -2064,6 +2064,11 @@ mod tests {
             mouse: None,
             modifier_map: Default::default(),
             host_key: None,
+            privacy: None,
+            clipboard: None,
+            clipboard_at_start: None,
+            audio: None,
+            mic: None,
         }
     }
 

@@ -179,6 +179,8 @@ export class RemoteSession implements GamepadTarget {
   zoom = 1;
   /** 双向同步剪贴板文本 */
   clipboardSync = true;
+  /** 连上时把本机已有的剪贴板内容也发过去（工具栏"连接时同步"开关，默认关） */
+  clipboardAtStart = false;
   /** 播放远程声音（用户开关；实际只在当前查看的会话上播放） */
   audioEnabled = true;
   /** 音画同步开关（用户设置；实际只在播放声音时生效） */
@@ -197,6 +199,11 @@ export class RemoteSession implements GamepadTarget {
   privacyDetail: string | null = null;
   /** 要防窥模式（开关）：重连时在连接选项里带上，对方就一直保持防窥。跟着对方说的状态变 */
   privacyWanted = false;
+  /**
+   * 用户手动点的防窥意图，按设备保存：下次打开这台设备时用它。
+   * 和 privacyWanted 分开——后者跟随对端状态（别的控制端改了），但不该抹掉用户上次点的意图
+   */
+  privacyIntent = false;
   /** 对方能不能接本机的手柄（hello 之后对方会说）；对方不能接（手机、版本旧）、还没说时为 null：不发手柄 */
   gamepadState: GamepadSupport | null = null;
   /** 对方插不上虚拟手柄的原因（英文技术信息） */
@@ -220,6 +227,8 @@ export class RemoteSession implements GamepadTarget {
   /** 按设备记住的偏好：本机修饰键发成对方的哪个键（见 modifier-map.ts） */
   modifierMap: ModifierMap = {};
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
+  /** 功能开关（防窥、剪贴板、声音、麦克风、连接时同步）变了：记进我的设备，下次连上自动带上 */
+  onDevicePrefsChange: ((s: RemoteSession) => void) | null = null;
 
   /** 变化计数，供 React useSyncExternalStore 使用 */
   version = 0;
@@ -324,7 +333,21 @@ export class RemoteSession implements GamepadTarget {
   constructor(
     code: string,
     settings: QualitySettings,
-    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "modifierMap" | "swapCtrlCommand">,
+    saved?: Pick<
+      SavedDevice,
+      | "resume"
+      | "name"
+      | "os"
+      | "hostKey"
+      | "mouse"
+      | "modifierMap"
+      | "swapCtrlCommand"
+      | "privacy"
+      | "clipboard"
+      | "clipboardAtStart"
+      | "audio"
+      | "mic"
+    >,
     pairing?: string | null,
   ) {
     this.code = code;
@@ -335,6 +358,13 @@ export class RemoteSession implements GamepadTarget {
       this.hostName = saved.name;
       this.hostOs = saved.os;
       this.hostKey = saved.hostKey ?? null;
+      // 上次这台设备的功能开关：没记过的用默认值
+      this.clipboardSync = saved.clipboard ?? true;
+      this.clipboardAtStart = saved.clipboardAtStart ?? false;
+      this.audioEnabled = saved.audio ?? true;
+      this.micEnabled = saved.mic ?? false;
+      this.privacyWanted = saved.privacy ?? false;
+      this.privacyIntent = saved.privacy ?? false;
     }
     this.pairing = pairing ?? null;
     this.screen = document.createElement("div");
@@ -482,6 +512,7 @@ export class RemoteSession implements GamepadTarget {
           audio,
           view,
           privacy: this.privacyWanted,
+          clipboardAtStart: this.clipboardAtStart,
         },
         this.view,
         onEvent,
@@ -740,7 +771,8 @@ export class RemoteSession implements GamepadTarget {
       case "privacy":
         this.privacyState = ev.state;
         this.privacyDetail = ev.detail;
-        // 开关跟着对方说的变：别的控制端打开 / 关掉了、没能打开，都以对方的为准
+        // 重连时带上当前实际状态（别的控制端改了、开不了都以对方的为准），避免重连间隙露屏。
+        // 只覆盖 privacyWanted；用户意图 privacyIntent 不动（否则对方一次开不了就把下次的意图抹掉）。
         this.privacyWanted = ev.state === "on" || ev.state === "starting";
         break;
       case "gamepad": {
@@ -1444,6 +1476,7 @@ export class RemoteSession implements GamepadTarget {
     this.micEnabled = v;
     if (v) this.micError = null;
     this.syncMic();
+    this.onDevicePrefsChange?.(this);
     this.emit();
   }
 
@@ -1453,11 +1486,14 @@ export class RemoteSession implements GamepadTarget {
    */
   setPrivacy(on: boolean) {
     this.privacyWanted = on;
+    this.privacyIntent = on;
     if (this.sid !== null && this.privacyState !== null) {
       this.command({ cmd: "privacy", sid: this.sid, on });
       this.privacyState = on ? "starting" : "off";
       this.privacyDetail = null;
     }
+    // 只记用户手动点的意图：对端上报的状态（开不了、被关掉）不改下次的默认值
+    this.onDevicePrefsChange?.(this);
     this.emit();
   }
 
@@ -1501,6 +1537,7 @@ export class RemoteSession implements GamepadTarget {
   setAudioEnabled(v: boolean) {
     this.audioEnabled = v;
     this.syncAudio();
+    this.onDevicePrefsChange?.(this);
     this.emit();
   }
 
@@ -1726,6 +1763,15 @@ export class RemoteSession implements GamepadTarget {
   setClipboardSync(v: boolean) {
     this.clipboardSync = v;
     if (this.sid !== null) this.command({ cmd: "clipboardSync", sid: this.sid, enabled: v });
+    this.onDevicePrefsChange?.(this);
+    this.emit();
+  }
+
+  /** 连上时是否同步本机已有的剪贴板内容：下次连接时生效 */
+  setClipboardAtStart(v: boolean) {
+    if (this.clipboardAtStart === v) return;
+    this.clipboardAtStart = v;
+    this.onDevicePrefsChange?.(this);
     this.emit();
   }
 

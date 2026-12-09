@@ -124,7 +124,7 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
         info: serde_json::to_value(crate::app_info()).unwrap_or_default(),
         // 控制台自己显示和服务器的连接，托盘只显示被控端的
         report: None,
-        clipboard: Some(|| Box::new(clipboard::ClipSync::new())),
+        clipboard: Some(|sync_existing| Box::new(clipboard::ClipSync::new(sync_existing))),
         session: session_guard(),
     };
     let socket = ws

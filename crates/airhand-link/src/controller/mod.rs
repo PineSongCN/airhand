@@ -96,7 +96,7 @@ use airhand_proto::framing;
 use airhand_proto::handshake::SEAL_OVERHEAD;
 use airhand_proto::media;
 use airhand_proto::session::{
-    ControllerMsg, InputEvent, MAX_CLIPBOARD_TEXT, QualitySettings, StreamView,
+    ControllerMsg, InputEvent, MAX_CLIPBOARD_IMAGE, MAX_CLIPBOARD_TEXT, QualitySettings, StreamView,
 };
 use airhand_proto::signal::{ClientMsg, ResumeToken, ServerMsg, SessionGrant, connect_outcome};
 use airhand_proto::terminal::{MAX_INPUT, Resume, TermRequest, TermSize};
@@ -156,6 +156,8 @@ pub enum Clip {
     Text(String),
     /// 复制了文件（用户选中的那几个路径，见 [`crate::files`]）
     Files(Vec<std::path::PathBuf>),
+    /// 复制了图片（PNG，桌面端；见 [`airhand_proto::session::MAX_CLIPBOARD_IMAGE`]）
+    Image(Vec<u8>),
 }
 
 /// 本机剪贴板的双向同步（桌面版；实现见客户端的 `clipboard.rs`）。
@@ -164,6 +166,8 @@ pub trait ClipboardSync: Send + 'static {
     fn poll(&mut self) -> Option<Clip>;
     /// 写入被控端复制的文本
     fn apply(&self, text: String);
+    /// 被控端复制了图片（PNG）：放进本机剪贴板。默认：这个平台放不了
+    fn apply_image(&self, _png: Vec<u8>) {}
     /// 被控端复制了文件：放进本机剪贴板，本机有程序粘贴时才去取（见 [`crate::files`]）。放好了（放不了也要）调用
     /// [`RemoteOffer::ready`]。默认：这个平台放不了
     fn apply_files(&self, offer: RemoteOffer) {
@@ -376,6 +380,9 @@ pub struct ConnectOptions {
     /// 开始时要不要防窥模式（见模块说明的"防窥模式"）：重连时带上界面现在的开关
     #[serde(default)]
     pub privacy: bool,
+    /// 连上时是否同步控制台本机已有的剪贴板内容（工具栏"连接时同步"开关）；旧界面不发，默认关
+    #[serde(default)]
+    pub clipboard_at_start: bool,
     /// 终端会话（见模块说明的"远程终端"）：不要画面和声音，只开终端
     #[serde(default)]
     pub terminal: bool,
@@ -922,6 +929,17 @@ fn send_clipboard(bulk: &mpsc::Sender<Bytes>, text: String) {
     let msg = framing::encode_with_spare(&ControllerMsg::Clipboard { text }, SEAL_OVERHEAD);
     if let Err(mpsc::error::TrySendError::Full(_)) = bulk.try_send(Bytes::from(msg)) {
         warn!("the clipboard lane is busy (slow network), dropped this clipboard update");
+    }
+}
+
+/// 把剪贴板图片（PNG）排进大块通道（见 [`Clip::Image`]）。太大的、空的不发
+pub fn send_clipboard_image(bulk: &mpsc::Sender<Bytes>, png: Vec<u8>) {
+    if png.is_empty() || png.len() > MAX_CLIPBOARD_IMAGE {
+        return;
+    }
+    let msg = framing::encode_with_spare(&ControllerMsg::ClipboardImage { png }, SEAL_OVERHEAD);
+    if let Err(mpsc::error::TrySendError::Full(_)) = bulk.try_send(Bytes::from(msg)) {
+        warn!("the clipboard lane is busy (slow network), dropped this clipboard image");
     }
 }
 

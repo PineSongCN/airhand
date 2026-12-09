@@ -79,6 +79,22 @@ pub struct Device {
     /// 修饰键映射：本机的修饰键 → 发给对方的（没写的就是原样发送）
     #[serde(default)]
     pub modifier_map: BTreeMap<String, String>,
+    /// 上次的用户意图：防窥模式开不开（`None`：没记过，用默认关）。只记用户手动点的，
+    /// 不记对端上报的状态（对方开不了时不改下次的意图）
+    #[serde(default)]
+    pub privacy: Option<bool>,
+    /// 上次的剪贴板同步开关（`None`：用默认开）
+    #[serde(default)]
+    pub clipboard: Option<bool>,
+    /// 上次连上时要不要同步本机已有的剪贴板内容（`None`：用默认不同步）
+    #[serde(default)]
+    pub clipboard_at_start: Option<bool>,
+    /// 上次的声音开关（`None`：用默认开）
+    #[serde(default)]
+    pub audio: Option<bool>,
+    /// 上次的麦克风开关（`None`：用默认关）
+    #[serde(default)]
+    pub mic: Option<bool>,
 }
 
 /// 旧的"互换 Ctrl 和 ⌘ Command"
@@ -203,7 +219,17 @@ fn from_table(t: &Table) -> Option<Device> {
             .map(Into::into),
         modifier_map: modifier_map_from(t),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
+        privacy: bool_of(t, "privacy"),
+        clipboard: bool_of(t, "clipboard"),
+        clipboard_at_start: bool_of(t, "clipboard_at_start"),
+        audio: bool_of(t, "audio"),
+        mic: bool_of(t, "mic"),
     })
+}
+
+/// 配置文件里的可选布尔：没有、不是布尔时当作没记过
+fn bool_of(t: &Table, key: &str) -> Option<bool> {
+    t.get(key).and_then(Item::as_bool)
 }
 
 /// 文件里的修饰键映射。新版本写 `modifier_map = { alt = "meta" }`；只有旧版本写的
@@ -329,6 +355,18 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(k) = d.host_key.as_deref().and_then(host_key) {
         t["host_key"] = toml_edit::value(k);
     }
+    // 功能开关：只在用户改过（`Some`）时写，没记过的留空让前端用默认值
+    for (key, v) in [
+        ("privacy", d.privacy),
+        ("clipboard", d.clipboard),
+        ("clipboard_at_start", d.clipboard_at_start),
+        ("audio", d.audio),
+        ("mic", d.mic),
+    ] {
+        if let Some(v) = v {
+            t[key] = toml_edit::value(v);
+        }
+    }
     Some(t)
 }
 
@@ -419,6 +457,11 @@ mod tests {
             mouse: Some("game".into()),
             modifier_map: swap_ctrl_command(),
             host_key: Some("ab".repeat(32)),
+            privacy: None,
+            clipboard: None,
+            clipboard_at_start: None,
+            audio: None,
+            mic: None,
         }
     }
 
@@ -536,6 +579,37 @@ name = "no code"
             ..device("482913", 1)
         };
         assert_eq!(open(broken), None);
+    }
+
+    #[test]
+    fn device_prefs_roundtrip_and_absent() {
+        // 没记过的开关不写进文件（前端用默认值）
+        let plain = device("482913", 1);
+        let t = to_table(&plain).unwrap();
+        for key in ["privacy", "clipboard", "clipboard_at_start", "audio", "mic"] {
+            assert!(
+                !t.contains_key(key),
+                "{key} shouldn't be written when unset"
+            );
+        }
+        let back = from_table(&t).unwrap();
+        assert_eq!(back.privacy, None);
+        assert_eq!(back.clipboard, None);
+
+        // 记过的开关（包括 false）都要能存、能读回来
+        let d = Device {
+            privacy: Some(true),
+            clipboard: Some(false),
+            clipboard_at_start: Some(true),
+            audio: Some(false),
+            mic: Some(false),
+            // last_used=0：datetime 往返会丢精度，用 0 避开（见 to_table/from_table）
+            ..device("482913", 0)
+        };
+        let t = to_table(&d).unwrap();
+        assert_eq!(t.get("privacy").and_then(Item::as_bool), Some(true));
+        assert_eq!(t.get("clipboard").and_then(Item::as_bool), Some(false));
+        assert_eq!(from_table(&t), Some(d));
     }
 
     #[test]

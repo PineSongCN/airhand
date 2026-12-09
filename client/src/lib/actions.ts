@@ -55,6 +55,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
     s.onConnected = rememberSession;
     s.onSettingsChange = rememberQuality;
     s.onInputSettingsChange = rememberInputSettings;
+    s.onDevicePrefsChange = rememberDevicePrefs;
   } catch (e) {
     s.dispose();
     if (pending === s) store.patchDraft({ busy: false, error: toProblem(e) });
@@ -182,6 +183,12 @@ export function rememberSession(s: RemoteSession) {
     hostKey: s.hostKey,
     mouse: s.mouseMode,
     modifierMap: s.modifierMap,
+    // 功能开关：记用户意图（隐私屏只记 setPrivacy 手动点的，见 session.ts）
+    privacy: s.privacyIntent,
+    clipboard: s.clipboardSync,
+    clipboardAtStart: s.clipboardAtStart,
+    audio: s.audioEnabled,
+    mic: s.micEnabled,
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
 }
@@ -207,6 +214,19 @@ function rememberQuality(s: RemoteSession) {
 /** 输入偏好按设备记住（只更新已经记下的） */
 function rememberInputSettings(s: RemoteSession) {
   setDevices(devices.patchDevice(store.get().devices, s.code, { mouse: s.mouseMode, modifierMap: s.modifierMap }));
+}
+
+/** 功能开关按设备记住（只更新已经记下的）：防窥、剪贴板、声音、麦克风、连接时同步 */
+function rememberDevicePrefs(s: RemoteSession) {
+  setDevices(
+    devices.patchDevice(store.get().devices, s.code, {
+      privacy: s.privacyIntent,
+      clipboard: s.clipboardSync,
+      clipboardAtStart: s.clipboardAtStart,
+      audio: s.audioEnabled,
+      mic: s.micEnabled,
+    }),
+  );
 }
 
 export const renameDevice = (code: string, name: string) =>

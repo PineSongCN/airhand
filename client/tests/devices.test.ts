@@ -50,6 +50,33 @@ test("鼠标模式按设备记住：连上时记下、换了就更新，这次�
   assert.equal(patchDevice(list, "111111", { mouse: "game" }), list);
 });
 
+test("功能开关按设备记住：连上时记下、改了更新，这次没说就沿用上次的", () => {
+  let list: SavedDevice[] = remember([], seen("482913"), 1);
+  // 没记过：前端用默认值（privacy/clipboardAtStart/mic 关，clipboard/audio 开）
+  assert.equal(list[0].privacy, null);
+  assert.equal(list[0].clipboard, null);
+  assert.equal(list[0].clipboardAtStart, null);
+  assert.equal(list[0].audio, null);
+  assert.equal(list[0].mic, null);
+  // 连上时记下用户意图
+  list = remember(list, { ...seen("482913"), privacy: true, clipboard: false, clipboardAtStart: true, audio: false, mic: true }, 2);
+  assert.equal(list[0].privacy, true);
+  assert.equal(list[0].clipboard, false);
+  assert.equal(list[0].clipboardAtStart, true);
+  assert.equal(list[0].audio, false);
+  assert.equal(list[0].mic, true);
+  // 重连时没带（终端会话、旧界面）：沿用上次的
+  list = remember(list, seen("482913"), 3);
+  assert.equal(list[0].privacy, true);
+  assert.equal(list[0].clipboard, false);
+  // 用户改了：更新（patch 用 false 覆盖，不能被 ?? 当成"没记过"）
+  list = patchDevice(list, "482913", { privacy: false, mic: false });
+  assert.equal(list[0].privacy, false);
+  assert.equal(list[0].mic, false);
+  assert.equal(list[0].clipboard, false, "没改的开关不动");
+  assert.equal(patchDevice(list, "111111", { privacy: true }), list);
+});
+
 test("修饰键映射按设备记住：重连保留、改了更新、恢复默认会清掉", () => {
   let list = remember([], seen("482913"), 1);
   list = remember(list, seen("731205"), 2);

@@ -30,7 +30,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use super::{CLIPBOARD_POLL, Clip, ClipboardSync, send_clipboard};
+use super::{CLIPBOARD_POLL, Clip, ClipboardSync, send_clipboard, send_clipboard_image};
 use crate::Problem;
 use crate::clock::now_us;
 use crate::files::{Files, LocalFs, RemoteOffer};
@@ -780,6 +780,14 @@ pub(super) async fn run(
                         }
                     }
                 }
+                HostMsg::ClipboardImage { png } => {
+                    // 桌面端写进本机剪贴板；浏览器/手机端先不支持图片的界面事件，跳过
+                    if let Some((clip, enabled)) = &clip_in
+                        && enabled.load(Ordering::Relaxed)
+                    {
+                        clip.lock().unwrap().apply_image(png);
+                    }
+                }
                 HostMsg::Files(Some(m)) => {
                     if let Some(offer) = files_in.handle(m) {
                         *remote.lock().unwrap() = Some(offer.clone());
@@ -1024,6 +1032,7 @@ pub(super) async fn run(
                         files_out.offer(Arc::new(local));
                     }
                 }
+                Clip::Image(png) => send_clipboard_image(&bulk_tx, png),
             }
         }
     };

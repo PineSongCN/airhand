@@ -364,7 +364,8 @@ impl Desktop {
             pipelines: (0..MAX_STREAMS).map(|_| None).collect(),
             injector: InjectorThread::new(),
             sound: None,
-            clip: ClipSync::new(),
+            // 被控端不主动同步连接前已有的内容：那个开关是控制端的偏好
+            clip: ClipSync::new(false),
             clip_tick: ticker(clipboard::POLL),
             files: senders.files,
             permission_tick: ticker(PERMISSION_CHECK),
@@ -761,6 +762,7 @@ impl Platform for Desktop {
                 }
             }
             Request::Clipboard(text) => self.clip.apply(text),
+            Request::ClipboardImage(png) => self.clip.apply_image(png),
             // 控制端复制了文件：放进本机剪贴板，粘贴时才取（见 crate::clipfiles）
             Request::ClipboardFiles(offer) => self.clip.apply_files(offer),
             Request::Audio(enabled) => {
@@ -846,6 +848,11 @@ impl Platform for Desktop {
                     }
                     if let Err(e) = self.out.send(&HostMsg::Clipboard { text }) {
                         warn!(session_id, "dropped a clipboard update: {e:#}");
+                    }
+                }
+                Some(Clip::Image(png)) => {
+                    if let Err(e) = self.out.send(&HostMsg::ClipboardImage { png }) {
+                        warn!(session_id, "dropped a clipboard image: {e:#}");
                     }
                 }
                 // 本机复制了文件：只发清单，控制端粘贴时才来取。

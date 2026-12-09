@@ -323,6 +323,8 @@ export default {
   "session.clipboard": "剪贴板",
   "session.clipSync": "双向同步剪贴板",
   "session.clipSyncHint": "复制的文本自动出现在另一端",
+  "session.clipAtStart": "连接时同步已有内容",
+  "session.clipAtStartHint": "连上时把这台电脑剪贴板里已有的内容也发过去（下次连接生效）",
   "session.clipSyncHintWeb": "对方复制的文本会复制到这里；这里复制的文本在回到本页面时发过去（浏览器询问时请允许访问剪贴板）",
   "session.clipType": "以键盘输入方式发送剪贴板",
   "session.clipTypeHint": "适用于登录框等禁止粘贴的地方",

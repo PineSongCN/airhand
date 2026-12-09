@@ -118,7 +118,7 @@ pub struct Setup {
     pub report: Option<Report>,
     /// 桌面版：本服务同步这台电脑的剪贴板，每个会话一个（[`Frontend::Desktop`]）。
     /// `None`：控制台自己同步（浏览器，[`Frontend::Browser`]）
-    pub clipboard: Option<fn() -> Box<dyn ClipboardSync>>,
+    pub clipboard: Option<fn(bool) -> Box<dyn ClipboardSync>>,
     /// 每个会话从开始连接到结束（连不上、断开）一直拿着它返回的东西，例如 macOS 桌面版在远程控制期间暂停 AWDL
     /// （客户端的 `awdl.rs`）。`None`：没有要做的
     pub session: Option<fn() -> SessionGuard>,
@@ -489,7 +489,7 @@ struct Console {
     remote: Arc<Mutex<HashMap<(u32, u32), Arc<tokio::sync::Mutex<RemoteFile>>>>>,
     out: Outbox,
     info: Value,
-    clipboard: Option<fn() -> Box<dyn ClipboardSync>>,
+    clipboard: Option<fn(bool) -> Box<dyn ClipboardSync>>,
     session: Option<fn() -> SessionGuard>,
     /// 进行中的 `connect`；控制台关闭时一起中止
     tasks: JoinSet<()>,
@@ -655,7 +655,7 @@ impl Console {
                 // 终端会话不同步剪贴板（终端里的复制、粘贴由控制台自己处理）
                 let frontend = match self.clipboard {
                     Some(new) if !opts.terminal => Frontend::Desktop {
-                        clipboard: new(),
+                        clipboard: new(opts.clipboard_at_start),
                         sync: clipboard,
                     },
                     _ => Frontend::Browser,

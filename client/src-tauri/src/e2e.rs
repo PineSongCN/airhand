@@ -425,6 +425,8 @@ async fn e2e_roundtrip() {
                     clip_back = true;
                 }
             }
+            // 这个测试只同步文本，不复制图片
+            HostMsg::ClipboardImage { .. } => {}
             HostMsg::Bye(reason) => panic!("意外的 Bye: {reason:?}"),
             // 这个协议级的控制端不建直连（不回答，被控端就一直走中转）
             HostMsg::Direct(_) => {}

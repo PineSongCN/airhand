@@ -312,6 +312,8 @@ const en: Record<MsgKey, Msg> = {
   "session.clipboard": "Clipboard",
   "session.clipSync": "Two-way clipboard sync",
   "session.clipSyncHint": "Copied text shows up on the other side automatically",
+  "session.clipAtStart": "Sync existing content on connect",
+  "session.clipAtStartHint": "Send what's already on this computer's clipboard when connecting (applies next time)",
   "session.clipSyncHintWeb":
     "Text copied on the remote computer is copied here. Text copied here is sent when you come back to this page (allow clipboard access when the browser asks)",
   "session.clipType": "Type clipboard as keystrokes",

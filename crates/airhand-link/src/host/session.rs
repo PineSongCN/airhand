@@ -151,6 +151,8 @@ pub enum Request {
     /// 控制端复制了文件（见 [`crate::files`]）：放进本机剪贴板，本机有程序粘贴时才去取内容。
     /// 放好了（放不了也要）调用 [`crate::files::RemoteOffer::ready`]
     ClipboardFiles(crate::files::RemoteOffer),
+    /// 控制端复制了图片（PNG，见 [`airhand_proto::session::MAX_CLIPBOARD_IMAGE`]）
+    ClipboardImage(Vec<u8>),
     /// 打开 / 关闭声音
     Audio(bool),
     /// 打开 / 关闭控制端的麦克风（见 [`MicSink`]）

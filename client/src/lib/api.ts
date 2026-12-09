@@ -329,6 +329,16 @@ export interface SavedDevice {
   swapCtrlCommand?: boolean;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
   hostKey: string | null;
+  /** 上次的用户意图：防窥模式开不开（没有时用默认关；只记用户手动点的） */
+  privacy?: boolean | null;
+  /** 上次的剪贴板同步开关（没有时用默认开） */
+  clipboard?: boolean | null;
+  /** 上次连上时是否同步本机已有的剪贴板（没有时用默认关） */
+  clipboardAtStart?: boolean | null;
+  /** 上次的声音开关（没有时用默认开） */
+  audio?: boolean | null;
+  /** 上次的麦克风开关（没有时用默认关） */
+  mic?: boolean | null;
 }
 
 /**
@@ -368,6 +378,8 @@ export interface ConnectOptions {
   view?: StreamView[];
   /** 开始时要不要防窥模式：重连时带上现在的开关，对方的屏幕不会在重连的间隙里露出来；不带是不要 */
   privacy?: boolean;
+  /** 连上时是否同步本机已有的剪贴板内容；不带是不同步 */
+  clipboardAtStart?: boolean;
   /** 终端会话（见 terminal.ts）：对方不传画面和声音，只开终端；不带是桌面会话 */
   terminal?: boolean;
 }

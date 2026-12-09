@@ -277,6 +277,13 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             return None;
         }
         ControllerMsg::Clipboard { text } => Request::Clipboard(text),
+        ControllerMsg::ClipboardImage { png }
+            if png.len() > airhand_proto::session::MAX_CLIPBOARD_IMAGE =>
+        {
+            warn!(len = png.len(), "ignoring an oversized clipboard image");
+            return None;
+        }
+        ControllerMsg::ClipboardImage { png } => Request::ClipboardImage(png),
         ControllerMsg::Audio { enabled } => Request::Audio(enabled),
         ControllerMsg::Mic { enabled } => Request::Mic(enabled),
         ControllerMsg::Privacy { on } => Request::Privacy(on),
@@ -638,7 +645,7 @@ async fn read_all(r: Readers) -> Result<()> {
                     .and_then(|(files, f)| files.handle(f))
                     .map(Request::ClipboardFiles),
             ),
-            ControllerMsg::Clipboard { .. } => {
+            ControllerMsg::Clipboard { .. } | ControllerMsg::ClipboardImage { .. } => {
                 if let Some(f) = &files {
                     f.remote_cleared();
                 }

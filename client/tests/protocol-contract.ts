@@ -130,6 +130,7 @@ export const contract = {
   ],
   "connectOptions": {
     "audio": true,
+    "clipboardAtStart": true,
     "hostKey": "abababababababababababababababababababababababababababababababab",
     "pairing": "482913",
     "privacy": true,

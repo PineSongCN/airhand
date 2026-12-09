@@ -75,6 +75,7 @@ impl Place {
             | HostMsg::Encoder(_)
             | HostMsg::CursorImage { .. }
             | HostMsg::Clipboard { .. }
+            | HostMsg::ClipboardImage { .. }
             | HostMsg::Bye(_)
             | HostMsg::Direct(_)
             // 麦克风、防窥模式、手柄的状态很少变，跟在 Hello 后面按顺序发

@@ -29,6 +29,12 @@ export function remember(
     modifierMap?: ModifierMap | null;
     /** 旧的单选项：只有它、没有 modifierMap 时按"互换 Ctrl 和 ⌘"处理 */
     swapCtrlCommand?: boolean;
+    /** 功能开关：`null` 表示这次没记下（比如终端会话），保留旧值 */
+    privacy?: boolean | null;
+    clipboard?: boolean | null;
+    clipboardAtStart?: boolean | null;
+    audio?: boolean | null;
+    mic?: boolean | null;
   },
   now: number,
 ): SavedDevice[] {
@@ -45,6 +51,11 @@ export function remember(
     modifierMap: seen.modifierMap ?? old?.modifierMap ?? (seen.swapCtrlCommand ? swapCtrlCommandMap() : null),
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的
     hostKey: seen.hostKey ?? old?.hostKey ?? null,
+    privacy: seen.privacy ?? old?.privacy ?? null,
+    clipboard: seen.clipboard ?? old?.clipboard ?? null,
+    clipboardAtStart: seen.clipboardAtStart ?? old?.clipboardAtStart ?? null,
+    audio: seen.audio ?? old?.audio ?? null,
+    mic: seen.mic ?? old?.mic ?? null,
   };
   return sortDevices([d, ...list.filter((x) => x.code !== seen.code)]).slice(0, MAX_DEVICES);
 }
@@ -53,7 +64,20 @@ export function remember(
 export function patchDevice(
   list: SavedDevice[],
   code: string,
-  patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "modifierMap">>,
+  patch: Partial<
+    Pick<
+      SavedDevice,
+      | "alias"
+      | "quality"
+      | "mouse"
+      | "modifierMap"
+      | "privacy"
+      | "clipboard"
+      | "clipboardAtStart"
+      | "audio"
+      | "mic"
+    >
+  >,
 ) {
   if (!list.some((d) => d.code === code)) return list;
   return list.map((d) => (d.code === code ? { ...d, ...patch } : d));

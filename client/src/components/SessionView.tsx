@@ -464,6 +464,20 @@ export function SessionView({ s }: { s: RemoteSession }) {
                     onChange={(e) => s.setClipboardSync(e.target.checked)}
                   />
                 </label>
+                {api.kind !== "web" && (
+                  <label className="dd-item toggle">
+                    <span>
+                      {t("session.clipAtStart")}
+                      <span className="muted small block">{t("session.clipAtStartHint")}</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={s.clipboardAtStart}
+                      onChange={(e) => s.setClipboardAtStart(e.target.checked)}
+                    />
+                  </label>
+                )}
                 <button
                   className="dd-item"
                   onClick={() => {

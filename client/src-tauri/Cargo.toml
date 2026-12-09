@@ -37,7 +37,10 @@ rand = "0.9"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-arboard = { version = "3", default-features = false }
+# image-data：剪贴板里的图片（PNG ↔ RGBA），和文本、文件一起双向同步
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+# 图片的 PNG 编解码（arboard 的 image-data 已带上；显式声明以固定版本）
+image = { version = "0.25", default-features = false, features = ["png"] }
 # 编码：OpenH264（屏幕内容模式），YUV 转换与缩放均使用 SIMD
 bytes = "1"
 openh264 = "0.9"
