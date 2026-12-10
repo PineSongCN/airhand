@@ -20,9 +20,9 @@ pub use hybrid::ignore_gpu_preference;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::host::virtual_display;
 use airhand_proto::session::{CursorShape, DisplayInfo};
 use anyhow::{Context, Result, anyhow, bail};
-use crate::host::virtual_display;
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
@@ -372,18 +372,44 @@ fn is_primary(desc: &DXGI_OUTPUT_DESC) -> bool {
 }
 
 pub fn displays() -> Result<Vec<DisplayInfo>> {
-    let virtuals = virtual_display::virtual_names();
-    Ok(outputs()?
-        .iter()
-        .enumerate()
-        .map(|(i, o)| {
-            let r = o.desc.DesktopCoordinates;
+    // 虚拟显示器按第一次出现的顺序排在最后。新加的那块常被 Windows 放到 (0,0)、
+    // 甚至当成主显示器；只看主显示器和桌面坐标会把它插到已有显示器前面（控制端标签顺序就乱了）。
+    let order = virtual_display::ordered_virtual_names();
+    let mut list: Vec<(Output, String, bool, usize)> = outputs()?
+        .into_iter()
+        .map(|o| {
             let raw = String::from_utf16_lossy(&o.desc.DeviceName);
             let name = raw
                 .trim_end_matches('\0')
                 .trim_start_matches(r"\\.\")
                 .to_string();
-            let virtual_display = virtuals.contains(&name);
+            let virtual_order = order.iter().position(|n| n == &name);
+            let is_virtual = virtual_order.is_some();
+            (o, name, is_virtual, virtual_order.unwrap_or(usize::MAX))
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        let ra = a.0.desc.DesktopCoordinates;
+        let rb = b.0.desc.DesktopCoordinates;
+        // 本机显示器在前（主显示器先），虚拟显示器在后（按加入顺序）
+        let physical_primary_a = u8::from(!is_primary(&a.0.desc));
+        let physical_primary_b = u8::from(!is_primary(&b.0.desc));
+        a.2.cmp(&b.2)
+            .then_with(|| {
+                if a.2 {
+                    a.3.cmp(&b.3)
+                } else {
+                    physical_primary_a.cmp(&physical_primary_b)
+                }
+            })
+            .then_with(|| ra.left.cmp(&rb.left))
+            .then_with(|| ra.top.cmp(&rb.top))
+    });
+    Ok(list
+        .into_iter()
+        .enumerate()
+        .map(|(i, (o, name, virtual_display, _))| {
+            let r = o.desc.DesktopCoordinates;
             DisplayInfo {
                 index: i as u8,
                 name,

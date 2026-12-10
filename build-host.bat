@@ -70,16 +70,22 @@ if defined GCC_BIN (
 if not defined AIRHAND_SERVER set "AIRHAND_SERVER=111.229.181.38:4433"
 echo [INFO] Relay: %AIRHAND_SERVER%
 
-if not exist "%CLIENT%\node_modules\@tauri-apps\cli" (
-  echo [INFO] Installing npm dependencies with npm ci ...
-  pushd "%CLIENT%"
-  if errorlevel 1 goto :fail
-  call npm ci
-  set "RC=%ERRORLEVEL%"
-  popd
-  if not "%RC%"=="0" goto :fail
-)
+rem 不能在括号块里用 %RC%：这里禁用了 delayed expansion，%RC% 会在解析时
+rem 就展开成旧值（通常是空的），npm ci 成功后也会误判成失败。改用标号跳转，
+rem 让 %ERRORLEVEL% 在执行时展开。
+if not exist "%CLIENT%\node_modules\@tauri-apps\cli" goto install_deps
+goto after_deps
 
+:install_deps
+echo [INFO] Installing npm dependencies with npm ci ...
+pushd "%CLIENT%"
+if errorlevel 1 goto :fail
+call npm ci
+set "RC=%ERRORLEVEL%"
+popd
+if not "%RC%"=="0" goto :fail
+
+:after_deps
 echo [INFO] Building Windows NSIS installer ...
 pushd "%CLIENT%"
 if errorlevel 1 goto :fail
@@ -93,6 +99,8 @@ if not "%RC%"=="0" (
 
 set "SETUP="
 for %%F in ("%CLIENT%\src-tauri\target\release\bundle\nsis\Airhand_*_x64-setup.exe") do if exist "%%F" set "SETUP=%%F"
+rem Newer Tauri builds put the bundle under the target-triple directory.
+for %%F in ("%CLIENT%\src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis\Airhand_*_x64-setup.exe") do if exist "%%F" set "SETUP=%%F"
 if not defined SETUP (
   echo [ERROR] Build finished but no installer was found.
   goto :fail

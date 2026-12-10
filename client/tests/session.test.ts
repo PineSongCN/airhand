@@ -881,6 +881,45 @@ test("手动点加号：发加屏命令，对方回了带虚拟显示器的列�
   assert.equal(s.virtualDisplayCount, 1, "新列表里标了 virtual 的才算加上");
 });
 
+test("已有自动补屏时点加号：旧的虚拟屏不能算这次完成，数量增加才算", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const v1 = { index: 0, name: "VDD1", x: 0, y: 0, width: 1920, height: 1080, primary: true, virtual: true };
+  const v2 = { index: 1, name: "VDD2", x: 1920, y: 0, width: 1920, height: 1080, primary: false, virtual: true };
+  Object.assign(s, {
+    sid: 7, state: "live", notice: null, displays: [v1], maxVirtualDisplays: 4,
+    addingVirtualDisplay: false, removingVirtualDisplay: false, virtualRequestAt: 0,
+    layout() {}, updateView() {},
+  });
+
+  s.addVirtualDisplay();
+  assert.equal(s.addingVirtualDisplay, true);
+  // 改块数会先停驱动再启用：中途列表仍带着原来那块虚拟屏，不能提前解除等待
+  s.onEvent({ type: "displays", current: 0, shown: [0], displays: [v1] });
+  assert.equal(s.addingVirtualDisplay, true, "原来那块自动补屏不算新增");
+  s.onEvent({ type: "displays", current: 0, shown: [0], displays: [v1, v2] });
+  assert.equal(s.addingVirtualDisplay, false, "真的多出一块才结束等待");
+  assert.equal(s.virtualDisplayCount, 2);
+});
+
+test("关虚拟显示器：数量没减少时不能提前结束；减到目标才结束", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const v1 = { index: 0, name: "VDD1", x: 0, y: 0, width: 1920, height: 1080, primary: true, virtual: true };
+  const v2 = { index: 1, name: "VDD2", x: 1920, y: 0, width: 1920, height: 1080, primary: false, virtual: true };
+  Object.assign(s, {
+    sid: 7, state: "live", notice: null, displays: [v1, v2], addingVirtualDisplay: false,
+    removingVirtualDisplay: false, virtualRequestAt: 0, layout() {}, updateView() {},
+  });
+
+  s.removeVirtualDisplay(1);
+  assert.equal(s.removingVirtualDisplay, true);
+  s.onEvent({ type: "displays", current: 0, shown: [0], displays: [v1, v2] });
+  assert.equal(s.removingVirtualDisplay, true, "列表没变时还在关");
+  s.onEvent({ type: "displays", current: 0, shown: [0], displays: [v1] });
+  assert.equal(s.removingVirtualDisplay, false, "少了一块才结束等待");
+});
+
 test("关虚拟显示器：发关闭命令，对方回了列表就结束；对方说没关成就显示原因并解除等待", () => {
   const h = sessionHarness();
   const s = h.session;

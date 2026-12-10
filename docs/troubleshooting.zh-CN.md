@@ -86,13 +86,50 @@ CARGO_HOME=/tmp/airhand-cargo-home AIRHAND_DEV_CONTROLLER=1 \
 - **局限**：被控端 `ROOT\AIRHANDVIRTUALDISPLAY\0000` 处于 `CM_PROB_DISABLED`（问题码 22，设备被禁用），而桌面的 `WinDisc` 实际来自另一个软件 `GameViewer Virtual Display Adapter`（`ROOT\DISPLAY\0000`）。有第三方虚拟屏一直撑着桌面，就不会进入“合盖后完全没有显示器”的状态，`Step::Activate` 修复分支无法被真机触发。要在真机覆盖该分支，需要一台**没有第三方虚拟屏**的被控端，合盖后彻底无显示输出。
 - 另一个独立观察：桌面会话中日志每约 5 秒刷一次 `capture interrupted, reopening: AcquireNextFrame: 0x887A0026`，DXGI 采集反复中断重开、编码器跟着重建。这是采集稳定性问题，与虚拟显示器补屏无关，值得单独排查。
 
-### 4.4 日志去哪看
+### 4.4 日志去哪看（落盘）
 
-Windows 服务和 agent 都通过 `OutputDebugString` 写日志，用 Sysinternals DebugView 查看，级别由 `AIRHAND_LOG` 控制：
+每个进程都把日志写一份到固定目录（除了原来的 stderr / `OutputDebugString`），**事后直接从文件取，不用实时挂 DebugView**。按角色分文件，单文件到 1 MiB 自动轮转（保留 `.1`、`.2`）：
 
-- 桌面脚本 `enable-airhand-debug.bat`：给用户（`setx`）和服务（注册表 `Environment`）都设 `AIRHAND_LOG=debug`，并重启服务。
-- 抓日志：`dbgviewcli64.exe --accepteula --global --win32 --log <file> --duration <秒>`。
-- **关键**：为所有用户安装时，真正的被控端逻辑在 Session 5 的用户态 agent，不在 Session 0 的服务里。Session 0 抓不到 agent 的 `OutputDebugString`，必须用计划任务以交互用户身份（`New-ScheduledTaskPrincipal -UserId 'MSI\songx' -LogonType Interactive -RunLevel Highest`）在 Session 5 抓。
+| 进程 | Windows 路径 | macOS / Linux 路径 |
+| --- | --- | --- |
+| 被控端（SYSTEM agent，`--agent`） | `%PROGRAMDATA%\Airhand\logs\airhand-agent.log` | `~/Library/Application Support/app.airhand.client/logs/airhand.log`（macOS）<br>`~/.config/airhand/logs/airhand.log`（Linux） |
+| 系统服务（`--service`） | `%PROGRAMDATA%\Airhand\logs\airhand-service.log` | 同上（非 Windows 服务和被控端在同一个进程） |
+| 托盘 / 控制台、终端助手、安装命令行 | `%LOCALAPPDATA%\Airhand\logs\airhand-{app,terminal,cli}.log` | 同上 |
+
+- **定位虚拟显示器问题看 `airhand-agent.log`**：为所有用户安装时真正的被控端逻辑在 Session 5 的用户态 agent，服务那份日志里没有采集和补屏。`%PROGRAMDATA%` 通常是 `C:\ProgramData`，登录用户能读。**仅为当前用户安装**时没有服务、被控端在托盘进程里，日志在 `airhand-app.log`。
+- 日志带 UTC 时间戳、级别、目标模块和进程角色。失败那一条是 `warn` 级，形如 `virtual display add failed (Activate): <完整错误链> | <设备状态> | <显示拓扑> | <facts>`：
+  - 完整错误链含 Windows 本地化的错误说明（发给控制端的 detail 只有错误码，别拿它当根因）；
+  - 设备状态把"能不能用"拆开：`recorded`（是不是 Airhand 装的设备）、`devnode`、`problem=`（问题码，22 = 被禁用）、`agent`、`elevated`、`usable`——一眼能看出是驱动没装、被禁用，还是没权限；
+  - 显示拓扑列出每个输出在不在桌面上、认成虚拟还是本机，看得出"虚拟屏出来了没挂到桌面"。
+- 级别由 `AIRHAND_LOG` 控制，默认 `info`（失败日志已是 `warn`，够定位）；要看到补屏每轮的完整状态再设 `debug`：桌面脚本 `enable-airhand-debug.bat` 给用户（`setx`）和服务（注册表 `Environment`）都设 `AIRHAND_LOG=debug` 并重启服务。
+- DebugView 仍可用（`dbgviewcli64.exe --accepteula --global --win32`，需在 Session 5 抓 agent 的 `OutputDebugString`），但已不是必需——出了问题先取上面的日志文件。
+
+### 4.5 特殊黄条：「the maximum number of virtual displays has been reached」
+
+控制端点“新增虚拟显示器”报这个，通常**不是用户真加了 4 次**，而是补屏失败后计数空涨的连带症状：
+
+- 被控端 `extras` 是“这个会话请求加几块”的计数，每次请求 +1，但虚拟屏**没真正加出来时也不回滚**；
+- 控制端用“桌面实际虚拟屏数”判断要不要继续补，驱动异常时它一直是 0，于是每 20 秒自动补一次；
+- 补到 `extras == 4`（`MAX_VIRTUAL`）后再请求就报“已达上限”——可此时桌面上可能一块虚拟屏都没有。
+
+`airhand-agent.log` 里这条 `can't add a virtual display: at the limit | ...` 的 `warn` 会同时记下 `extras`、`device::describe()` 和 `topology::describe()`：若 `extras=4` 而拓扑里虚拟屏数为 0 / 设备 `problem=22 (disabled)`，就证实是驱动没加出来、而非真的满了。根因按 [4.4](#44-日志去哪看落盘) 的失败日志继续往下查（多半是 VDD 被禁用或第三方虚拟屏占着桌面）。
+
+**已修复**：补屏失败时把最早的 add 请求还回去（`Wanted::rollback_add` 现在用待处理队列，manager 只在确认是加屏失败时才回滚），`extras` 不再空涨到上限；日志里会出现 `rolled back a failed virtual display request (before=… after=…)`。之后控制端再自动补时，看到的是真实的失败原因（VDD 没加上），不再是误导性的"已达上限"。自动补屏里的撤旧屏/接新屏失败不再误回滚手动 add（见 4.6）。
+
+### 4.6 点一次没反应、再点却多了两块，关一块全没了
+
+复现于远程 MSI 主机，根因是**控制端和被控端对“加了几块”用了两套口径**：
+
+- 控制端原来只要 `displays` 事件里出现**任意一块**虚拟屏就结束等待。自动补屏本来就有一块，改块数又要先停驱动再启用，中途列表里仍有那块旧屏，于是第一次点击被提前判定完成；3 秒节流一过，第二次点击就和还没落地的第一次叠在一起，管理线程下一次读到 `extras=2`，一次重配出两块。
+- 被控端 `extras` 记的是**请求次数**，关屏时 `remove_virtual_display(index)` 又忽略 `index`、只减 1。MttVDD 只能按 `<count>` 整组重建，不能单独拔掉某块；当计数减到 0（本机有物理屏时）走的就是 `Step::Disable`，桌面上所有虚拟屏一起消失。
+- 上一轮补的失败回滚还把 `Step::Prune` / `Step::Activate` 这些自动维护失败也当成“加屏失败”，会把刚发出的加屏计数抹掉，让第一次点击看起来没反应。
+
+**已修复**：
+
+- 控制端按**数量变化**判完成：加屏要等到虚拟屏数达到“当前数 + 1”，关屏要等到降到“当前数 - 1”；加/关不再互相穿插，失败或超时后目标按实际数量重置。
+- 被控端区分 `Add` / `Remove` 和“加屏失败 / 维护失败”：只有确认是加屏失败才回滚，减少块数失败按 `Remove` 上报；待处理请求改成队列，取消的加屏不会在稍后被误回滚。
+- 显示顺序：Windows 改块数时会把新虚拟屏放到 `x=0`、甚至设成主显示器，把原来的物理屏挤到右边，控制端按“主显示器先 + x 坐标”排就会把新屏插到前面。现在被控端按“本机显示器先、虚拟显示器按第一次出现顺序排后”给 `DisplayInfo` 编号；同时出现的虚拟屏按桌面 x 坐标定序（见 `ordered_virtual_names` / `virtual_names_in_order`），只改列表顺序，不改 Windows 里的实际桌面位置。
+- 相关日志：`the controller added/removed a virtual display`、`virtual display Add/Remove failed (...)`、`rolled back a failed virtual display request`、`displays changed`。取日志仍按 4.4 的路径，看 `airhand-agent.log`。
 
 ## 五、遗留与后续
 
@@ -105,11 +142,13 @@ Windows 服务和 agent 都通过 `OutputDebugString` 写日志，用 Sysinterna
 
 | 主题 | 文件 |
 | --- | --- |
-| 控制端 20 秒超时与黄条 | `client/src/lib/session.ts` |
+| 控制端 20 秒超时、黄条与“按数量判完成” | `client/src/lib/session.ts` |
 | 状态机与 Activate 决策 | `client/src-tauri/src/host/virtual_display/plan.rs` |
 | 激活执行与失败上报 | `client/src-tauri/src/host/virtual_display/manager.rs` |
 | 显示拓扑 CCD 操作 | `client/src-tauri/src/host/virtual_display/topology.rs` |
 | 意图与异步失败通道 | `client/src-tauri/src/host/virtual_display/mod.rs` |
+| 设备状态诊断（`describe()`） | `client/src-tauri/src/host/virtual_display/device.rs` |
+| 日志落盘与失败根因日志 | `client/src-tauri/src/logging.rs`、`host/virtual_display/manager.rs` 的 `report_change_failure` |
 | 会话回传与 join | `client/src-tauri/src/host/session.rs` |
 | 单实例互斥 | `client/src-tauri/src/single_instance.rs` |
 | Windows 安装包钩子 | `client/src-tauri/windows/hooks.nsh` |

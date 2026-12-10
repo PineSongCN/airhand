@@ -51,7 +51,7 @@ mod plan;
 #[cfg(windows)]
 mod topology;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -114,6 +114,9 @@ struct Wanted {
     sessions: HashSet<u64>,
     /// 控制端手动要的虚拟显示器（每个会话几块；会话结束就还回去）
     extras: HashMap<u64, u8>,
+    /// 还没得到结果的加屏请求（按发出顺序）：补屏失败时把最早的一次还回去（见 [`Wanted::rollback_add`]）。
+    /// 用队列而不是一个槽：控制端可能连着点两次，失败时两次都得还，不能只还最后一次。
+    pending_add: VecDeque<u64>,
     /// 打开了防窥的会话
     holders: HashSet<u64>,
     /// 打开防窥的会话都结束了：接着开着，直到 [`release_privacy`]（最多到这个时刻，见模块说明）
@@ -163,6 +166,33 @@ impl Wanted {
         self.poked = true;
         HUB.wake.notify_all();
     }
+
+    /// 一次加屏失败：把最早那次请求还回去，别让 `extras` 空涨到上限。
+    ///
+    /// 只回滚队首一次：manager 每 500ms 都会重试、每次都报失败，不能每次都减，
+    /// 否则会把控制端后来成功加的也减掉。多个还没出结果的请求各占队列一项，
+    /// 各回滚一次；控制端若继续自动补，会再走一次 add、重新入队。
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 的 manager 会报 Add 失败；测试在 macOS 也用得到
+    fn rollback_add(&mut self) {
+        let Some(sid) = self.pending_add.pop_front() else {
+            return;
+        };
+        if let Some(n) = self.extras.get_mut(&sid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.extras.remove(&sid);
+            }
+        }
+    }
+
+    /// 这个会话取消了一次还没出结果的加屏（例如控制端又点了关闭）：
+    /// 把它从待回滚队列里去掉，免得稍后补屏失败时又减掉一次 `extras`。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn forget_pending_add(&mut self, sid: u64) {
+        if let Some(i) = self.pending_add.iter().position(|&s| s == sid) {
+            self.pending_add.remove(i);
+        }
+    }
 }
 
 static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
@@ -175,6 +205,26 @@ static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
     displays: watch::Sender::new(0),
     failure: watch::Sender::new(None),
 });
+
+/// 虚拟显示器第一次出现在桌面上的顺序（控制端标签按这个顺序排在最后）。
+/// MttVDD 改块数会停用/启用整组设备，名字会短暂消失；这里不删旧名字，新名字追加到末尾，
+/// 保证新加的那块排在已有虚拟显示器后面。最多 `MAX_VIRTUAL` 块，不会无限增长。
+static VIRTUAL_ORDER: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// 把当前桌面上的虚拟显示器名字合进历史顺序：新名字追加，消失的名字留着（重配时会短暂消失），
+/// 返回值只含现在还在的，按第一次出现的先后排。
+fn merge_virtual_order(order: &mut Vec<String>, current: &[String]) -> Vec<String> {
+    for name in current {
+        if !order.contains(name) {
+            order.push(name.clone());
+        }
+    }
+    order
+        .iter()
+        .filter(|name| current.contains(*name))
+        .cloned()
+        .collect()
+}
 
 /// 被控端的设置允许防窥模式
 fn allowed() -> bool {
@@ -221,10 +271,30 @@ fn fail(detail: String) {
     publish(&w);
 }
 
-/// 异步补屏 / 改块数失败：把原因告诉控制端（同步校验失败由 `host::session` 直接回传）
+/// 异步补屏 / 改块数失败：把原因告诉控制端（同步校验失败由 `host::session` 直接回传）。
+///
+/// `rollback` 只在“这次失败确实对应一次加屏请求”时为 true。自动补屏里的撤下旧显示器、
+/// 接上虚拟显示器等维护动作也会失败，那些失败不该把控制端刚发的加屏请求还回去——
+/// MSI 那台机器上就是这类连带失败把第一次点击的计数抹掉了。
 #[cfg(windows)]
-pub(super) fn report_failure(action: VirtualDisplayAction, detail: String) {
+pub(super) fn report_failure(action: VirtualDisplayAction, detail: String, rollback: bool) {
     tracing::warn!("virtual display {action:?} failed: {detail}");
+    // 调用方没持有 wants 锁（manager 在循环开头就释放了），这里可以安全加锁。
+    if rollback && action == VirtualDisplayAction::Add {
+        let mut w = HUB.wants.lock().unwrap();
+        let before = w.extras.values().copied().sum::<u8>();
+        w.rollback_add();
+        let after = w.extras.values().copied().sum::<u8>();
+        if before != after {
+            tracing::warn!(
+                before,
+                after,
+                "rolled back a failed virtual display request"
+            );
+            publish(&w);
+            w.poke();
+        }
+    }
     // send_modify 每次都通知（send 遇到相同值会静默）；重复失败也要让控制端知道
     let _ = HUB.failure.send_modify(|v| *v = Some((action, detail)));
 }
@@ -334,6 +404,11 @@ impl Lease {
         if max_virtual_displays() == 0 {
             #[cfg(windows)]
             let detail = if !device::usable() {
+                tracing::warn!(
+                    session_id = self.session_id,
+                    "can't add a virtual display: {}",
+                    device::describe()
+                );
                 "the virtual display driver isn't installed or can't be used by this process"
             } else {
                 "virtual displays aren't available"
@@ -342,12 +417,42 @@ impl Lease {
             let detail = "this platform can't add virtual displays";
             return Err(detail.into());
         }
-        let n = w.extras.entry(self.session_id).or_default();
-        if *n >= MAX_VIRTUAL {
-            return Err("the maximum number of virtual displays has been reached".into());
-        }
-        *n += 1;
-        tracing::info!(session_id = self.session_id, count = *n, "the controller added a virtual display");
+        // 在一个 block 里改完 extras 并取出新计数，结束对 w.extras 的可变借用，
+        // 后面才能记 pending_add（它也在 w 上）。
+        let count = {
+            let n = w.extras.entry(self.session_id).or_default();
+            if *n >= MAX_VIRTUAL {
+                // 到上限却还收到请求：多半是控制端看到的虚拟屏一直是 0（驱动没真正加出来）在反复自动补。
+                // 把"计数已满"和"桌面实际有几块虚拟屏/设备能不能用"一起记下来，才能分清是用户真点了 4 次、
+                // 还是补屏失败后计数空涨（见 topology::describe / device::describe）。
+                #[cfg(windows)]
+                tracing::warn!(
+                    session_id = self.session_id,
+                    extras = *n,
+                    max = MAX_VIRTUAL,
+                    "can't add a virtual display: at the limit | {} | {}",
+                    device::describe(),
+                    topology::describe(),
+                );
+                #[cfg(not(windows))]
+                tracing::warn!(
+                    session_id = self.session_id,
+                    extras = *n,
+                    max = MAX_VIRTUAL,
+                    "can't add a virtual display: at the limit",
+                );
+                return Err("the maximum number of virtual displays has been reached".into());
+            }
+            *n += 1;
+            *n
+        };
+        // 记下这次请求：补屏失败时（report_failure）把它还回去，避免失败累积到上限
+        w.pending_add.push_back(self.session_id);
+        tracing::info!(
+            session_id = self.session_id,
+            count,
+            "the controller added a virtual display"
+        );
         publish(&w);
         w.poke();
         Ok(())
@@ -363,12 +468,21 @@ impl Lease {
         // 每个会话只记加了几块，不记具体是哪几块（名字会重排）：关一块就还回去一块。
         // 界面只在虚拟显示器的标签上画关闭按钮，所以这里不再按 index 核对是不是虚拟的
         let _ = index;
-        let n = match w.extras.get_mut(&self.session_id) {
-            Some(n) if *n > 0 => n,
+        let count = match w.extras.get_mut(&self.session_id) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                *n
+            }
             _ => return Err("that virtual display wasn't added by this session".into()),
         };
-        *n -= 1;
-        tracing::info!(session_id = self.session_id, index, count = *n, "the controller removed a virtual display");
+        // 这次加屏如果还没出结果，用户已经改主意关掉了：失败时不能再把它当加屏请求回滚
+        w.forget_pending_add(self.session_id);
+        tracing::info!(
+            session_id = self.session_id,
+            index,
+            count,
+            "the controller removed a virtual display"
+        );
         publish(&w);
         w.poke();
         Ok(())
@@ -399,12 +513,30 @@ pub fn virtual_names() -> HashSet<String> {
     }
 }
 
+/// 桌面上现在的虚拟显示器，按桌面位置从左到右排。
+#[cfg(windows)]
+fn current_virtual_names() -> Vec<String> {
+    topology::virtual_names_in_order()
+}
+#[cfg(not(windows))]
+fn current_virtual_names() -> Vec<String> {
+    Vec::new()
+}
+
+/// 桌面上的虚拟显示器，按第一次出现的顺序排（控制端标签把新加的放在已有显示器后面）。
+/// 只给显示列表排序用，不改变 Windows 里的实际桌面位置。
+pub fn ordered_virtual_names() -> Vec<String> {
+    let mut order = VIRTUAL_ORDER.lock().unwrap();
+    merge_virtual_order(&mut order, &current_virtual_names())
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         let now = Instant::now();
         let mut w = HUB.wants.lock().unwrap();
         w.sessions.remove(&self.session_id);
         w.extras.remove(&self.session_id);
+        w.pending_add.retain(|&s| s != self.session_id);
         if w.holders.remove(&self.session_id) && w.holders.is_empty() {
             // 打开防窥的都走了：接着开着，远程控制结束了才关（先锁屏，或者给断线的重连的时间，见 host::ending）
             w.linger = Some(now + PRIVACY_HOLD_MAX);
@@ -530,6 +662,79 @@ fn sessions() -> std::collections::HashMap<u64, bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 补屏失败只回滚最早一次 add 请求一次：减到 0 时连条目一起去掉，队列弹出；
+    /// 重复失败不再减（manager 每 500ms 都报失败，不能把后来成功的也减掉）
+    #[test]
+    fn failed_add_is_rolled_back_once() {
+        let mut w = Wanted::default();
+        w.extras.insert(7, 2);
+        w.pending_add.push_back(7);
+
+        w.rollback_add();
+        assert_eq!(w.extras.get(&7), Some(&1));
+        assert!(w.pending_add.is_empty());
+
+        // 同一失败的后续报告不再回滚
+        w.rollback_add();
+        assert_eq!(w.extras.get(&7), Some(&1));
+    }
+
+    #[test]
+    fn rollback_add_removes_the_entry_when_it_reaches_zero() {
+        let mut w = Wanted::default();
+        w.extras.insert(7, 1);
+        w.pending_add.push_back(7);
+        w.rollback_add();
+        assert!(!w.extras.contains_key(&7));
+        assert!(w.pending_add.is_empty());
+    }
+
+    /// 连着点两次、两次都没加成：两次请求各回滚一次，不能只还最后一次
+    #[test]
+    fn every_pending_add_is_rolled_back_once() {
+        let mut w = Wanted::default();
+        w.extras.insert(7, 2);
+        w.pending_add.push_back(7);
+        w.pending_add.push_back(7);
+
+        w.rollback_add();
+        assert_eq!(w.extras.get(&7), Some(&1));
+        w.rollback_add();
+        assert!(!w.extras.contains_key(&7));
+        assert!(w.pending_add.is_empty());
+    }
+
+    /// 用户在加屏出结果前又点了关闭：那次加屏不再参与失败回滚
+    #[test]
+    fn a_cancelled_add_is_not_rolled_back_later() {
+        let mut w = Wanted::default();
+        w.extras.insert(7, 1);
+        w.pending_add.push_back(7);
+        *w.extras.get_mut(&7).unwrap() -= 1;
+        w.extras.remove(&7);
+        w.forget_pending_add(7);
+
+        w.rollback_add();
+        assert!(w.extras.is_empty());
+        assert!(w.pending_add.is_empty());
+    }
+
+    /// 新加的虚拟显示器排在已有虚拟显示器后面；改块数时短暂消失不会打乱顺序
+    #[test]
+    fn a_new_virtual_display_is_appended() {
+        let mut order = vec!["VDD1".to_string()];
+        let current = vec!["VDD1".to_string(), "VDD2".to_string()];
+        assert_eq!(
+            merge_virtual_order(&mut order, &current),
+            vec!["VDD1".to_string(), "VDD2".to_string()]
+        );
+        // 停用/启用整组设备时都会暂时看不到虚拟屏；历史顺序要留着
+        assert_eq!(
+            merge_virtual_order(&mut order, &current),
+            vec!["VDD1".to_string(), "VDD2".to_string()]
+        );
+    }
 
     /// 开不了防窥（Windows 没装驱动、没有权限，macOS 没有"辅助功能"权限）：开关防窥什么也不做，会话进出照常记着
     #[test]

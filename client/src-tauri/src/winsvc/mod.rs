@@ -31,8 +31,9 @@
 //! * 卸载（`--uninstall`）删除服务和这个启动项，安装目录里的文件（包括 config.toml）由卸载程序删除；
 //! * 服务以 SYSTEM 身份运行安装目录里的程序，所以为所有用户安装时安装包只允许装在 Program Files 里（普通用户改不了）。
 //!
-//! 服务和被控端没有控制台，日志写到 Windows 调试输出（`OutputDebugString`），用 Sysinternals 的 DebugView
-//! （勾选 Capture Global Win32）查看；日志级别同样由 `AIRHAND_LOG` 控制。
+//! 服务和被控端没有控制台，日志照常写 Windows 调试输出（`OutputDebugString`，DebugView 可看），
+//! 同时落一份到 `%PROGRAMDATA%\Airhand\logs\`（见 `crate::logging`），出问题可事后取文件定位；
+//! 级别由 `AIRHAND_LOG` 控制。
 
 mod agent;
 pub mod clip;
@@ -175,45 +176,14 @@ pub fn cli() -> Option<i32> {
 
 // ───────────────────────────── 日志 ─────────────────────────────
 
+/// 安装/卸载等命令行：转发到统一日志（见 `crate::logging`）。控制台日志照常输出，另写一份到文件。
 fn init_console_logging() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("info")
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .try_init();
+    crate::logging::init();
 }
 
-/// 服务和被控端没有控制台：日志写到 Windows 调试输出，一条日志一次 `OutputDebugString`
+/// 服务和被控端没有控制台：照常写 Windows 调试输出，另写一份到文件（见 `crate::logging`）。
 fn init_debug_logging() {
-    struct DebugOut(Vec<u8>);
-    impl std::io::Write for DebugOut {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl Drop for DebugOut {
-        fn drop(&mut self) {
-            if self.0.is_empty() {
-                return;
-            }
-            let text = format!("Airhand: {}", String::from_utf8_lossy(&self.0));
-            unsafe {
-                windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(&HSTRING::from(text))
-            };
-        }
-    }
-    let filter = tracing_subscriber::EnvFilter::try_from_env("AIRHAND_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,quinn=warn,quinn_proto=warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(|| DebugOut(Vec::new()))
-        .with_ansi(false)
-        .without_time()
-        .try_init();
+    crate::logging::init();
 }
 
 // ───────────────────────────── 服务管理器 ─────────────────────────────

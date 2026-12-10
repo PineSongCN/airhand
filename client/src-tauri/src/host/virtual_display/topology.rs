@@ -288,6 +288,38 @@ pub(super) fn virtual_names() -> HashSet<String> {
         .collect()
 }
 
+/// 当前在桌面上的虚拟显示器，按桌面 x 坐标从左到右排。
+///
+/// 改块数时两块虚拟屏常常是同时出现的，用 HashSet 的遍历顺序会把新加的那块排到旧的前面；
+/// 这里按实际位置给它们定序，再由上层把名字追加到“第一次出现顺序”里。
+pub(super) fn virtual_names_in_order() -> Vec<String> {
+    let cfg = match query(QDC_ONLY_ACTIVE_PATHS) {
+        Ok(cfg) => cfg,
+        Err(_) => return Vec::new(),
+    };
+    let mut displays = Displays::new();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in &cfg.paths {
+        if !active(p) || !displays.is_virtual(p) {
+            continue;
+        }
+        let Some(name) = source_name(p.sourceInfo.adapterId, p.sourceInfo.id) else {
+            continue;
+        };
+        let name = name.trim_start_matches(r"\\.\").to_string();
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let x = source_mode(&cfg, p)
+            .map(|m| m.Anonymous.sourceMode.position.x)
+            .unwrap_or(0);
+        out.push((x, name));
+    }
+    out.sort_by_key(|(x, _)| *x);
+    out.into_iter().map(|(_, name)| name).collect()
+}
+
 /// 本机的主显示器现在的分辨率和刷新率（不在桌面上时为 `None`）：虚拟显示器用一样的，控制端看到的画面大小不变
 pub(super) fn primary_mode() -> Option<Mode> {
     let cfg = query(QDC_ONLY_ACTIVE_PATHS).ok()?;

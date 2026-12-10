@@ -104,6 +104,40 @@ pub(super) fn usable() -> bool {
     recorded() && devnode().is_some() && (crate::winsvc::is_agent() || elevated())
 }
 
+/// 设备状态的文字说明，写进失败日志：把"能不能用"拆成具体原因。
+/// 上次真机排查发现 Airhand 的 VDD 是 `CM_PROB_DISABLED`（问题码 22）、桌面上是第三方虚拟屏撑着——
+/// 这种状态只看 `usable() == false` 看不出为什么，所以把每一项都记下来。
+pub(super) fn describe() -> String {
+    let recorded = recorded();
+    let agent = crate::winsvc::is_agent();
+    let admin = elevated();
+    let Some(node) = devnode() else {
+        return format!(
+            "airhand vdd: recorded={recorded} devnode=absent agent={agent} elevated={admin} usable={}",
+            usable()
+        );
+    };
+    let (mut status, mut problem) = (CM_DEVNODE_STATUS_FLAGS(0), CM_PROB(0));
+    let r = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, node, 0) };
+    let detail = if r != CR_SUCCESS {
+        format!("status-query-failed({})", r.0)
+    } else {
+        format!(
+            "problem={}{}",
+            problem.0,
+            if problem == CM_PROB_DISABLED {
+                " (disabled)"
+            } else {
+                ""
+            }
+        )
+    };
+    format!(
+        "airhand vdd: recorded={recorded} devnode={node} {detail} agent={agent} elevated={admin} usable={}",
+        usable()
+    )
+}
+
 /// 设备启用着（不管启动成功没有）
 pub(super) fn enabled() -> Result<bool> {
     let node = devnode().context("the virtual display device is gone")?;

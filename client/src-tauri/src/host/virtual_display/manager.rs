@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 use airhand_proto::session::VirtualDisplayAction;
 
 use super::block::Blocker;
-use super::plan::{Plan, Step, Wants, desired};
+use super::plan::{Facts, Plan, Step, Wants, desired};
 use super::{HUB, Mode, device, fail, topology};
 use crate::host::desktop;
 
@@ -41,6 +41,44 @@ pub(super) fn spawn() {
 
 fn bump() {
     HUB.displays.send_modify(|g| *g = g.wrapping_add(1));
+}
+
+/// 记录一次失败：日志里写**完整错误链**（含 Windows 本地化的错误说明）和当时的状态快照，
+/// 事后从文件能直接定位；发给控制端的 detail 仍用不含本机语言的错误码（见 `capture::wire_detail`）。
+///
+/// 失败往往连续几轮都出现，这里记一条 `warn`（完整错误链 + 状态快照），级别够高、会落盘、不会刷屏。
+/// `rollback` 只在失败确实对应控制端那次“加屏”时为 true：自动补屏里的撤旧屏、接上新屏
+/// 也会失败，那些失败不能把刚发出来的加屏请求还回去（MSI 那台机器第一次点击就是这样丢的）。
+fn report_change_failure(
+    e: &anyhow::Error,
+    facts: &Facts,
+    step: Step,
+    action: VirtualDisplayAction,
+    rollback: bool,
+) {
+    let detail = crate::host::capture::wire_detail(e);
+    warn!(
+        "virtual display {action:?} failed ({step:?}): {e:#} | {} | {} | {facts:?}",
+        device::describe(),
+        topology::describe(),
+    );
+    super::report_failure(action, detail, rollback);
+}
+
+/// 确认是加屏失败：通知控制端，并回滚一次还没出结果的加屏请求。
+fn report_add_failure(e: &anyhow::Error, facts: &Facts, step: Step) {
+    report_change_failure(e, facts, step, VirtualDisplayAction::Add, true);
+}
+
+/// 改块数是减少（控制端点了关闭）：只通知控制端，不动加屏的待处理计数。
+fn report_remove_failure(e: &anyhow::Error, facts: &Facts, step: Step) {
+    report_change_failure(e, facts, step, VirtualDisplayAction::Remove, false);
+}
+
+/// 自动补屏里的拓扑维护失败（撤下拔掉的显示器、把虚拟屏接到桌面）：
+/// 让用户知道补屏没完成，但不回滚手动加屏请求——这不是加屏命令本身失败。
+fn report_topology_failure(e: &anyhow::Error, facts: &Facts, step: Step) {
+    report_change_failure(e, facts, step, VirtualDisplayAction::Add, false);
 }
 
 fn run() {
@@ -143,11 +181,7 @@ fn run() {
                 let count = desired(wants, &facts).max(1);
                 info!(?mode, count, "enabling the virtual display");
                 if let Err(e) = device::write_settings(mode, count) {
-                    warn!("{e:#}");
-                    super::report_failure(
-                        VirtualDisplayAction::Add,
-                        crate::host::capture::wire_detail(&e),
-                    );
+                    report_add_failure(&e, &facts, step);
                 }
                 match device::set_enabled(true) {
                     Ok(()) => {
@@ -157,35 +191,34 @@ fn run() {
                         bump();
                     }
                     Err(e) => {
-                        warn!("{e:#}");
-                        let detail = crate::host::capture::wire_detail(&e);
-                        super::report_failure(VirtualDisplayAction::Add, detail.clone());
+                        report_add_failure(&e, &facts, step);
                         if wants.privacy {
-                            fail(detail);
+                            fail(crate::host::capture::wire_detail(&e));
                         }
                     }
                 }
             }
             Step::Reconfigure(count) => {
-                // 驱动只在启用时读设置文件：先停用、按新的块数写，再启用
+                // 驱动只在启用时读设置文件：先停用、按新的块数写，再启用。
+                // 增加块数才是加屏失败（要回滚）；减少块数是关屏失败，不能动加屏计数。
+                let adding = count > facts.virtual_connected;
+                let report = |e: &anyhow::Error| {
+                    if adding {
+                        report_add_failure(e, &facts, step);
+                    } else {
+                        report_remove_failure(e, &facts, step);
+                    }
+                };
                 info!(count, "changing the number of virtual displays");
                 let mut ok = true;
                 if let Err(e) = device::set_enabled(false) {
-                    warn!("can't stop the virtual display: {e:#}");
-                    super::report_failure(
-                        VirtualDisplayAction::Add,
-                        crate::host::capture::wire_detail(&e),
-                    );
+                    report(&e);
                     ok = false;
                 } else {
                     plan.enable_succeeded();
                 }
                 if ok && let Err(e) = device::write_settings(mode, count) {
-                    warn!("{e:#}");
-                    super::report_failure(
-                        VirtualDisplayAction::Add,
-                        crate::host::capture::wire_detail(&e),
-                    );
+                    report(&e);
                     ok = false;
                 }
                 if ok {
@@ -197,11 +230,7 @@ fn run() {
                             bump();
                         }
                         Err(e) => {
-                            warn!("can't start the virtual display: {e:#}");
-                            super::report_failure(
-                                VirtualDisplayAction::Add,
-                                crate::host::capture::wire_detail(&e),
-                            );
+                            report(&e);
                             ok = false;
                         }
                     }
@@ -265,11 +294,7 @@ fn run() {
                         bump();
                     }
                     Err(e) => {
-                        warn!("{e:#}");
-                        super::report_failure(
-                            VirtualDisplayAction::Add,
-                            crate::host::capture::wire_detail(&e),
-                        );
+                        report_topology_failure(&e, &facts, step);
                     }
                 }
             }
@@ -281,11 +306,7 @@ fn run() {
                         bump();
                     }
                     Err(e) => {
-                        warn!("displays: {} — {e:#}", topology::describe());
-                        super::report_failure(
-                            VirtualDisplayAction::Add,
-                            crate::host::capture::wire_detail(&e),
-                        );
+                        report_topology_failure(&e, &facts, step);
                     }
                 }
             }

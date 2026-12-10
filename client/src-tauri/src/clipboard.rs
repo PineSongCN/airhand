@@ -180,23 +180,49 @@ fn local_files() -> Result<Option<Vec<std::path::PathBuf>>, arboard::Error> {
     }
 }
 
-/// 剪贴板里是什么：复制的文件优先，不然是文本。自己放进去的对方的文件不算（见模块说明）
+/// 同时有文件 URL 和图片数据时该发哪个（纯函数，方便单测）。
+///
+/// macOS 上从微信/浏览器复制图片，剪贴板同时带文件 URL（«class furl»，指向应用的临时 png）
+/// 和图片数据（TIFF/PNG）。arboard 的 file_list() 读到了那个 URL，会把图片当成"复制的文件"，
+/// 于是对方收到一张 .png 文件而不是能直接粘贴的图片。有图片数据就当图片发。
+/// Finder 里复制 .png 文件只有文件 URL、没有 TIFF 图像数据（image() 读不到），走文件，语义不变。
+#[cfg(target_os = "macos")]
+fn choose_file_or_image(
+    files: Option<Vec<std::path::PathBuf>>,
+    png: Option<Vec<u8>>,
+) -> Option<Clip> {
+    png.map(Clip::Image).or_else(|| files.map(Clip::Files))
+}
+
+/// 剪贴板里是什么：图片、文件、文本的取舍见下面注释。自己放进去的对方的文件不算（见模块说明）
 fn read_clip() -> Result<Option<Clip>, arboard::Error> {
     if crate::clipfiles::is_ours() {
         return Ok(None);
     }
     for attempt in 0..3 {
-        let read = get_files().and_then(|files| match files {
-            Some(files) => Ok(Some(Clip::Files(files))),
-            // 纯图片时文本读不到（macOS 上是 ContentNotAvailable，有的平台读到空串），再试图片
-            None => match get_text() {
+        let read = (|| {
+            let files = get_files()?;
+            if files.is_some() {
+                #[cfg(target_os = "macos")]
+                {
+                    // 图片读取失败（剪贴板被占用、图片超大等）时当作没有图片，继续走文件通道，
+                    // 别让一次图片读取失败挡住文件同步
+                    let png = get_image().unwrap_or(None);
+                    return Ok(choose_file_or_image(files, png));
+                }
+                #[cfg(not(target_os = "macos"))]
+                return Ok(files.map(Clip::Files));
+            }
+            // 没有文件：文本优先（富文本复制走文本）。纯图片时文本读不到（macOS 上是
+            // ContentNotAvailable，有的平台读到空串），再试图片
+            match get_text() {
                 Ok(t) if !t.is_empty() => Ok(Some(Clip::Text(t))),
                 Ok(_) | Err(arboard::Error::ContentNotAvailable) => {
                     get_image().map(|p| p.map(Clip::Image))
                 }
                 Err(e) => Err(e),
-            },
-        });
+            }
+        })();
         match read {
             Ok(c) => return Ok(c),
             Err(e) if attempt == 2 => return Err(e),
@@ -604,6 +630,25 @@ impl Drop for ClipSync {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    /// 微信/浏览器复制的图片同时带文件 URL 和图片数据：要当图片发，不能当文件。
+    /// Finder 复制 .png 文件只有文件 URL 没有图片数据：按文件发。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn file_url_with_image_is_sent_as_image() {
+        let furl = || Some(vec![std::path::PathBuf::from("/tmp/wechat-temp.png")]);
+        assert!(matches!(
+            choose_file_or_image(furl(), Some(vec![1, 2, 3])),
+            Some(Clip::Image(png)) if png == vec![1, 2, 3]
+        ));
+        // 只有文件 URL（Finder 复制文件）：走文件通道
+        assert!(matches!(
+            choose_file_or_image(furl(), None),
+            Some(Clip::Files(_))
+        ));
+        // 什么都没有
+        assert!(choose_file_or_image(None, None).is_none());
+    }
 
     #[tokio::test]
     async fn stalled_clipboard_read_is_shared_and_never_blocks_polling() {
