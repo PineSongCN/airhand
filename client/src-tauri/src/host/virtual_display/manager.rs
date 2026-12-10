@@ -15,6 +15,11 @@ use super::plan::{Facts, Plan, Step, Wants, desired};
 use super::{HUB, Mode, device, fail, topology};
 use crate::host::desktop;
 
+/// 失败诊断快照多久才重新采集一次。`device::describe()` / `topology::describe()` 都要查
+/// 注册表、令牌和整个显示配置，失败时每 [`BUSY`] 一轮就调用会放大卡顿；只在首次和相隔
+/// 这么久之后才重新采集，中间复用上一次的结果。
+const DIAG_STALE: Duration = Duration::from_secs(5);
+
 /// 有事的时候多久看一次（启用之后等它出来、改完设置之后看结果）
 const BUSY: Duration = Duration::from_millis(500);
 /// 有会话的时候多久看一次（发现显示器关了电源）
@@ -49,36 +54,67 @@ fn bump() {
 /// 失败往往连续几轮都出现，这里记一条 `warn`（完整错误链 + 状态快照），级别够高、会落盘、不会刷屏。
 /// `rollback` 只在失败确实对应控制端那次“加屏”时为 true：自动补屏里的撤旧屏、接上新屏
 /// 也会失败，那些失败不能把刚发出来的加屏请求还回去（MSI 那台机器第一次点击就是这样丢的）。
+///
+/// 设备/拓扑快照很重（注册表 + 令牌 + 全量显示配置），失败每 500ms 就重复调用会卡顿；
+/// 这里把快照采集交给 [`Diagnostics`]，只在首次和间隔足够久时重新采集，其余轮次复用缓存。
 fn report_change_failure(
     e: &anyhow::Error,
     facts: &Facts,
     step: Step,
     action: VirtualDisplayAction,
     rollback: bool,
+    diag: &mut Diagnostics,
 ) {
     let detail = crate::host::capture::wire_detail(e);
+    let (device_state, topology_state) = diag.snapshot();
     warn!(
-        "virtual display {action:?} failed ({step:?}): {e:#} | {} | {} | {facts:?}",
-        device::describe(),
-        topology::describe(),
+        "virtual display {action:?} failed ({step:?}): {e:#} | {device_state} | {topology_state} | {facts:?}",
     );
     super::report_failure(action, detail, rollback);
 }
 
+/// 失败诊断快照的采集器：把重量级的 [`device::describe`] / [`topology::describe`] 缓存起来，
+/// 只有首次或结果过期（超过 [`DIAG_STALE`]）时才重新查，避免 manager 每 500ms 重试时反复执行。
+struct Diagnostics {
+    last: Option<(Instant, String, String)>,
+}
+
+impl Diagnostics {
+    fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// 返回（设备状态, 拓扑状态）的文本快照；缓存未过期就复用，不重复查。
+    fn snapshot(&mut self) -> (String, String) {
+        let now = Instant::now();
+        let fresh = self
+            .last
+            .as_ref()
+            .is_some_and(|(at, _, _)| now.duration_since(*at) < DIAG_STALE);
+        if !fresh {
+            let (d, t) = (device::describe(), topology::describe());
+            self.last = Some((now, d.clone(), t.clone()));
+            return (d, t);
+        }
+        let (_, d, t) = self.last.as_ref().unwrap();
+        (d.clone(), t.clone())
+    }
+}
+
 /// 确认是加屏失败：通知控制端，并回滚一次还没出结果的加屏请求。
-fn report_add_failure(e: &anyhow::Error, facts: &Facts, step: Step) {
-    report_change_failure(e, facts, step, VirtualDisplayAction::Add, true);
+fn report_add_failure(e: &anyhow::Error, facts: &Facts, step: Step, diag: &mut Diagnostics) {
+    report_change_failure(e, facts, step, VirtualDisplayAction::Add, true, diag);
 }
 
 /// 改块数是减少（控制端点了关闭）：只通知控制端，不动加屏的待处理计数。
-fn report_remove_failure(e: &anyhow::Error, facts: &Facts, step: Step) {
-    report_change_failure(e, facts, step, VirtualDisplayAction::Remove, false);
+fn report_remove_failure(e: &anyhow::Error, facts: &Facts, step: Step, diag: &mut Diagnostics) {
+    report_change_failure(e, facts, step, VirtualDisplayAction::Remove, false, diag);
 }
 
 /// 自动补屏里的拓扑维护失败（撤下拔掉的显示器、把虚拟屏接到桌面）：
 /// 让用户知道补屏没完成，但不回滚手动加屏请求——这不是加屏命令本身失败。
-fn report_topology_failure(e: &anyhow::Error, facts: &Facts, step: Step) {
-    report_change_failure(e, facts, step, VirtualDisplayAction::Add, false);
+fn report_topology_failure(e: &anyhow::Error, facts: &Facts, step: Step, diag: &mut Diagnostics) {
+    report_change_failure(e, facts, step, VirtualDisplayAction::Add, false, diag);
 }
 
 fn run() {
@@ -93,6 +129,8 @@ fn run() {
     let mut mode = Mode::default();
     // 这次启用之后已经把虚拟显示器换成了 `mode`
     let mut mode_set = false;
+    // 失败诊断快照（节流 + 缓存，避免每 500ms 重试时反复执行重量级查询）
+    let mut diag = Diagnostics::new();
     loop {
         let now = Instant::now();
         let (wants, stopping) = {
@@ -181,7 +219,7 @@ fn run() {
                 let count = desired(wants, &facts).max(1);
                 info!(?mode, count, "enabling the virtual display");
                 if let Err(e) = device::write_settings(mode, count) {
-                    report_add_failure(&e, &facts, step);
+                    report_add_failure(&e, &facts, step, &mut diag);
                 }
                 match device::set_enabled(true) {
                     Ok(()) => {
@@ -191,7 +229,7 @@ fn run() {
                         bump();
                     }
                     Err(e) => {
-                        report_add_failure(&e, &facts, step);
+                        report_add_failure(&e, &facts, step, &mut diag);
                         if wants.privacy {
                             fail(crate::host::capture::wire_detail(&e));
                         }
@@ -202,11 +240,11 @@ fn run() {
                 // 驱动只在启用时读设置文件：先停用、按新的块数写，再启用。
                 // 增加块数才是加屏失败（要回滚）；减少块数是关屏失败，不能动加屏计数。
                 let adding = count > facts.virtual_connected;
-                let report = |e: &anyhow::Error| {
+                let mut report = |e: &anyhow::Error| {
                     if adding {
-                        report_add_failure(e, &facts, step);
+                        report_add_failure(e, &facts, step, &mut diag);
                     } else {
-                        report_remove_failure(e, &facts, step);
+                        report_remove_failure(e, &facts, step, &mut diag);
                     }
                 };
                 info!(count, "changing the number of virtual displays");
@@ -294,7 +332,7 @@ fn run() {
                         bump();
                     }
                     Err(e) => {
-                        report_topology_failure(&e, &facts, step);
+                        report_topology_failure(&e, &facts, step, &mut diag);
                     }
                 }
             }
@@ -306,7 +344,7 @@ fn run() {
                         bump();
                     }
                     Err(e) => {
-                        report_topology_failure(&e, &facts, step);
+                        report_topology_failure(&e, &facts, step, &mut diag);
                     }
                 }
             }

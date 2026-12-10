@@ -16,7 +16,7 @@
 //! 级别仍由 `AIRHAND_LOG` 控制；默认 `info,quinn=warn,quinn_proto=warn`，设 `debug` 能看到补屏的每轮状态。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -144,7 +144,7 @@ struct RotatingFile(Arc<Mutex<Inner>>);
 
 struct Inner {
     path: PathBuf,
-    file: Option<File>,
+    file: Option<BufWriter<File>>,
     bytes: u64,
 }
 
@@ -163,7 +163,7 @@ impl RotatingFile {
         let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self(Arc::new(Mutex::new(Inner {
             path,
-            file: Some(file),
+            file: Some(BufWriter::new(file)),
             bytes,
         }))))
     }
@@ -171,7 +171,9 @@ impl RotatingFile {
     /// 达到上限就轮转：关掉当前文件，`.2`←`.1`←当前，再开一个新的。
     /// 轮转失败就继续往原文件写（日志多几行总比丢了强）。
     fn rotate(inner: &mut Inner) {
-        if let Some(f) = inner.file.take() {
+        if let Some(mut f) = inner.file.take() {
+            // 轮转前把缓冲刷下去，避免日志停在缓冲区里没落盘
+            let _ = f.flush();
             drop(f);
         }
         let newest = inner.path.clone();
@@ -190,7 +192,7 @@ impl RotatingFile {
         match OpenOptions::new().create(true).append(true).open(&newest) {
             Ok(f) => {
                 inner.bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
-                inner.file = Some(f);
+                inner.file = Some(BufWriter::new(f));
             }
             Err(_) => inner.bytes = 0,
         }

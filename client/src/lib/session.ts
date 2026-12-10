@@ -839,6 +839,8 @@ export class RemoteSession implements GamepadTarget {
           else this.removingVirtualDisplay = false;
           // 这次操作作废：下次加/关按现在的实际数量重新算目标，别拿旧目标误判晚到的列表
           this.virtualExpected = this.virtualDisplayCount;
+          // 失败后清掉节流时间戳，用户点重试不必再等 3 秒（失败 notice 已是明确结果，无需防抖）
+          this.virtualRequestAt = 0;
           this.notice = n;
         } else if (n.kind === "noDisplays" && this.maxVirtualDisplays > 0) {
           // 对方能补虚拟显示器：直接加，不要报"没有显示器"
@@ -922,6 +924,8 @@ export class RemoteSession implements GamepadTarget {
         };
         this.addingVirtualDisplay = false;
         this.virtualExpected = this.virtualDisplayCount;
+        // 超时同样清掉节流，用户可立即重试
+        this.virtualRequestAt = 0;
         this.emit();
       }
     }, VIRTUAL_DISPLAY_WAIT_MS);
@@ -949,6 +953,8 @@ export class RemoteSession implements GamepadTarget {
         };
         this.removingVirtualDisplay = false;
         this.virtualExpected = this.virtualDisplayCount;
+        // 超时同样清掉节流，用户可立即重试
+        this.virtualRequestAt = 0;
         this.emit();
       }
     }, VIRTUAL_DISPLAY_WAIT_MS);

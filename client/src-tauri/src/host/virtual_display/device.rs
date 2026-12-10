@@ -108,13 +108,15 @@ pub(super) fn usable() -> bool {
 /// 上次真机排查发现 Airhand 的 VDD 是 `CM_PROB_DISABLED`（问题码 22）、桌面上是第三方虚拟屏撑着——
 /// 这种状态只看 `usable() == false` 看不出为什么，所以把每一项都记下来。
 pub(super) fn describe() -> String {
+    // 先取一次设备和权限，末尾的 `usable()` 复用它们，避免同一函数里重复读注册表 / 令牌 / 设备节点
     let recorded = recorded();
+    let node = devnode();
     let agent = crate::winsvc::is_agent();
     let admin = elevated();
-    let Some(node) = devnode() else {
+    let usable = recorded && node.is_some() && (agent || admin);
+    let Some(node) = node else {
         return format!(
-            "airhand vdd: recorded={recorded} devnode=absent agent={agent} elevated={admin} usable={}",
-            usable()
+            "airhand vdd: recorded={recorded} devnode=absent agent={agent} elevated={admin} usable={usable}",
         );
     };
     let (mut status, mut problem) = (CM_DEVNODE_STATUS_FLAGS(0), CM_PROB(0));
@@ -133,8 +135,7 @@ pub(super) fn describe() -> String {
         )
     };
     format!(
-        "airhand vdd: recorded={recorded} devnode={node} {detail} agent={agent} elevated={admin} usable={}",
-        usable()
+        "airhand vdd: recorded={recorded} devnode={node} {detail} agent={agent} elevated={admin} usable={usable}",
     )
 }
 
