@@ -311,9 +311,7 @@ pub(super) fn virtual_names_in_order() -> Vec<String> {
         if !seen.insert(name.clone()) {
             continue;
         }
-        let x = source_mode(&cfg, p)
-            .map(|m| m.Anonymous.sourceMode.position.x)
-            .unwrap_or(0);
+        let x = source_mode(&cfg, p).map(|m| m.position.x).unwrap_or(0);
         out.push((x, name));
     }
     out.sort_by_key(|(x, _)| *x);
