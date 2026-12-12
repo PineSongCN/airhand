@@ -78,6 +78,10 @@
 
 !include nsDialogs.nsh
 !include WinVer.nsh
+; 进度条走马灯样式（WinMessages.nsh 里有 PBM_SETMARQUEE，没有这个常量）
+!ifndef PBS_MARQUEE
+  !define PBS_MARQUEE 0x0008
+!endif
 
 ; usbip-win2 的安装程序（见文件开头）：下载好了才带上。usbip-win2.nsh 里是它的版本 AIRHAND_USBIP_VERSION
 !if /FileExists "${__FILEDIR__}\usbip\usbip-win2-setup.exe"
@@ -97,6 +101,12 @@ Var AirhandExisting
 Var AirhandRelaunch
 ; 静默安装时暂存 /D= 或注册表恢复出来的安装目录
 Var AirhandSavedDir
+; 快速安装：父窗口轮询静默安装进程写出的阶段标记，装完后用 WM_CLOSE 关掉自己
+Var AirhandQuickDone
+Var AirhandQuickLabel
+Var AirhandQuickButton
+Var AirhandQuickBar
+Var AirhandQuickTicks
 ; 安装方式页面（MultiUser.nsh）上的说明：写清楚两种方式的区别
 LangString AirhandModeTop 2052 "为所有用户安装：Airhand 作为系统服务运行，锁屏、登录界面和 UAC 确认框也能被远程控制，开机后不用登录就能连上。$\r$\n$\r$\n仅为我安装：不需要管理员权限，但上面这些都不行，以管理员身份运行的窗口也只能看、不能操作。"
 LangString AirhandModeTop 1033 "For all users: Airhand runs as a system service, so the lock screen, the sign-in screen and UAC prompts can be controlled too, even before anyone signs in.$\r$\n$\r$\nJust for me: no administrator rights needed, but none of the above, and windows running as administrator can only be viewed."
@@ -130,6 +140,14 @@ LangString AirhandQuickText 2052 "检测到这台电脑上已经安装了 Airhan
 LangString AirhandQuickText 1033 "An existing Airhand installation was detected.$\r$\n$\r$\nClick the button below to close the running Airhand, update it, then start the service and open the app. Your code and settings are kept; no further action is needed."
 LangString AirhandQuickButton 2052 "快速安装"
 LangString AirhandQuickButton 1033 "Quick install"
+LangString AirhandQuickRunning 2052 "正在安装 Airhand，完成后本窗口会自动关闭。$\r$\n$\r$\n请不要关闭这个窗口。"
+LangString AirhandQuickRunning 1033 "Installing Airhand. This window will close automatically when it's done.$\r$\n$\r$\nPlease leave it open."
+LangString AirhandQuickStage1 2052 "正在关闭正在运行的 Airhand…"
+LangString AirhandQuickStage1 1033 "Closing the running Airhand…"
+LangString AirhandQuickStage2 2052 "正在复制文件并安装服务…"
+LangString AirhandQuickStage2 1033 "Copying files and installing the service…"
+LangString AirhandQuickStage3 2052 "安装完成，正在启动 Airhand…"
+LangString AirhandQuickStage3 1033 "Installation finished, starting Airhand…"
 
 ; 虚拟显示器驱动（见文件开头）
 LangString AirhandAskVdd 2052 "要安装虚拟显示器驱动吗？$\r$\n$\r$\n装上之后：$\r$\n• 这台电脑的显示器关了电源（或者没接显示器）也能被远程控制；$\r$\n• 控制端可以打开防窥模式：这台电脑的显示器全部黑屏、键盘鼠标不起作用，只有控制端看得到、操作得了。$\r$\n$\r$\n驱动来自开源项目 Virtual Display Driver（MIT 许可），平时停用着，不显示任何东西。Windows 可能会问是否安装发布者为$\"SignPath Foundation$\"的设备软件，请选择安装。$\r$\n$\r$\n以后也可以以管理员身份运行 airhand.exe --install-vdd 安装；卸载 Airhand 时可以选择一起删除。"
@@ -208,21 +226,68 @@ Function AirhandQuickPage
   nsDialogs::Create 1018
   Pop $0
   ${NSD_CreateLabel} 0 0 100% 70u "$(AirhandQuickText)"
-  Pop $0
+  Pop $AirhandQuickLabel
   ${NSD_CreateButton} 0 80u 120u 16u "$(AirhandQuickButton)"
-  Pop $0
-  ${NSD_OnClick} $0 AirhandQuickStart
+  Pop $AirhandQuickButton
+  ${NSD_OnClick} $AirhandQuickButton AirhandQuickStart
+  ; 走马灯进度条先藏着，点了按钮再显示：静默安装没有界面，父窗口给出可见的进度反馈
+  ${NSD_CreateProgressBar} 0 102u 100% 12u ""
+  Pop $AirhandQuickBar
+  ${NSD_AddStyle} $AirhandQuickBar ${PBS_MARQUEE}
+  SendMessage $AirhandQuickBar ${PBM_SETMARQUEE} 0 0
+  ShowWindow $AirhandQuickBar ${SW_HIDE}
   nsDialogs::Show
   Pop $0
 FunctionEnd
 
 Function AirhandQuickStart
-  Push $0
+  ; 不能在 nsDialogs 的 OnClick 回调里用 Quit：它只置退出标志，安装窗口不会关
+  ; （NSIS 的 g_quit_flag 在插件回调里不会被检查）。改成显示进度，另起静默安装进程，
+  ; 轮询它写出的阶段标记，最后用 WM_CLOSE 真正关掉本窗口。
+  System::Call 'kernel32::GetTickCount() i .$0'
+  System::Call 'kernel32::GetCurrentProcessId() i .$1'
+  StrCpy $AirhandQuickDone "$TEMP\airhand-quick-$1-$0.done"
+  Delete "$AirhandQuickDone"
+  ; 子进程继承这个环境变量，用它把阶段写回标记文件
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AIRHAND_QUICK_DONE", w "$AirhandQuickDone")'
+
+  EnableWindow $AirhandQuickButton 0
+  ${NSD_SetText} $AirhandQuickLabel "$(AirhandQuickRunning)"
+  ShowWindow $AirhandQuickBar ${SW_SHOW}
+  SendMessage $AirhandQuickBar ${PBM_SETMARQUEE} 1 50
+
   ; /S 静默、/P 让模板跳过所有页面、/UPDATE 让模板不卸载旧版本（保留 config.toml）。
   ; 新进程继承本进程的权限（为所有用户安装时本进程已提权），--stop / 覆盖 / 装好后打开主窗口都走静默安装那条路径。
   Exec '"$EXEPATH" /S /P /UPDATE'
-  Pop $0
-  Quit
+  StrCpy $AirhandQuickTicks 0
+  ${NSD_CreateTimer} AirhandQuickPoll 500
+FunctionEnd
+
+Function AirhandQuickPoll
+  StrCpy $R1 ""
+  ClearErrors
+  FileOpen $R0 "$AirhandQuickDone" r
+  ${IfNot} ${Errors}
+    FileRead $R0 $R1
+    FileClose $R0
+    ${If} $R1 == "1"
+      ${NSD_SetText} $AirhandQuickLabel "$(AirhandQuickStage1)"
+    ${ElseIf} $R1 == "2"
+      ${NSD_SetText} $AirhandQuickLabel "$(AirhandQuickStage2)"
+    ${ElseIf} $R1 == "3"
+      ${NSD_SetText} $AirhandQuickLabel "$(AirhandQuickStage3)"
+    ${EndIf}
+  ${EndIf}
+  ; 阶段 3 写完说明服务与主窗口都已拉起；再等两轮让子进程退出。
+  ; 超时（5 分钟）也关窗口，避免子进程异常退出后父窗口一直挂着。
+  ${If} $R1 == "3"
+  ${OrIf} $AirhandQuickTicks > 600
+    ${NSD_KillTimer} AirhandQuickPoll
+    SendMessage $AirhandQuickBar ${PBM_SETMARQUEE} 0 0
+    Delete "$AirhandQuickDone"
+    SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
+  ${EndIf}
+  IntOp $AirhandQuickTicks $AirhandQuickTicks + 1
 FunctionEnd
 
 Page custom AirhandQuickPage
@@ -460,6 +525,27 @@ Function AirhandSaveInstDir
     StrCpy $AirhandSavedDir $INSTDIR
   ${EndIf}
 FunctionEnd
+; 快速安装：静默子进程把当前阶段写进标记文件，父窗口轮询后更新提示文字。
+; 普通安装 /S、/P 没有这个环境变量，函数什么也不做。
+Function AirhandQuickStage
+  Exch $0
+  Push $1
+  Push $2
+  ReadEnvStr $1 AIRHAND_QUICK_DONE
+  ${If} $1 != ""
+    ; NSIS 的错误标志是粘性的：前面的 ReadRegStr / ReadEnvStr 失败会一直留着，
+    ; 不清掉的话下面 FileOpen 明明成功也会被 ${Errors} 误判成失败，写出空文件。
+    ClearErrors
+    FileOpen $2 "$1" w
+    ${IfNot} ${Errors}
+      FileWrite $2 "$0"
+      FileClose $2
+    ${EndIf}
+  ${EndIf}
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
 !macro NSIS_HOOK_PREINSTALL
   ; 旧版本的卸载程序已经运行完了：清掉只给它用的环境变量，之后打开的 Airhand 不再继承（见文件开头）
   System::Call 'kernel32::SetEnvironmentVariableW(w "AIRHAND_UPGRADE", p 0)'
@@ -490,9 +576,15 @@ FunctionEnd
     nsExec::ExecToLog '"$INSTDIR\${MAINBINARYNAME}.exe" --stop'
     Pop $0
   ${EndIf}
+  ; 快速安装父窗口的阶段提示：旧程序已停，模板接下来复制文件
+  Push 1
+  Call AirhandQuickStage
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; 快速安装父窗口的阶段提示：文件已复制完，接着装服务 / 启动
+  Push 2
+  Call AirhandQuickStage
   ; 第一次安装：删掉以前卸载时留下的任务管理器"已禁用"记录，不然登录时启动的 Run 项还被它挡着（见文件开头）
   ${If} $AirhandExisting == ""
     DeleteRegValue SHCTX "${AIRHAND_STARTUPKEY}" "Airhand"
@@ -587,6 +679,11 @@ FunctionEnd
     DetailPrint "Starting Airhand…"
     nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
   ${EndIf}
+  ; 快速安装父窗口的阶段提示：全部完成，可以关掉它了
+  Push 3
+  Call AirhandQuickStage
+  ; 这个变量只给自己的静默子进程传阶段标记，装完就清掉，避免后面启动的 Airhand 带着它
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AIRHAND_QUICK_DONE", p 0)'
 !macroend
 
 ; ───────────────────────────── 卸载程序 ─────────────────────────────
