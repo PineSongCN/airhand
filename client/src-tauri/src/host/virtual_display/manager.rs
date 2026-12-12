@@ -26,7 +26,7 @@ const BUSY: Duration = Duration::from_millis(500);
 const WATCH: Duration = Duration::from_secs(1);
 /// 没事的时候多久看一次（有会话加入、开关防窥都会马上叫醒它）
 const IDLE: Duration = Duration::from_secs(30);
-/// 启用之后这么久虚拟显示器还没出来，防窥就算失败
+/// 启用之后这么久虚拟显示器还没出来 / 设备还没真正启用，就算失败（防窥、普通补屏都算）
 const APPEAR: Duration = Duration::from_secs(15);
 /// 查不到显示设置时，先这么多次每 [`BUSY`] 再看一次，之后每 5 秒
 const LOOK_TRIES: u32 = 10;
@@ -186,6 +186,21 @@ fn run() {
             mode = m;
         }
         let step = plan.step(wants, &facts, now);
+        // 非防窥下，启用指令返回成功、但设备一直没真正启用（例如 VDD 停留在问题码 22），
+        // 原来只会每 500ms 再启用一次，既不成功也不报错，控制端只能等 20 秒本地超时。
+        // 这里明确回传失败，控制端就能把真实原因（带设备/拓扑诊断的日志）显示出来。
+        if !wants.privacy
+            && enabled_at.is_some_and(|at| now.duration_since(at) > APPEAR)
+            && (!facts.enabled || facts.virtual_connected == 0)
+        {
+            report_add_failure(
+                &anyhow::anyhow!("the virtual display didn't appear after enabling"),
+                &facts,
+                step,
+                &mut diag,
+            );
+            enabled_at = None;
+        }
         let mut busy = true;
         match step {
             Step::Idle => {
@@ -338,7 +353,14 @@ fn run() {
             }
             Step::Activate => {
                 info!("the virtual display is connected but not on the desktop, attaching it");
-                match topology::isolate() {
+                // 桌面上还有本机显示器（包括第三方虚拟屏）时不能 isolate：那会把它们撤下来，
+                // 等于悄悄开了防窥。只把新认出来的虚拟屏扩展进去。
+                let r = if facts.physical_active {
+                    topology::attach_virtual()
+                } else {
+                    topology::isolate()
+                };
+                match r {
                     Ok(()) => {
                         mode_set = false;
                         bump();

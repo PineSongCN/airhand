@@ -131,6 +131,18 @@ CARGO_HOME=/tmp/airhand-cargo-home AIRHAND_DEV_CONTROLLER=1 \
 - 显示顺序：Windows 改块数时会把新虚拟屏放到 `x=0`、甚至设成主显示器，把原来的物理屏挤到右边，控制端按“主显示器先 + x 坐标”排就会把新屏插到前面。现在被控端按“本机显示器先、虚拟显示器按第一次出现顺序排后”给 `DisplayInfo` 编号；同时出现的虚拟屏按桌面 x 坐标定序（见 `ordered_virtual_names` / `virtual_names_in_order`），只改列表顺序，不改 Windows 里的实际桌面位置。
 - 相关日志：`the controller added/removed a virtual display`、`virtual display Add/Remove failed (...)`、`rolled back a failed virtual display request`、`displays changed`。取日志仍按 4.4 的路径，看 `airhand-agent.log`。
 
+### 4.7 有第三方虚拟屏撑着桌面时，加屏不上桌面（645575，2026-12-12）
+
+黄条还是 `the remote computer didn't report a new display in time`，但这次的成因和 4.3 不一样：被控端桌面一直由 `GameViewer Virtual Display Adapter` 撑着，`topology::facts()` 只把 Airhand 自己的 VDD 认成虚拟屏，第三方虚拟屏按**本机显示器**算，于是 `physical_active=true`。原 `Step::Activate` 要求 `!physical_active`，所以新加出来的 Airhand 虚拟屏即使 `virtual_connected > 0`，也不会被接到桌面；控制端虚拟屏数始终不变，20 秒后只能报本地超时。
+
+另一个静默分支：非防窥模式下，`set_enabled(true)` 返回成功但设备没有真正启用（例如 Airhand VDD 仍停在问题码 22），管理线程只会每 500ms 再启用一次，既不成功也不报错，控制端同样只收到本地超时。
+
+**已修复**：
+
+- `plan.rs`：`Step::Activate` 改为“已认出的虚拟屏比桌面上的多，并且确实还想加屏”，不再要求桌面上没有本机显示器；
+- `topology.rs`：新增 `attach_virtual()`，把未上桌面的 Airhand 虚拟屏扩展进桌面，**保留**现有本机/第三方显示器；`manager.rs` 在有本机屏时走它，没有时才走原来的 `isolate()`，避免把加屏误变成防窥；
+- `manager.rs`：启用 15 秒后设备仍未启用或虚拟屏仍未被认出，主动回传失败原因，控制端不再只显示误导性的“没及时报告”。
+
 ## 五、遗留与后续
 
 - 真正的合盖无屏故障分支未真机触发，需专门环境复现。

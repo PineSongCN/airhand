@@ -249,13 +249,17 @@ impl Plan {
                 };
             }
         }
-        // 合盖、没接显示器的时候，Windows 认出了虚拟显示器却不一定把它接到桌面上：
-        // 没有 active 的输出，DXGI 就列不出画面，补屏等于没做。这里主动接一次。
-        // 放在 `desired > 1` 的 Idle 之前：手动加的多块也会走到这里。
-        if !f.physical_active
+        // Windows 认出了虚拟显示器却不一定把它接到桌面上：没有 active 的输出，DXGI 就列不出画面，
+        // 补屏等于没做。这里主动接一次。放在 `desired > 1` 的 Idle 之前：手动加的多块也会走到这里。
+        //
+        // 以前只在“桌面上没有任何本机显示器”时才接；645575 那种机器上第三方虚拟屏一直撑着桌面，
+        // 它被当成普通的本机显示器（`physical_active`），于是新加的 Airhand 虚拟屏认出来了却没人接上桌面，
+        // 控制端只等到一个 20 秒超时。现在只要虚拟屏认出来的比桌面上的多，就试着接上：
+        // 有本机屏时由 manager 走 `attach_virtual`（保留本机屏），没有时才走 `isolate`。
+        if desired > 0
             && !f.physical_stale
-            && f.virtual_connected > 0
-            && f.virtual_active == 0
+            && f.virtual_connected > f.virtual_active
+            && f.virtual_active < desired
         {
             let due = self
                 .activating_at
@@ -639,5 +643,29 @@ mod tests {
             p.step(two, &connected_two, t0 + ACTIVATE_RETRY),
             Step::Activate
         );
+    }
+
+    /// 第三方虚拟屏一直撑着桌面（被认成本机显示器）：手动加的 Airhand 虚拟屏认出来了却没上桌面，也要接一次
+    #[test]
+    fn activates_an_extra_display_while_a_local_display_is_active() {
+        let mut p = Plan::default();
+        let t0 = Instant::now();
+        let wants = Wants {
+            extras: 1,
+            ..SESSION
+        };
+        let connected = Facts {
+            enabled: true,
+            virtual_connected: 1,
+            physical_active: true,
+            physical_connected: vec![MONITOR],
+            ..Facts::default()
+        };
+        assert_eq!(p.step(wants, &connected, t0), Step::Activate);
+        let active = Facts {
+            virtual_active: 1,
+            ..connected
+        };
+        assert_eq!(p.step(wants, &active, t0), Step::Idle);
     }
 }
