@@ -393,6 +393,30 @@ impl Lease {
         HUB.wants.lock().unwrap().poke();
     }
 
+    /// 会话采不到任何可采集的显示器时，确保请求一块补屏虚拟显示器（幂等）。
+    ///
+    /// 自动补屏本来只在拓扑上没有本机显示器（`physical_active == false`）时才会启用
+    /// （见 `super::plan::desired`）。但有的机器上第三方虚拟显示器一直撑着 Windows 桌面，
+    /// 拓扑看着有屏（`physical_active == true`），DXGI 却列不出可采集的画面：会话就卡在
+    /// "正在连接…"。这里由会话侧按"实际采不到屏"的事实补一块，和控制端点"加屏"走同一条
+    /// `extras` 路径（驱动只在启用时读块数，`manager` 会停启一次），会话结束随 `Lease` 一起收回。
+    /// 只补一块、且已经有 extras 时不动，避免反复请求叠成多块。
+    pub fn ensure_fill_in(&self) {
+        let mut w = HUB.wants.lock().unwrap();
+        if !w.sessions.contains(&self.session_id) {
+            return;
+        }
+        if w.extras.get(&self.session_id).copied().unwrap_or(0) == 0 {
+            w.extras.insert(self.session_id, 1);
+            tracing::info!(
+                session_id = self.session_id,
+                "no capturable display: requesting a fill-in virtual display"
+            );
+            publish(&w);
+        }
+        w.poke();
+    }
+
     /// 控制端点“新增虚拟显示器”（或者没有可采集的显示器时自动补）：驱动只在启用时读设置文件，
     /// 管理线程会先停再启用，按新的块数重来（见 [`super::plan::Step::Reconfigure`]）。到上限就不加。
     /// 加不了时返回原因（让控制端告诉用户，而不是点了没反应）

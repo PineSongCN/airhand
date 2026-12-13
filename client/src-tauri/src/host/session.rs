@@ -602,6 +602,11 @@ impl Platform for Desktop {
         .unwrap_or_default();
         if displays.is_empty() && self.screens.can_fill_in() {
             // 本机的显示器关了电源（或者没接）：虚拟显示器马上补上，等它出来再开始，不先告诉控制端"没有显示器"
+            //
+            // 也可能桌面被第三方虚拟显示器撑着：拓扑上有屏、DXGI 却列不出画面。这时自动补屏那条
+            // 路（desired 只看 physical_active）不会触发，会话会一直卡在"正在连接…"。
+            // 按"实际采不到屏"的事实显式请求一块，走和手动加屏相同的 extras 路径，让管理线程启用 VDD。
+            self.screens.ensure_fill_in();
             info!(
                 session_id = self.session_id,
                 "no displays, waiting for the virtual display"
