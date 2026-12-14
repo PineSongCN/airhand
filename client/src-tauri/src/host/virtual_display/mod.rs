@@ -114,6 +114,9 @@ struct Wanted {
     sessions: HashSet<u64>,
     /// 控制端手动要的虚拟显示器（每个会话几块；会话结束就还回去）
     extras: HashMap<u64, u8>,
+    /// 有会话确认"拓扑看着有屏、实际采不到"：即使 `physical_active` 为真也补一块
+    /// （见 `Lease::ensure_fill_in`）。与控制端加屏的 `extras` 分开记，避免叠成两块。
+    fill_in: bool,
     /// 还没得到结果的加屏请求（按发出顺序）：补屏失败时把最早的一次还回去（见 [`Wanted::rollback_add`]）。
     /// 用队列而不是一个槽：控制端可能连着点两次，失败时两次都得还，不能只还最后一次。
     pending_add: VecDeque<u64>,
@@ -393,21 +396,25 @@ impl Lease {
         HUB.wants.lock().unwrap().poke();
     }
 
-    /// 会话采不到任何可采集的显示器时，确保请求一块补屏虚拟显示器（幂等）。
+    /// 会话采不到任何可采集的显示器时，记下"确实要补一块"并叫醒管理线程（幂等）。
     ///
     /// 自动补屏本来只在拓扑上没有本机显示器（`physical_active == false`）时才会启用
     /// （见 `super::plan::desired`）。但有的机器上第三方虚拟显示器一直撑着 Windows 桌面，
     /// 拓扑看着有屏（`physical_active == true`），DXGI 却列不出可采集的画面：会话就卡在
-    /// "正在连接…"。这里由会话侧按"实际采不到屏"的事实补一块，和控制端点"加屏"走同一条
-    /// `extras` 路径（驱动只在启用时读块数，`manager` 会停启一次），会话结束随 `Lease` 一起收回。
-    /// 只补一块、且已经有 extras 时不动，避免反复请求叠成多块。
+    /// "正在连接…"。这里按"实际采不到屏"的事实记一个 `fill_in`，让 `desired()` 绕过
+    /// `physical_active` 照常补一块；最后一个会话结束时自动清掉。
+    ///
+    /// 这里**不**加 `extras`：那是控制端"手动加屏"用的，加上它会让块数变成 2、触发
+    /// `Reconfigure`（停启整组 VDD），刚建立的采集会被打断。控制端自己收不到画面时还会
+    /// 自动 add 一块，两边叠加正好把画面弄断。`fill_in` 和 `extras` 在 `desired()` 里
+    /// 各算一份，互不覆盖。
     pub fn ensure_fill_in(&self) {
         let mut w = HUB.wants.lock().unwrap();
         if !w.sessions.contains(&self.session_id) {
             return;
         }
-        if w.extras.get(&self.session_id).copied().unwrap_or(0) == 0 {
-            w.extras.insert(self.session_id, 1);
+        if !w.fill_in {
+            w.fill_in = true;
             tracing::info!(
                 session_id = self.session_id,
                 "no capturable display: requesting a fill-in virtual display"
@@ -567,6 +574,7 @@ impl Drop for Lease {
         }
         if w.sessions.is_empty() {
             w.idle_since = Some(now);
+            w.fill_in = false;
         }
         publish(&w);
         w.poke();

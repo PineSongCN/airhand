@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_NO_SUCH_DEVNODE, CR_SUCCESS,
 };
@@ -34,33 +34,74 @@ struct Config {
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
 }
 
+/// 查显示配置。
+///
+/// `QDC_ALL_PATHS` 在某些状态下会稳定报 `ERROR_INVALID_PARAMETER (0x80070057)`：VDD 停在
+/// `CM_PROB_DISABLED` 时它的 target 不在枚举里、或者桌面上只剩 RDP 的幽灵适配器
+/// （`Microsoft Remote Display Adapter` / `RDPUDD Chained DD`），CCD 凑不出完整的
+/// source→target 路径，就把"没有可查的路径"复用成了参数错误（和
+/// foundation-sunshine #601、Komorebi 的 VDI 问题是同一类）。这不是我们传参错了，
+/// 所以不能原地重试同一个调用。这里按"先问尺寸、空集短路、逐级降级 flags"处理：
+///
+/// 1. `GetDisplayConfigBufferSizes` 报 0 paths / 0 modes：直接返回空配置，不调 Query
+///    （把空缓冲交给 Query 反而得到 0x80070057）；
+/// 2. 带 `QDC_VIRTUAL_MODE_AWARE` 失败：去掉它重试（有些虚拟适配器组合下这个标志会让路径校验失败）；
+/// 3. `QDC_ALL_PATHS` 失败：退到 `QDC_ONLY_ACTIVE_PATHS`，幽灵/禁用设备的路径多是非活动的，
+///    这一档通常能成功。代价是拿不到"已认出但没上桌面"的路径，`Step::Activate` 那次会跳过。
+///
+/// 全档都失败才返回错误，此时错误链里带上每一档的原始错误码。
 fn query(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Config> {
-    loop {
+    let mut attempts: Vec<QUERY_DISPLAY_CONFIG_FLAGS> = Vec::new();
+    if flags.contains(QDC_VIRTUAL_MODE_AWARE) {
+        attempts.push(flags);
+        attempts.push(flags & !QDC_VIRTUAL_MODE_AWARE);
+    } else {
+        attempts.push(flags);
+    }
+    if flags.contains(QDC_ALL_PATHS) {
+        attempts.push(QDC_ONLY_ACTIVE_PATHS);
+    }
+    let mut errors = Vec::new();
+    for attempt in attempts {
         let (mut np, mut nm) = (0u32, 0u32);
-        unsafe { GetDisplayConfigBufferSizes(flags, &mut np, &mut nm) }
-            .ok()
-            .context("GetDisplayConfigBufferSizes")?;
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-        let r = unsafe {
-            QueryDisplayConfig(
-                flags,
-                &mut np,
-                paths.as_mut_ptr(),
-                &mut nm,
-                modes.as_mut_ptr(),
-                None,
-            )
-        };
-        // 两次调用之间显示器变了：重新问大小
-        if r == ERROR_INSUFFICIENT_BUFFER {
+        if let Err(e) = unsafe { GetDisplayConfigBufferSizes(attempt, &mut np, &mut nm) }.ok() {
+            errors.push(format!("sizes({attempt:?}): {e}"));
             continue;
         }
-        r.ok().context("QueryDisplayConfig")?;
-        paths.truncate(np as usize);
-        modes.truncate(nm as usize);
-        return Ok(Config { paths, modes });
+        // 空路径集是正常的"没有显示器"，不是 API 失败
+        if np == 0 || nm == 0 {
+            return Ok(Config {
+                paths: Vec::new(),
+                modes: Vec::new(),
+            });
+        }
+        loop {
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+            let r = unsafe {
+                QueryDisplayConfig(
+                    attempt,
+                    &mut np,
+                    paths.as_mut_ptr(),
+                    &mut nm,
+                    modes.as_mut_ptr(),
+                    None,
+                )
+            };
+            // 两次调用之间显示器变了：重新问大小
+            if r == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if let Err(e) = r.ok() {
+                errors.push(format!("query({attempt:?}): {e}"));
+                break; // 这一档不行，试下一个
+            }
+            paths.truncate(np as usize);
+            modes.truncate(nm as usize);
+            return Ok(Config { paths, modes });
+        }
     }
+    Err(anyhow::anyhow!(errors.join(" | ")))
 }
 
 fn luid_key(l: LUID) -> i64 {

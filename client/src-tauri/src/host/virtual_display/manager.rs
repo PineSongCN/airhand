@@ -143,6 +143,7 @@ fn run() {
                     .values()
                     .fold(0u8, |a, b| a.saturating_add(*b))
                     .min(super::MAX_VIRTUAL),
+                fill_in: w.fill_in,
             };
             (wants, w.stopping)
         };
@@ -154,7 +155,15 @@ fn run() {
             blocker = None;
         }
         desktop::follow();
-        let facts = device::enabled().and_then(topology::facts);
+        // 645575 那台机器实测：VDD 停在 CM_PROB_DISABLED 时，CCD 查询会报
+        // `QueryDisplayConfig: 参数错误 (0x80070057)`。`query()` 已按"空集短路 + 降级 flags"
+        // 根治（见 topology.rs），但万一所有档都失败，仍要有最后一道防线：原来
+        // `enabled().and_then(facts)` 一查不到就 continue，plan.step 永远走不到、
+        // Step::Enable 永远不执行，设备就一直 disabled。这里先记住设备状态，失败时按下面的
+        // 兜底路径直接启用，不再依赖查询成功。
+        let device_enabled = device::enabled();
+        let device_disabled = matches!(&device_enabled, Ok(false));
+        let facts = device_enabled.and_then(topology::facts);
         let facts = match facts {
             Ok(f) => {
                 look_failures = 0;
@@ -168,6 +177,33 @@ fn run() {
                 // 设备没了（例如刚在卸载时删掉了）：不再管了，下一个会话加入时重新看能不能用
                 if stopping || !device::usable() {
                     break;
+                }
+                // 设备是停用的、会话又确实要屏（采不到屏而补屏，或者开了防窥）：直接启用一次。
+                // 这一步只写设置文件、启用设备，不碰刚才失败的拓扑查询；也不改 plan 的状态，
+                // 避免用合成的 Facts 污染 headless（那会把第三方虚拟屏误判成"新接上的"再停用掉）。
+                // 启用后 APPEAR 之内不重试，免得每半秒停启一次。
+                if device_disabled
+                    && (wants.privacy || wants.sessions)
+                    && enabled_at.is_none_or(|at| now.duration_since(at) > APPEAR)
+                {
+                    let count = wants.extras.max(1);
+                    info!(
+                        ?mode,
+                        count,
+                        "enabling the virtual display while the display topology is unavailable"
+                    );
+                    if let Err(e) = device::write_settings(mode, count) {
+                        warn!("can't write the virtual display settings: {e:#}");
+                    }
+                    match device::set_enabled(true) {
+                        Ok(()) => {
+                            plan.enable_succeeded();
+                            enabled_at = Some(now);
+                            mode_set = false;
+                            bump();
+                        }
+                        Err(e) => warn!("can't enable the virtual display: {e:#}"),
+                    }
                 }
                 // 插拔显示器的那一下常常查不到（实测拔掉 HDMI 时 `ERROR_GEN_FAILURE`），马上就好：很快再看，
                 // 不然补屏要晚好几秒。一直查不到就慢下来

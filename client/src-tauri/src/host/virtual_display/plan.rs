@@ -52,6 +52,10 @@ pub(super) struct Wants {
     pub sessions: bool,
     /// 控制端手动加的虚拟显示器总数（在没有显示器时还会至少补一块）
     pub extras: u8,
+    /// 会话侧确认"拓扑看着有屏、DXGI 却采不到"（第三方虚拟屏撑桌面、VDD 又停用时最常见）。
+    /// 这时不能被 `physical_active` 骗了：照常补一块，走和"本机没屏"相同的 Enable 路径。
+    /// 和控制端加屏的 `extras` 是两件事，避免两边叠加把块数弄成 2、触发停启重配打断采集。
+    pub fill_in: bool,
 }
 
 /// 下一步
@@ -315,7 +319,8 @@ pub(super) fn desired(wants: Wants, f: &Facts) -> u8 {
         // 防窥的时候桌面上有几块就用几块，至少一块
         return f.virtual_active.max(1);
     }
-    let fill = u8::from(wants.sessions && !f.physical_active);
+    // 会话明确说采不到屏时，即使拓扑上有"显示器"在桌面（第三方虚拟屏撑着）也补一块
+    let fill = u8::from(wants.sessions && (!f.physical_active || wants.fill_in));
     (fill + wants.extras).min(super::MAX_VIRTUAL)
 }
 
@@ -344,16 +349,19 @@ mod tests {
         privacy: false,
         sessions: true,
         extras: 0,
+        fill_in: false,
     };
     const PRIVACY: Wants = Wants {
         privacy: true,
         sessions: true,
         extras: 0,
+        fill_in: false,
     };
     const NOBODY: Wants = Wants {
         privacy: false,
         sessions: false,
         extras: 0,
+        fill_in: false,
     };
 
     /// 显示器开着：什么也不做；关了电源（从桌面上没了）：补一个，开回来一会儿之后停用
@@ -386,6 +394,28 @@ mod tests {
         // 没有会话了：不补屏；补着的停用
         assert_eq!(p.step(NOBODY, &facts(false, false, false), t0), Step::Idle);
         assert_eq!(p.step(NOBODY, &facts(true, true, false), t0), Step::Disable);
+    }
+
+    /// 第三方虚拟屏撑着桌面（`physical_active` 为真）、VDD 又停用时：会话侧确认采不到屏
+    /// （`fill_in`）就照常补一块；`fill_in` 与手动 `extras` 各算各的，不会静默叠成 2。
+    #[test]
+    fn fills_in_when_only_a_third_party_virtual_display_is_active() {
+        let mut p = Plan::default();
+        let t0 = Instant::now();
+        let on_desktop = facts(false, false, true); // 桌面上有屏（其实是第三方虚拟屏）
+        assert_eq!(p.step(SESSION, &on_desktop, t0), Step::Idle);
+        let wants = Wants {
+            fill_in: true,
+            ..SESSION
+        };
+        assert_eq!(p.step(wants, &on_desktop, t0), Step::Enable);
+        // 会话侧补的这一块和控制端手动加的一块分开记：desired 是 1 + 1 = 2，不是 3
+        let wants = Wants {
+            fill_in: true,
+            extras: 1,
+            ..SESSION
+        };
+        assert_eq!(desired(wants, &on_desktop), 2);
     }
 
     /// 手动加虚拟显示器：本机有显示器也加，再加一块就停启一次改块数，会话结束收回去
