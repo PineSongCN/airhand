@@ -215,7 +215,7 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
         info: serde_json::to_value(info).unwrap_or_default(),
         // 控制台自己显示和服务器的连接，托盘只显示被控端的
         report: None,
-        clipboard: Some(|sync_existing| Box::new(clipboard::ClipSync::new(sync_existing))),
+        clipboard: Some(|| Box::new(clipboard::ClipSync::new())),
         session: session_guard(),
         #[cfg(target_os = "macos")]
         video: crate::metal::output(&app),

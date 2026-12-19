@@ -86,7 +86,6 @@ test("Rust 的 Problem / NoticeView 在两种语言里都有词条", async () =>
     "missingPermissions",
     "awdl",
     "windowsToGo",
-    "virtualDisplayFailed",
   ]);
   const before = getLang();
   try {
