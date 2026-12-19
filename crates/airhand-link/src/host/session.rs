@@ -39,6 +39,7 @@ use tracing::{info, warn};
 use super::queue::Outbox;
 use super::streams::{Admitted, ControllerReceiver, HostStreams, Writer};
 use super::terminal::{SessionTerms, TermHost};
+use airhand_proto::files::FilePanelRequest;
 use airhand_proto::terminal::TermRequest;
 
 /// 画面确认交给谁（[`Platform::acks`]）：桌面版是每一路画面的 [`crate::flow::Flow`]（[`Flows`]），Android 是画面分发。
@@ -193,6 +194,10 @@ pub enum Request {
     RemoveVirtualDisplay(u8),
     /// 远程终端的请求：会话自己处理（[`super::terminal`]），不会到平台
     Terminal(TermRequest),
+    /// 文件面板的开和关（见 `airhand_proto::files` 的"文件面板"）：平台层建可浏览的根、开面板，
+    /// 回答 `HostMsg::FilePanel`（[`airhand_proto::files::FilePanelEvent`] 的 Opened / Refused）。
+    /// 仅观看时不允许（不在 [`Request::allowed_for_viewer`] 里）
+    FilePanel(FilePanelRequest),
 }
 
 impl Request {

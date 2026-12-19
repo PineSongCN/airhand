@@ -280,6 +280,14 @@ fn commands() -> Vec<(Value, Command)> {
             json!({ "cmd": "terminalClose", "sid": 3, "term": 1 }),
             Command::TerminalClose { sid: 3, term: 1 },
         ),
+        (
+            json!({ "cmd": "filePanelOpen", "sid": 3 }),
+            Command::FilePanelOpen { sid: 3 },
+        ),
+        (
+            json!({ "cmd": "filePanelClose", "sid": 3 }),
+            Command::FilePanelClose { sid: 3 },
+        ),
     ]
 }
 

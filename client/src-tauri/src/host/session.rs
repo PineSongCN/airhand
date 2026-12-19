@@ -24,6 +24,7 @@ use airhand_link::host::{
     resolve_view, serve,
 };
 use airhand_proto::MAX_STREAMS;
+use airhand_proto::files::{FileError, FilePanelEvent, FilePanelRequest};
 use airhand_proto::handshake::{ExtensionResolution, SessionMode};
 use airhand_proto::session::{
     ByeReason, CameraState, DisplayInfo, ExtensionState, HostHello, HostMsg, InputEvent, MicState,
@@ -339,6 +340,8 @@ struct Desktop {
     clip_tick: Interval,
     /// 剪贴板里的文件（见 `airhand_link::files`）。
     files: Option<airhand_link::files::Files>,
+    /// 允许文件传输的开关：本机用户关掉了就撤下开着的面板（见 `super::file_panel`）
+    file_panel_allowed: watch::Receiver<bool>,
     permission_tick: Interval,
     display_tick: Interval,
     /// 缺少的系统权限（macOS），见 [`super::missing_permissions`]
@@ -438,6 +441,8 @@ enum Tick {
     Gamepad,
     /// 该再看一下能不能接手柄了（装好驱动了没有）
     GamepadCheck,
+    /// "允许文件传输"变了（本机用户在托盘里关掉的：撤下开着的面板）
+    FilePanel,
 }
 
 impl Desktop {
@@ -481,6 +486,7 @@ impl Desktop {
             clip: None,
             clip_tick: ticker(clipboard::POLL),
             files: senders.files,
+            file_panel_allowed: super::file_panel::changes(),
             permission_tick: ticker(PERMISSION_CHECK),
             display_tick: ticker(DISPLAY_CHECK),
             missing: (false, false),
@@ -1337,6 +1343,39 @@ impl Platform for Desktop {
             }
             // 终端会话的请求由会话自己处理（见 airhand_link::host::terminal），到不了这里
             Request::Terminal(_) | Request::Application(_) | Request::ResizeApplication { .. } => {}
+            // 文件面板（见 airhand_proto::files 的"文件面板"）：被控端建可浏览的根、回答开没开
+            Request::FilePanel(panel) => match panel {
+                // 本机用户关掉了，或者被控端是 SYSTEM 的服务（见 file_panel::offered）
+                FilePanelRequest::Open if !super::file_panel::offered() => {
+                    self.out.send(&HostMsg::FilePanel(Some(FilePanelEvent::Refused {
+                        error: FileError::Denied,
+                    })))?;
+                }
+                FilePanelRequest::Open => {
+                    let opened = self
+                        .files
+                        .as_ref()
+                        .and_then(|f| {
+                            f.open_panel(Arc::new(
+                                airhand_link::files::LocalFs::panel(super::file_panel::roots()),
+                            ))
+                        })
+                        .is_some();
+                    self.out.send(&HostMsg::FilePanel(Some(if opened {
+                        FilePanelEvent::Opened
+                    } else {
+                        // 文件通道不可用，或者会话马上就要结束了
+                        FilePanelEvent::Refused {
+                            error: FileError::Closed,
+                        }
+                    })))?;
+                }
+                FilePanelRequest::Close => {
+                    if let Some(f) = &self.files {
+                        f.close_panel();
+                    }
+                }
+            },
             Request::Mic(enabled) => {
                 self.mic.wanted = enabled;
                 if enabled && self.mic.lease.is_none() {
@@ -1372,6 +1411,8 @@ impl Platform for Desktop {
             state = camera::changed(&mut self.camera) => Tick::Camera(state),
             // 只关心别的会话放开了麦克风：自己打开、放开的时候不在等
             _ = self.mic.owner.changed(), if !self.view_only && self.mic.waiting() => Tick::MicCheck,
+            // 本机用户关掉 / 打开了"允许文件传输"
+            _ = self.file_panel_allowed.changed(), if self.files.is_some() => Tick::FilePanel,
             _ = self.mic.tick.tick(), if self.mic.missing() => Tick::MicCheck,
             _ = self.privacy_changes.changed(), if self.identity.is_none() && !self.view_only && self.extension.is_none() => Tick::Privacy,
             // 异步补屏失败：把被控端的具体原因回给控制端，别让它只等超时。
@@ -1450,6 +1491,16 @@ impl Platform for Desktop {
                     on: true,
                     failed: !muted,
                 })?;
+            }
+            // 本机用户在托盘里关掉了"允许文件传输"：开着的面板马上撤下（之后的上传也会被拒绝）
+            Tick::FilePanel => {
+                if !super::file_panel::allowed()
+                    && let Some(f) = &self.files
+                    && f.panel_open()
+                {
+                    info!(session_id, "file transfer was turned off: closing the file panel");
+                    f.close_panel();
+                }
             }
             // 例如本机用户在会话中途打开了"辅助功能"：更新（两项都授予时撤下）控制端的提示
             Tick::Permissions => {

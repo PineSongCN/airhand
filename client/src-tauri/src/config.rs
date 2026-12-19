@@ -12,7 +12,7 @@
 //!   马上生效：被控端和控制台用新的设置重新连接，见 [`watch_link`]）；还保存着服务器分配的控制码
 //!   （固定不变，见 `airhand_proto::signal` 的"固定控制码"）、控制台的"我的设备"（见 [`crate::devices`]），
 //!   Windows 上还有开机自动启动（macOS 上是登录时自动启动的记录，见 [`autostart_default_pending`]），
-//!   托盘菜单、控制台里选的界面语言（`language`，见 [`crate::i18n`]），托盘菜单里切换的结束远程后锁屏（`lock_on_end`）、允许远程终端（`remote_terminal`）、不自动睡眠（`prevent_sleep`，macOS）、远程控制时暂停隔空投送（`pause_awdl`，macOS），
+//!   托盘菜单、控制台里选的界面语言（`language`，见 [`crate::i18n`]），托盘菜单里切换的结束远程后锁屏（`lock_on_end`）、允许远程终端（`remote_terminal`）、允许文件传输（`file_transfer`）、不自动睡眠（`prevent_sleep`，macOS）、远程控制时暂停隔空投送（`pause_awdl`，macOS），
 //!   托盘菜单、控制台里选的更新通道和要不要自动检查更新（`update_channel`、`check_updates`，见 [`crate::update`]）。主窗口大小、主页背景和防窥图片另存。配置文件位置（见 [`path`]）：
 //!   * Windows：程序所在目录（安装目录）。为所有用户安装时文件由系统服务里的被控端维护（见 [`crate::winsvc`]），
 //!     托盘进程没有写权限，控制台保存设备时经命名管道交给它写；仅为当前用户安装时（见 `crate::winsvc::user`）
@@ -200,6 +200,9 @@ pub struct Settings {
     /// 允许远程终端（`remote_terminal`，被控端，见 `host::terminal`）。模板里没有它：在托盘菜单里切换时写入
     /// （[`save_remote_terminal`]，马上生效）
     pub remote_terminal: bool,
+    /// 允许文件传输（`file_transfer`，被控端的文件面板，见 `host::file_panel`）。模板里没有它：在托盘菜单里切换时写入
+    /// （[`save_file_transfer`]，马上生效）
+    pub file_transfer: bool,
     /// 本机仅允许观看。优先于远程终端等单项授权。
     pub host_view_only: bool,
     /// 远程终端里跑什么 shell（`terminal_shell`，模板里没有它）：Windows 是一整条命令行（例如
@@ -250,6 +253,7 @@ impl Default for Settings {
             virtual_display_gpu: None,
             lock_on_end: false,
             remote_terminal: true,
+            file_transfer: true,
             host_view_only: false,
             terminal_shell: None,
             prevent_sleep: false,
@@ -399,6 +403,9 @@ fn parse(text: &str) -> Result<Settings> {
     }
     if let Some(v) = doc.get("remote_terminal").and_then(|v| v.as_bool()) {
         s.remote_terminal = v;
+    }
+    if let Some(v) = doc.get("file_transfer").and_then(|v| v.as_bool()) {
+        s.file_transfer = v;
     }
     if let Some(v) = doc.get("host_view_only").and_then(Item::as_bool) {
         s.host_view_only = v;
@@ -954,6 +961,9 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if let Some(on) = old.get("remote_terminal").and_then(Item::as_bool) {
         put_remote_terminal(&mut doc, on);
     }
+    if let Some(on) = old.get("file_transfer").and_then(Item::as_bool) {
+        put_file_transfer(&mut doc, on);
+    }
     if let Some(on) = old.get("host_view_only").and_then(Item::as_bool) {
         put_host_view_only(&mut doc, on);
     }
@@ -1481,6 +1491,32 @@ fn remote_terminal_note() -> String {
     tr!(
         "# 允许远程终端：配对过的控制端不看画面，以登录的用户的身份在这台电脑上开命令行终端。在主窗口的设置 → 本机里切换时记下。\n# 终端里跑什么 shell 可以用 terminal_shell 改（Windows 是一整条命令行，macOS / Linux 是 shell 的路径），重新启动后生效\n",
         "# Allow remote terminal: paired controllers can open a command-line terminal on this computer as the signed-in user, without the screen. Saved when you switch it in the main window's Settings → This device.\n# Change the shell with terminal_shell (a whole command line on Windows, the shell's path on macOS / Linux); takes effect after a restart\n"
+    )
+}
+
+/// 保存"允许文件传输"（托盘菜单里切换的）
+pub fn save_file_transfer(on: bool) -> Result<()> {
+    edit(|doc| {
+        put_file_transfer(doc, on);
+        Ok(())
+    })
+}
+
+/// 写入 `file_transfer`（模板里没有：默认允许。加上时带一段说明）
+fn put_file_transfer(doc: &mut DocumentMut, on: bool) {
+    put_setting(
+        doc,
+        "file_transfer",
+        toml_edit::value(on),
+        file_transfer_note,
+    );
+}
+
+/// `file_transfer` 前面的说明
+fn file_transfer_note() -> String {
+    tr!(
+        "# 允许文件传输：配对过的控制端可以浏览这台电脑的文件，上传、下载（会话里的文件面板）。在托盘菜单里切换时记下\n",
+        "# Allow file transfer: paired controllers can browse this computer's files and upload and download them (the file panel in a session). Saved when you switch it in the tray menu\n"
     )
 }
 
@@ -2366,6 +2402,29 @@ mod tests {
             parse(&shell).unwrap().terminal_shell.as_deref(),
             Some("\"C:\\Git\\bin\\bash.exe\" --login")
         );
+    }
+
+    /// 文件传输默认允许（模板里没有这一项）；在托盘里关掉时记下，带一段说明；文件被删掉重新生成时接着用
+    #[test]
+    fn file_transfer_is_saved() {
+        let tpl = template();
+        assert!(!tpl.contains("file_transfer"));
+        assert!(parse(&tpl).unwrap().file_transfer);
+
+        let mut doc: DocumentMut = tpl.parse().unwrap();
+        put_file_transfer(&mut doc, false);
+        let text = doc.to_string();
+        let note = file_transfer_note();
+        let note = note.lines().next().unwrap();
+        let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
+        assert!(at(note) < at("file_transfer = false"));
+        assert!(!parse(&text).unwrap().file_transfer);
+        put_file_transfer(&mut doc, true);
+        assert_eq!(doc.to_string().matches("file_transfer = ").count(), 1);
+
+        put_file_transfer(&mut doc, false);
+        let again = regenerate(Some(&doc.to_string())).unwrap().to_string();
+        assert!(!parse(&again).unwrap().file_transfer);
     }
 
     /// 不自动睡眠默认关（模板里没有这一项）；在菜单里打开时记下，带一段说明，之后只改值；

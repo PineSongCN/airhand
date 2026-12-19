@@ -15,6 +15,7 @@ mod device_action;
 pub(crate) mod dock;
 pub mod encoder;
 pub(crate) mod ending;
+pub(crate) mod file_panel;
 pub(crate) mod gamepad;
 pub mod gate;
 mod input;
@@ -226,6 +227,8 @@ impl HostService {
         // 不自动睡眠只有 macOS 有（菜单里只在知道现在的设置时显示）
         let prevent_sleep = cfg!(target_os = "macos").then(power::prevent_sleep);
         let remote_terminal = Some(terminal::allowed());
+        // SYSTEM 的服务里不提文件面板（见 file_panel::offered）：菜单里也不显示这一项
+        let file_transfer = (!file_panel::agent_mode()).then(|| file_panel::allowed());
         #[cfg(windows)]
         let usb_keyboard_mouse = Some(usb_keyboard_mouse());
         #[cfg(not(windows))]
@@ -243,12 +246,14 @@ impl HostService {
             let changed = s.host.lock_on_end != lock_on_end
                 || s.host.prevent_sleep != prevent_sleep
                 || s.host.remote_terminal != remote_terminal
+                || s.host.file_transfer != file_transfer
                 || s.host.usb_keyboard_mouse != usb_keyboard_mouse
                 || s.host.virtual_display_gpu != virtual_display_gpu
                 || s.host.privacy_settings != privacy_settings;
             s.host.lock_on_end = lock_on_end;
             s.host.prevent_sleep = prevent_sleep;
             s.host.remote_terminal = remote_terminal;
+            s.host.file_transfer = file_transfer;
             s.host.usb_keyboard_mouse = usb_keyboard_mouse;
             s.host.virtual_display_gpu = virtual_display_gpu;
             s.host.privacy_settings = privacy_settings;

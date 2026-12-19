@@ -187,6 +187,14 @@ export const contract = {
       "cmd": "terminalClose",
       "sid": 3,
       "term": 1
+    },
+    {
+      "cmd": "filePanelOpen",
+      "sid": 3
+    },
+    {
+      "cmd": "filePanelClose",
+      "sid": 3
     }
   ],
   "connectOptions": {

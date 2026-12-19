@@ -8,7 +8,7 @@
 //   别的浏览器在内存里拼成文件（几个文件、文件夹时打成 ZIP，不压缩）再交给浏览器下载。
 import type { FileEntry, FileError, SessionLink } from "./api";
 
-/** FileError 在线上的编号（二进制的文件内容里的错误，见 console.rs） */
+/** FileError 在线上的编号（二进制的文件内容里的错误，见 console.rs；顺序和 airhand_proto::files 的枚举一致） */
 export const FILE_ERRORS: FileError[] = [
   "notFound",
   "denied",
@@ -20,6 +20,7 @@ export const FILE_ERRORS: FileError[] = [
   "busy",
   "tooMany",
   "closed",
+  "alreadyExists",
 ];
 
 /** 一次取多少 */

@@ -125,6 +125,26 @@ export interface EncoderState {
   height: number;
 }
 
+/** 文件面板里的一个上传任务（进展经会话的 upload 事件来，见 console.ts 的 panelUpload） */
+export interface UploadTask {
+  /** 上传编号（panelUpload 回答的；取消也用它） */
+  id: number;
+  name: string;
+  /** 一共多少字节（panelUpload 回答的） */
+  size: number;
+  /** 被控端已经写出多少（字节） */
+  sent: number;
+  state: "uploading" | "done" | "failed" | "cancelled";
+  /** 失败的原因 */
+  error: FileError | null;
+  /** 当前速度（字节/秒，平滑过的；给任务列表显示） */
+  speed: number;
+  /** 什么时候起的（performance.now()；任务列表排序用） */
+  startedAt: number;
+  /** 上一个进展事件什么时候到的（算速度用） */
+  lastAt: number;
+}
+
 const BACKGROUND_FPS = 5;
 /** 被控端 QualitySettings::sanitized 接受的最低码率 */
 const MIN_BITRATE_KBPS = 100;
@@ -292,6 +312,10 @@ export class RemoteSession implements GamepadTarget {
   remoteFiles: { clip: number; items: FileEntry[] } | null = null;
   /** 正在把对方复制的文件取下来：已经取了多少、一共多少（字节） */
   download: { done: number; total: number } | null = null;
+  /** 文件面板：被控端公告的可浏览根（null = 没开；面板的浏览、下载见 components/FilePanel.tsx） */
+  filePanel: { clip: number; roots: FileEntry[] } | null = null;
+  /** 文件面板的上传任务（按开始的先后；进展经 upload 事件来） */
+  uploads: UploadTask[] = [];
   /** 音画同步统计（约每秒更新） */
   syncStats: AvSyncStats = { skewMs: null, videoDelayMs: 0, extraMs: 0 };
   retries = 0;
@@ -590,6 +614,9 @@ export class RemoteSession implements GamepadTarget {
     this.audioError = null;
     this.hostMute = null;
     this.hostMuteFailed = false;
+    // 文件面板和上传任务是对方那个会话上的：重连之后那边没有了，上传也到不了头
+    this.filePanel = null;
+    this.uploads = [];
     // 新的会话：对方在 hello 之后重新说它能不能接麦克风，打开了的话那时再告诉它
     this.micState = null;
     this.micDetail = null;
@@ -1016,6 +1043,48 @@ export class RemoteSession implements GamepadTarget {
       case "fileError":
         this.notice = { kind: "fileError", name: ev.name, error: ev.error };
         break;
+      case "filePanel":
+        this.filePanel = { clip: ev.clip, roots: ev.items };
+        this.emit();
+        break;
+      case "filePanelOpened":
+        // 根随后经 filePanel 事件来，这里不用做什么
+        break;
+      case "filePanelFailed":
+        this.filePanel = null;
+        this.notice = { kind: "filePanelFailed", error: ev.error };
+        this.emit();
+        break;
+      case "filePanelClosed":
+        this.filePanel = null;
+        this.emit();
+        break;
+      case "upload": {
+        // 任务界面自己有（编号是 panelUpload 回的）；对不上的（比如重连清掉了）忽略
+        const task = this.uploads.find((u) => u.id === ev.upload && u.state === "uploading");
+        if (!task) break;
+        if (ev.state.state === "sent") {
+          // 速度按相邻两次进展之间算，平滑一点（界面显示用）
+          const now = performance.now();
+          const dt = (now - task.lastAt) / 1000;
+          if (dt > 0.05) {
+            const inst = (ev.state.sent - task.sent) / dt;
+            task.speed = task.speed > 0 ? task.speed * 0.7 + inst * 0.3 : inst;
+            task.lastAt = now;
+          }
+          task.sent = ev.state.sent;
+        } else if (ev.state.state === "done") {
+          task.state = "done";
+          task.sent = task.size;
+          task.speed = 0;
+        } else {
+          task.state = "failed";
+          task.error = ev.state.error;
+          task.speed = 0;
+        }
+        this.emit();
+        break;
+      }
       case "notice": {
         const n = ev.notice;
         if (this.viewOnly && n.kind === "missingPermissions" && n.input && !n.screen) return;
@@ -2528,6 +2597,86 @@ export class RemoteSession implements GamepadTarget {
   dismissRemoteFiles() {
     this.remoteFiles = null;
     this.emit();
+  }
+
+  // ───────────────────────── 文件面板（见 components/FilePanel.tsx） ─────────────────────────
+
+  /** 请被控端打开文件面板（仅观看、终端会话里什么也不做；可浏览的根随后经 filePanel 事件来） */
+  openFilePanel() {
+    if (this.viewOnly || this.sid === null) return;
+    this.command({ cmd: "filePanelOpen", sid: this.sid });
+  }
+
+  /** 关掉被控端的文件面板；正在上传的一起取消（面板关了任务列表也看不见了） */
+  closeFilePanel() {
+    if (this.sid !== null) this.command({ cmd: "filePanelClose", sid: this.sid });
+    for (const u of [...this.uploads]) if (u.state === "uploading") this.cancelUpload(u.id);
+    this.filePanel = null;
+    this.emit();
+  }
+
+  /** 取消一个上传（被控端不会回事件：本地马上标掉，同时告诉它停下） */
+  cancelUpload(id: number) {
+    const task = this.uploads.find((u) => u.id === id);
+    if (!task || task.state !== "uploading") return;
+    task.state = "cancelled";
+    task.speed = 0;
+    this.emit();
+    if (this.sid !== null) void this.link.panelCancel(this.sid, id).catch(() => {});
+  }
+
+  /** 把一个任务从列表里拿掉（界面只在任务停下来之后给"移除"；正在上传的先调 cancelUpload） */
+  removeUploadTask(id: number) {
+    const i = this.uploads.findIndex((u) => u.id === id);
+    if (i < 0) return;
+    this.uploads.splice(i, 1);
+    this.emit();
+  }
+
+  /**
+   * 上传本机磁盘上的一个文件到 dir（面板正在浏览的目录；path 是用户在系统对话框里选的）。
+   * 回答任务（编号、总大小）；起不了（面板关了、超过中转限额……）为 null，原因经提示黄条说
+   */
+  async startUpload(dir: string[], path: string, name: string, overwrite: boolean): Promise<UploadTask | null> {
+    if (this.sid === null) return null;
+    try {
+      const { upload, size } = await this.link.panelUpload(this.sid, { dir, name, path, overwrite });
+      const now = performance.now();
+      const task: UploadTask = {
+        id: upload,
+        name,
+        size,
+        sent: 0,
+        state: "uploading",
+        error: null,
+        speed: 0,
+        startedAt: now,
+        lastAt: now,
+      };
+      this.uploads.push(task);
+      this.emit();
+      return task;
+    } catch (e) {
+      console.warn("can't start the upload", e);
+      return null;
+    }
+  }
+
+  /** 文件面板：列被控端的一个目录（懒展开；面板关了就是空） */
+  panelList(path: string[]): Promise<FileEntry[]> {
+    const fp = this.filePanel;
+    if (this.sid === null || !fp) return Promise.resolve([]);
+    return this.link.remoteList(this.sid, fp.clip, path, false);
+  }
+
+  /** 文件面板：下载时从 offset 起读一个文件的一段（file 是这边挑的编号，读完要 panelCloseFile） */
+  panelRead(file: number, path: string[], size: number, mtime: number | null, offset: number, len: number): Promise<Uint8Array> {
+    if (this.sid === null) return Promise.resolve(new Uint8Array(0));
+    return this.link.remoteRead(this.sid, this.filePanel!.clip, file, path, size, mtime, offset, len);
+  }
+
+  panelCloseFile(file: number) {
+    if (this.sid !== null) this.link.remoteClose(this.sid, file);
   }
 
   dismissNotice() {

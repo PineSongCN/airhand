@@ -185,7 +185,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::SessionLane;
 use crate::cbor::open_enum;
-use crate::files::FileMsg;
+use crate::files::{FileMsg, FilePanelEvent, FilePanelRequest};
 use crate::terminal::{TermEvent, TermRequest};
 
 /// 被控端 → 控制端。变体的编号是线上的类型，不能改、不能复用。走哪条通道见模块说明
@@ -358,6 +358,9 @@ pub enum HostMsg {
         #[n(0)]
         generation: u32,
     },
+    /// 文件面板（见 [`crate::files`]）：开好了还是开不了。不认识的（对方版本新增的）是 `None`：跳过
+    #[n(28)]
+    FilePanel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FilePanelEvent>),
 }
 
 open_enum! {
@@ -667,7 +670,8 @@ impl HostMsg {
             | HostMsg::Extension { .. }
             | HostMsg::Gamepad { .. }
             | HostMsg::Rumble { .. }
-            | HostMsg::Terminal(_) => SessionLane::Control,
+            | HostMsg::Terminal(_)
+            | HostMsg::FilePanel(_) => SessionLane::Control,
         }
     }
 }
@@ -1177,6 +1181,9 @@ pub enum ControllerMsg {
         #[n(0)]
         index: u8,
     },
+    /// 文件面板的开和关（见 [`crate::files`]）。不认识的（对方版本新增的）是 `None`：跳过
+    #[n(25)]
+    FilePanel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FilePanelRequest>),
 }
 
 impl ControllerMsg {
@@ -1204,7 +1211,8 @@ impl ControllerMsg {
             | Self::VirtualDisplay(_)
             | Self::AddVirtualDisplay
             | Self::RemoveVirtualDisplay { .. }
-            | Self::Terminal(_) => SessionLane::Control,
+            | Self::Terminal(_)
+            | Self::FilePanel(_) => SessionLane::Control,
         }
     }
 }

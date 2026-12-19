@@ -39,16 +39,32 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) struct Local {
     next_clip: u32,
     offers: VecDeque<Arc<Offer>>,
+    /// 文件面板的公告（见 `airhand_proto::files` 的"文件面板"）：不进 `offers`、不受 [`KEEP_OFFERS`] 淘汰、
+    /// 不参与剪贴板的 `pending`（它不放进对方的剪贴板）。同一个会话最多一个
+    pub(super) panel: Option<Arc<Offer>>,
     /// 最近一次取用的编号（必须递增，见 `airhand_proto::files`）
     last_fetch: Option<u32>,
     serving: HashMap<u32, Serving>,
 }
 
+impl Local {
+    /// 按公告编号找（面板公告和剪贴板公告同一个编号空间，面板的先找）
+    fn find(&self, clip: u32) -> Option<Arc<Offer>> {
+        self.panel
+            .as_ref()
+            .filter(|o| o.clip == clip)
+            .cloned()
+            .or_else(|| self.offers.iter().find(|o| o.clip == clip).cloned())
+    }
+}
+
 /// 本端的一个公告
 pub(super) struct Offer {
     clip: u32,
-    provider: Arc<dyn Provider>,
-    items: Vec<FileEntry>,
+    pub(super) provider: Arc<dyn Provider>,
+    pub(super) items: Vec<FileEntry>,
+    /// 文件面板的公告（见 [`Local::panel`]）：经中转时按单个文件核对上限，不走整棵树的 [`Offer::within`]
+    is_panel: bool,
     /// 整个公告不超过中转的上限（第一次要经中转发时才算，见模块说明）
     relay_ok: OnceLock<bool>,
     /// 列过的树（分页时接着用）
@@ -101,6 +117,7 @@ pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>, png: bool) 
             clip,
             provider,
             items: items.clone(),
+            is_panel: false,
             relay_ok: OnceLock::new(),
             trees: Mutex::default(),
         }));
@@ -111,8 +128,62 @@ pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>, png: bool) 
         clip
     };
     debug!(clip, items = items.len(), "offering clipboard files");
-    inner.send(FileMsg::Offer { clip, items, png });
+    inner.send(FileMsg::Offer {
+        clip,
+        items,
+        png,
+        panel: false,
+    });
     Some(clip)
+}
+
+/// 打开文件面板：把 `provider` 的根（盘符、用户目录）公告给对方（[`FilePanelRequest::Open`] 的回答）。
+/// 和剪贴板公告不同：不进 `offers`（不受淘汰）、不动 `pending`（不放进对方的剪贴板）。
+/// 面板已经开着时先撤下旧的再公告新的（控制端重新打开面板）。返回公告的编号
+pub(super) fn panel_offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>) -> Option<u32> {
+    if inner.is_closed() {
+        return None;
+    }
+    let mut items = provider.items();
+    items.truncate(MAX_OFFER);
+    // 公告是一条大块通道上的消息：太长的去掉后面的（根不会很多，一般到不了这里）
+    let budget = airhand_proto::MAX_BULK_MSG / 2;
+    while !items.is_empty() && encoded_len(&items) > budget {
+        items.truncate(items.len() * 3 / 4);
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let clip = {
+        let mut l = inner.local.lock().unwrap();
+        if inner.is_closed() {
+            return None;
+        }
+        l.next_clip = l.next_clip.wrapping_add(1).max(1);
+        let clip = l.next_clip;
+        l.panel = Some(Arc::new(Offer {
+            clip,
+            provider,
+            items: items.clone(),
+            is_panel: true,
+            relay_ok: OnceLock::new(),
+            trees: Mutex::default(),
+        }));
+        clip
+    };
+    debug!(clip, items = items.len(), "offering the file panel");
+    inner.send(FileMsg::Offer {
+        clip,
+        items,
+        png: false,
+        panel: true,
+    });
+    Some(clip)
+}
+
+/// 关闭文件面板：撤下面板公告（正在给完的取用不受影响：[`serve_one`] 拿着公告的引用）
+pub(super) fn close_panel(inner: &Arc<Inner>) {
+    inner.local.lock().unwrap().panel = None;
 }
 
 fn encoded_len(items: &[FileEntry]) -> usize {
@@ -137,11 +208,7 @@ fn find(
         return Err(FileError::Invalid);
     }
     let l = inner.local.lock().unwrap();
-    let offer = l
-        .offers
-        .iter()
-        .find(|o| o.clip == clip)
-        .ok_or(FileError::Expired)?;
+    let offer = l.find(clip).ok_or(FileError::Expired)?;
     if !offer
         .items
         .iter()
@@ -172,14 +239,7 @@ pub(super) fn list(
                 .await
                 .unwrap_or(Err(FileError::Io))
         };
-        if !inner
-            .local
-            .lock()
-            .unwrap()
-            .offers
-            .iter()
-            .any(|o| o.clip == clip)
-        {
+        if inner.local.lock().unwrap().find(clip).is_none() {
             return;
         }
         let msg = match tree {
@@ -332,7 +392,7 @@ pub(super) fn fetch(inner: &Arc<Inner>, req: Request) {
         let (cancel, cancel_rx) = watch::channel(false);
         // 拿着锁开任务、登记：任务结束时才删得掉自己（很快就结束的任务不会留下一个删不掉的登记）
         let mut l = inner.local.lock().unwrap();
-        if !l.offers.iter().any(|o| o.clip == req.clip) {
+        if l.find(req.clip).is_none() {
             return Err(FileError::Expired);
         }
         let task = inner
@@ -385,6 +445,7 @@ pub(super) fn close(inner: &Inner) {
         s.task.abort();
     }
     l.offers.clear();
+    l.panel = None;
 }
 
 /// 一次取用为什么停下
@@ -476,17 +537,24 @@ async fn send_file(
     if now.size != req.size || mtime_changed {
         return Err(FileError::Changed.into());
     }
-    // 直连通着就走直连；只能走中转时整个公告不能超过服务器的上限
+    // 直连通着就走直连；只能走中转时不能超过服务器的上限：剪贴板公告算整个公告的总大小，
+    // 面板公告是整个盘、算不了也不该算——按单个文件核对（见 airhand_proto::files 的"文件面板"）
     let conn = match inner.paths.direct() {
         Some(direct) => direct,
         None => {
             if let Some(limit) = inner.limit {
-                let offer = offer.clone();
-                let ok = tokio::task::spawn_blocking(move || offer.within(limit))
-                    .await
-                    .unwrap_or(false);
-                if !ok {
-                    return Err(FileError::TooLarge.into());
+                if offer.is_panel {
+                    if req.size > limit {
+                        return Err(FileError::TooLarge.into());
+                    }
+                } else {
+                    let offer = offer.clone();
+                    let ok = tokio::task::spawn_blocking(move || offer.within(limit))
+                        .await
+                        .unwrap_or(false);
+                    if !ok {
+                        return Err(FileError::TooLarge.into());
+                    }
                 }
             }
             inner.paths.relay().clone()

@@ -44,7 +44,16 @@
 //!   `remoteRead`（不带 id，带 `req`）答二进制的 `FILE_CHANNEL | req | 错误 | 数据`；读完了 `remoteClose`。
 //!
 //! 控制台收到画面后发确认（累积确认，连着到的几帧只确认最后一帧）；原生画面由会话入队时确认。
+//!
+//! # 文件面板
+//!
+//! 会话里可以开被控端的文件面板（[`Command::FilePanelOpen`] / [`Command::FilePanelClose`]，和 Android 共用）：
+//! 开好了被控端公告可浏览的根（事件 `filePanel`，编号 `clip`），控制台浏览、下载文件和剪贴板的文件
+//! 用同样的 `remoteList` / `remoteRead` / `remoteClose`（两种公告的编号不撞）。上传用 `panelUpload`
+//! （只有 [`Setup::upload_paths`] 的控制台能发，指定本机磁盘上的路径；回答上传的编号和文件大小），
+//! 进展和失败经事件 `upload` 来，取消用 `panelCancel`。
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -63,7 +72,7 @@ use crate::controller::{
     ClipboardSync, Command, ConnectOptions, ControllerService, Frontend, HostOnline, SessionEvent,
     SessionUi, UiClosed,
 };
-use crate::files::{Provider, RemoteFile};
+use crate::files::{Provider, RemoteFile, UploadSource};
 use crate::net::Report;
 use crate::secure::Identity;
 use crate::{LinkConfig, Problem, ServerState};
@@ -128,6 +137,9 @@ pub struct Setup {
     pub session: Option<fn() -> SessionGuard>,
     /// 桌面版可选的本机视频输出。每条控制台连接独立，不能跨服务器按 ch 找画面。
     pub video: Option<Arc<dyn NativeVideo>>,
+    /// 桌面版：文件面板的上传可以让控制台指定本机磁盘上的路径（控制台跑在用户自己的电脑上，
+    /// 路径是用户自己挑的）。网页版不让：浏览器指的路径会读到服务器上电脑的文件
+    pub upload_paths: bool,
 }
 
 /// 主窗口中第 0 路画面的位置，相对 WebView 左上角，按视口宽、高归一化。
@@ -292,6 +304,22 @@ pub enum Call {
         sid: u32,
         file: u32,
     },
+    /// 文件面板：把本机磁盘上的文件上传到被控端面板正在浏览的目录（只有 [`Setup::upload_paths`]
+    /// 的控制台能发；大小、修改时间按文件现在的样子取）。回答 `{ "upload": 编号, "size": 字节数 }`
+    /// （进展、取消见 `SessionEvent::Upload` 和 `panelCancel`）
+    PanelUpload {
+        sid: u32,
+        dir: Vec<String>,
+        name: String,
+        path: PathBuf,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// 文件面板：不要正在上传的了（编号是 `panelUpload` 回答的）
+    PanelCancel {
+        sid: u32,
+        upload: u32,
+    },
     /// 对会话的操作（输入、画质……）
     #[serde(untagged)]
     Session(Command),
@@ -422,6 +450,7 @@ where
         clipboard: setup.clipboard,
         session: setup.session,
         video: setup.video,
+        upload_paths: setup.upload_paths,
         tasks: JoinSet::new(),
     };
 
@@ -572,6 +601,8 @@ struct Console {
     clipboard: Option<fn() -> Box<dyn ClipboardSync>>,
     session: Option<fn() -> SessionGuard>,
     video: Option<Arc<dyn NativeVideo>>,
+    /// 见 [`Setup::upload_paths`]
+    upload_paths: bool,
     /// 进行中的 `connect`；控制台关闭时一起中止
     tasks: JoinSet<()>,
 }
@@ -817,7 +848,12 @@ impl Console {
                 path,
                 recursive,
             } => {
-                let offer = match self.svc.remote_files(sid, clip) {
+                // 剪贴板的公告或者文件面板的公告（编号不撞：先剪贴板，再面板）
+                let offer = match self
+                    .svc
+                    .remote_files(sid, clip)
+                    .or_else(|_| self.svc.panel_files(sid, clip))
+                {
                     Ok(o) => o,
                     Err(e) => return self.out.reply(req.id, Err(e)),
                 };
@@ -849,11 +885,16 @@ impl Console {
                     let mut remote = self.remote.lock().unwrap();
                     match remote.get(&(sid, file)) {
                         Some(f) => Ok(f.clone()),
-                        None => self.svc.remote_files(sid, clip).map(|o| {
-                            let f = Arc::new(tokio::sync::Mutex::new(o.open(path, size, mtime)));
-                            remote.insert((sid, file), f.clone());
-                            f
-                        }),
+                        // 剪贴板的公告或者文件面板的公告（编号不撞：先剪贴板，再面板）
+                        None => self
+                            .svc
+                            .remote_files(sid, clip)
+                            .or_else(|_| self.svc.panel_files(sid, clip))
+                            .map(|o| {
+                                let f = Arc::new(tokio::sync::Mutex::new(o.open(path, size, mtime)));
+                                remote.insert((sid, file), f.clone());
+                                f
+                            }),
                     }
                 };
                 let out = self.out.clone();
@@ -889,6 +930,46 @@ impl Console {
             Call::RemoteClose { sid, file } => {
                 self.remote.lock().unwrap().remove(&(sid, file));
                 Ok(Value::Null)
+            }
+            Call::PanelUpload {
+                sid,
+                dir,
+                name,
+                path,
+                overwrite,
+            } => {
+                if !self.upload_paths {
+                    Err(Problem::failed(
+                        "uploading by path is not available in this console",
+                    ))
+                } else {
+                    // 大小、修改时间按文件现在的样子取（控制台报的不算数）
+                    match std::fs::metadata(&path) {
+                        Ok(meta) if meta.is_file() => {
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs());
+                            self.svc
+                                .panel_upload(
+                                    sid,
+                                    UploadSource::Path(path),
+                                    dir,
+                                    name,
+                                    meta.len(),
+                                    mtime,
+                                    overwrite,
+                                )
+                                // 界面的任务列表要总大小来显示进度（见 client 的 files.ts）
+                                .map(|upload| serde_json::json!({ "upload": upload, "size": meta.len() }))
+                        }
+                        _ => Err(Problem::failed("that file cannot be read")),
+                    }
+                }
+            }
+            Call::PanelCancel { sid, upload } => {
+                self.svc.upload_cancel(sid, upload).map(|()| Value::Null)
             }
             Call::Session(c) => self.svc.command(c).map(|()| Value::Null),
         };
@@ -1299,6 +1380,7 @@ mod tests {
             clipboard: None,
             session: None,
             video: None,
+            upload_paths: false,
         };
         let served = tokio::spawn(serve(pipe, setup));
         let mut next = async || match from_service.recv().await.unwrap() {
@@ -1383,6 +1465,7 @@ mod tests {
             clipboard: None,
             session: Some(guard),
             video: None,
+            upload_paths: false,
         };
         let served = tokio::spawn(serve(pipe, setup));
         to_service

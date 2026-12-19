@@ -86,12 +86,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::direct;
-use crate::files::{Files, Provider, RemoteOffer};
+use crate::files::{Files, Provider, RemoteOffer, UploadSource};
 use crate::lanes::Router;
 use crate::secure::{self, Identity, InitiatorParams};
 use crate::tasks::OwnedTask;
 use crate::wire::{read_msg, write_msg};
-use airhand_proto::files::FileMsg;
+use airhand_proto::files::{FileMsg, FilePanelRequest};
 use airhand_proto::framing;
 use airhand_proto::handshake::{
     ControllerIntro, DeviceAction, PublicKey, RoutePolicy, SEAL_OVERHEAD, SessionMode,
@@ -353,6 +353,15 @@ pub enum Command {
         sid: u32,
         term: u32,
     },
+    /// 打开被控端的文件面板（界面工具栏的按钮；协议见 `airhand_proto::files` 的"文件面板"）。
+    /// 开不了时来 [`SessionEvent::FilePanelFailed`]；仅观看、终端会话里什么也不做
+    FilePanelOpen {
+        sid: u32,
+    },
+    /// 关掉被控端的文件面板（之后的上传会被拒绝；正在传的由被控端决定传完还是取消）
+    FilePanelClose {
+        sid: u32,
+    },
 }
 
 /// 接回断线前的终端（[`Command::TerminalOpen`]）：`token` 是 [`SessionEvent::TerminalOpened`] 给的，
@@ -398,7 +407,9 @@ impl Command {
             | Command::TerminalInput { sid, .. }
             | Command::TerminalResize { sid, .. }
             | Command::TerminalAck { sid, .. }
-            | Command::TerminalClose { sid, .. } => *sid,
+            | Command::TerminalClose { sid, .. }
+            | Command::FilePanelOpen { sid }
+            | Command::FilePanelClose { sid } => *sid,
         }
     }
 }
@@ -481,6 +492,8 @@ struct SessionHandle {
     held: Arc<Mutex<Option<VecDeque<ControllerMsg>>>>,
     /// 被控端剪贴板里最新的文件（网页版、Android 从这里取，见 [`ControllerService::remote_files`]）
     remote: Arc<Mutex<Option<RemoteOffer>>>,
+    /// 被控端的文件面板（开着才有，见 [`ControllerService::panel_files`]）
+    panel: Arc<Mutex<Option<RemoteOffer>>>,
 }
 
 /// 一个会话的麦克风
@@ -741,6 +754,7 @@ impl ControllerService {
         tx.set_view_only(view_only);
         files.set_paused(view_only);
         let remote: Arc<Mutex<Option<RemoteOffer>>> = Arc::default();
+        let panel: Arc<Mutex<Option<RemoteOffer>>> = Arc::default();
         // Ping、画面确认：控制数据报，中转上发、直连通着时直连上也发
         let feedback = Arc::new(session::Feedback::new(link.datagrams));
         // 直连：等被控端发来候选地址
@@ -790,6 +804,7 @@ impl ControllerService {
             camera: (camera.clone(), link.camera),
             files: (files.clone(), files_task),
             remote: remote.clone(),
+            panel: panel.clone(),
         };
         let registration = link.registration;
         let inner = self.inner.clone();
@@ -818,6 +833,7 @@ impl ControllerService {
                 files,
                 held: Arc::default(),
                 remote,
+                panel,
             },
         );
         info!(sid, code, host = %grant.host_name, %safety, "session established");
@@ -995,6 +1011,22 @@ impl ControllerService {
                 offset,
             } => (sid, terminal(TermRequest::Ack { id, offset })),
             Command::TerminalClose { sid, term: id } => (sid, terminal(TermRequest::Close { id })),
+            Command::FilePanelOpen { sid } => {
+                let sessions = self.inner.sessions.lock().unwrap();
+                let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                if s.tx.view_only() || s.terminal {
+                    return Ok(());
+                }
+                return s.tx.send(ControllerMsg::FilePanel(Some(FilePanelRequest::Open)));
+            }
+            Command::FilePanelClose { sid } => {
+                let sessions = self.inner.sessions.lock().unwrap();
+                let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                if s.tx.view_only() || s.terminal {
+                    return Ok(());
+                }
+                return s.tx.send(ControllerMsg::FilePanel(Some(FilePanelRequest::Close)));
+            }
         };
         self.send(msg.0, msg.1)
     }
@@ -1066,6 +1098,45 @@ impl ControllerService {
         offer
             .filter(|o| o.clip() == clip)
             .ok_or_else(|| Problem::failed("these clipboard files are no longer available"))
+    }
+
+    /// 被控端文件面板的可浏览根（界面收到 [`SessionEvent::FilePanel`] 之后从这里取）。
+    /// 编号不是 `clip` 的（面板关了、又被新的取代了）不给
+    pub fn panel_files(&self, sid: u32, clip: u32) -> Result<RemoteOffer, Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        let offer = s.panel.lock().unwrap().clone();
+        offer
+            .filter(|o| o.clip() == clip)
+            .ok_or_else(|| Problem::failed("the file panel is no longer available"))
+    }
+
+    /// 把本机文件上传到被控端文件面板正在浏览的目录（`dir` 的第一段是公告里的一项，
+    /// 见 [`crate::files::UploadSource`]）。返回上传的编号（进展、取消用它，见 [`SessionEvent::Upload`]
+    /// 和 [`ControllerService::upload_cancel`]）；开始不了时原因经 [`SessionEvent::FileError`] 告诉用户
+    pub fn panel_upload(
+        &self,
+        sid: u32,
+        source: UploadSource,
+        dir: Vec<String>,
+        name: String,
+        size: u64,
+        mtime: Option<u64>,
+        overwrite: bool,
+    ) -> Result<u32, Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        s.files
+            .upload(source, dir, name, size, mtime, overwrite)
+            .ok_or_else(|| Problem::failed("the upload could not be started"))
+    }
+
+    /// 不要正在上传的了（编号是 [`ControllerService::panel_upload`] 回的；不在就不动）
+    pub fn upload_cancel(&self, sid: u32, upload: u32) -> Result<(), Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        s.files.cancel_upload(upload);
+        Ok(())
     }
 
     /// 界面收到了第 `stream` 路的这一帧（[`Command::Ack`]；Android 每帧走一次 JNI，不经过 JSON）。确认是累积的，

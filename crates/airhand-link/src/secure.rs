@@ -325,13 +325,17 @@ pub struct FileKeys {
 
 impl FileKeys {
     fn key(root: &[u8; 32], fetch: u32) -> LessSafeKey {
+        Self::derive_key(root, format!("airhand file fetch {fetch}"))
+    }
+
+    /// 上传 `upload` 的密钥：info 里带 "upload"，和取用的密钥天然区分（编号空间也不同：上传带最高位标记）
+    fn upload_key(root: &[u8; 32], upload: u32) -> LessSafeKey {
+        Self::derive_key(root, format!("airhand file upload {upload}"))
+    }
+
+    fn derive_key(root: &[u8; 32], info: String) -> LessSafeKey {
         let mut out = [0u8; 32];
-        derive(
-            root,
-            root,
-            format!("airhand file fetch {fetch}").as_bytes(),
-            &mut out,
-        );
+        derive(root, root, info.as_bytes(), &mut out);
         aead_key(&out)
     }
 
@@ -347,6 +351,22 @@ impl FileKeys {
     pub fn opener(&self, fetch: u32) -> Opener {
         Opener {
             key: Self::key(&self.recv, fetch),
+            order: Order::Next(0),
+        }
+    }
+
+    /// 本端上传 `upload` 的加密端（控制端用：内容是本端给的）
+    pub fn sealer_upload(&self, upload: u32) -> Sealer {
+        Sealer {
+            key: Self::upload_key(&self.send, upload),
+            counter: 0,
+        }
+    }
+
+    /// 本端收上传 `upload` 的解密端（被控端用）
+    pub fn opener_upload(&self, upload: u32) -> Opener {
+        Opener {
+            key: Self::upload_key(&self.recv, upload),
             order: Order::Next(0),
         }
     }
@@ -759,6 +779,11 @@ pub trait Gate: Send + Sync + 'static {
     /// 本机提供远程终端（平台支持、本机用户允许）：不提供时拒绝终端会话（见 `airhand_proto::terminal`）。
     /// 默认不提供
     fn terminal(&self) -> bool {
+        false
+    }
+    /// 本机提供文件传输（文件面板，见 `airhand_proto::files` 的"文件面板"）：不提供时拒绝打开文件面板。
+    /// 默认不提供
+    fn file_transfer(&self) -> bool {
         false
     }
     /// 必须有独立窗口采集路径，不能退回显示器采集。

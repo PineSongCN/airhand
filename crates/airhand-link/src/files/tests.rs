@@ -227,6 +227,7 @@ async fn only_bounded_single_file_image_offers_can_be_fetched_as_images() {
                 clip: 2,
                 items,
                 png: true,
+                panel: false,
             })
             .unwrap();
         assert!(offer.image().is_none());

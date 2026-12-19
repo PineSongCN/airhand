@@ -61,6 +61,10 @@ pub struct HostStatus {
     /// 被控端、服务里的被控端是旧版本），托盘里不显示这一项
     #[serde(default)]
     pub remote_terminal: Option<bool>,
+    /// 允许文件传输（托盘菜单里切换，见 `host::file_panel`）。`None`：还不知道（被控端还没启动、托盘还没连上
+    /// 服务里的被控端、服务里的被控端是旧版本），托盘里不显示这一项
+    #[serde(default)]
+    pub file_transfer: Option<bool>,
     #[serde(default)]
     pub view_only: Option<bool>,
     /// 本机仍在运行的终端（包含没有控制端连着的）。不包含输出和接回凭证。
@@ -105,6 +109,7 @@ impl Default for HostStatus {
             lock_on_end: None,
             prevent_sleep: None,
             remote_terminal: None,
+            file_transfer: None,
             view_only: None,
             terminals: Vec::new(),
             usb_keyboard_mouse: None,
@@ -175,6 +180,7 @@ pub struct HostView {
     pub autostart: Option<AutostartView>,
     pub lock_on_end: Option<bool>,
     pub remote_terminal: Option<bool>,
+    pub file_transfer: Option<bool>,
     pub view_only: Option<bool>,
     #[cfg(target_os = "linux")]
     pub wayland_mode: Option<crate::config::wayland::Mode>,
@@ -279,6 +285,7 @@ impl HostView {
             autostart: autostart(st),
             lock_on_end: h.lock_on_end,
             remote_terminal: h.remote_terminal,
+            file_transfer: h.file_transfer,
             view_only: h.view_only,
             #[cfg(target_os = "linux")]
             wayland_mode: (hosting && crate::host::wayland::active())

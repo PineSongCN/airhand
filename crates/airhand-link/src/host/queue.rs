@@ -95,7 +95,9 @@ impl Place {
             | HostMsg::Gamepad { .. }
             | HostMsg::Files(_)
             // 终端的输出按顺序排队（排满了稍后再试，见 super::terminal）
-            | HostMsg::Terminal(_) => queued(None),
+            | HostMsg::Terminal(_)
+            // 文件面板的开和关（面板公告本身走 Files，见 super::queue 的模块说明）
+            | HostMsg::FilePanel(_) => queued(None),
         }
     }
 

@@ -221,6 +221,8 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
         video: crate::metal::output(&app),
         #[cfg(not(target_os = "macos"))]
         video: None,
+        // 控制台跑在用户自己的电脑上：文件面板的上传可以指定本机磁盘上的路径（用户自己挑的）
+        upload_paths: true,
     };
     let socket = ws
         .with(|m| future::ready(Ok::<_, tungstenite::Error>(to_tungstenite(m))))

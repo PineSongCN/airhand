@@ -53,6 +53,8 @@ opus = "0.4"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 semver = "1"
 sha2 = "0.10"
+# 用户目录（被控端文件面板的可浏览根，见 src/host/file_panel.rs；config.toml 的位置，macOS / Linux）
+dirs = "7"
 
 [target.'cfg(windows)'.dependencies]
 # 注册表：虚拟显示器驱动的设置（src/host/virtual_display/device.rs）、登录的用户的设置（src/winsvc/user.rs）
@@ -119,9 +121,7 @@ windows = { version = "0.62", features = [
   "Win32_Security",
 ] }
 
-# macOS / Linux：config.toml 放在系统建议的用户配置目录（~/Library/Application Support、~/.config）
-[target.'cfg(not(windows))'.dependencies]
-dirs = "7"
+
 
 # 控制端的手柄插成本机的虚拟 Xbox 360 手柄（见 src/host/gamepad.rs）：Windows 经 usbip-win2，Linux 经 vhci-hcd 或 uinput。
 # USB 摄像头以及 Windows 的 USB 键鼠、麦克风共用这个 dock（见 src/host/dock.rs）。

@@ -251,6 +251,8 @@ export interface HostState {
   autostart: { on: boolean; enabled: boolean; note: "notInstalled" | "needsApproval" | null } | null;
   lockOnEnd: boolean | null;
   remoteTerminal: boolean | null;
+  /** 本机允不允许文件传输（被控端文件面板的开关，见 host/file_panel.rs；agent 模式、旧版服务没有此项） */
+  fileTransfer: boolean | null;
   /** 本机强制仅观看；旧版服务未提供此设置。 */
   viewOnly: boolean | null;
   waylandMode?: "portal" | "remember" | "wlr" | null;
@@ -290,6 +292,7 @@ export type HostAction =
   | { cmd: "forgetPaired" }
   | { cmd: "setLockOnEnd"; on: boolean }
   | { cmd: "setRemoteTerminal"; on: boolean }
+  | { cmd: "setFileTransfer"; on: boolean }
   | { cmd: "setViewOnly"; on: boolean }
   | { cmd: "setWaylandMode"; mode: NonNullable<HostState["waylandMode"]> }
   | { cmd: "endTerminal"; number: number }
@@ -524,7 +527,7 @@ export interface FileEntry {
   target?: string;
 }
 
-/** 剪贴板里的文件为什么传不了（airhand_proto::files::FileError） */
+/** 文件为什么传不了（airhand_proto::files::FileError，剪贴板的文件和文件面板共用） */
 export type FileError =
   | "notFound"
   | "denied"
@@ -535,7 +538,18 @@ export type FileError =
   | "invalid"
   | "busy"
   | "tooMany"
-  | "closed";
+  | "closed"
+  /** 上传的地方已经有重名的文件，而这边没有要求覆盖 */
+  | "alreadyExists";
+
+/**
+ * 文件面板里一个上传的进展（SessionEvent.upload 的 state，与 airhand_link::controller::UploadState 对应）：
+ * sent = 被控端已经写出这么多字节，done = 传完了，failed = 失败了（error 是原因）
+ */
+export type UploadState =
+  | { state: "sent"; sent: number }
+  | { state: "done" }
+  | { state: "failed"; error: FileError };
 
 /** 被控端的平台，与 airhand_proto::session::Platform 对应（对方的版本更新、报了这边不认识的平台时是 linux） */
 export type Platform = "windows" | "mac" | "linux" | "android" | "ios";
@@ -654,6 +668,19 @@ export type SessionEvent =
   | { type: "clipboardFiles"; clip: number; items: FileEntry[] }
   /** 剪贴板里的文件传不了（被控端那边的、这边的）：哪个文件、为什么 */
   | { type: "fileError"; name: string; error: FileError }
+  /**
+   * 文件面板的可浏览根公告了（airhand_proto::files 的"文件面板"）。clip 是公告编号，
+   * 浏览、下载和剪贴板的文件用同样的 remoteList / remoteRead / remoteClose（两种公告的编号不撞）
+   */
+  | { type: "filePanel"; clip: number; items: FileEntry[] }
+  /** 文件面板开好了（filePanelOpen 命令的回答；根随后经 filePanel 事件来） */
+  | { type: "filePanelOpened" }
+  /** 文件面板开不了（对方没允许、版本旧等） */
+  | { type: "filePanelFailed"; error: FileError }
+  /** 文件面板被撤下了（切到仅观看等）：界面应关掉面板 */
+  | { type: "filePanelClosed" }
+  /** 文件面板里一个上传的进展：upload 是 panelUpload 回答的编号，state 见 UploadState */
+  | { type: "upload"; upload: number; name: string; state: UploadState }
   /** 新标签可以接回的终端，只包含属于本控制端且已断开的终端。 */
   | { type: "terminalAvailable"; terminals: AvailableTerminal[] }
   /**
@@ -740,6 +767,10 @@ export type Command =
   | { cmd: "clipboardSync"; sid: number; enabled: boolean }
   /** 这里的剪贴板换成了文件以外的东西：之前公告的文件不再是最新的（网页版） */
   | { cmd: "clipboardCleared"; sid: number }
+  /** 打开被控端的文件面板（可浏览的根随后经 filePanel 事件来；仅观看、终端会话里什么也不做） */
+  | { cmd: "filePanelOpen"; sid: number }
+  /** 关掉被控端的文件面板 */
+  | { cmd: "filePanelClose"; sid: number }
   /** 收到了第 seq 帧画面（累积确认；控制台的 Worker 收到画面时自己发，走二进制，见 ack.ts） */
   | { cmd: "ack"; sid: number; seq: number; stream?: number }
   | { cmd: "disconnect"; sid: number }
@@ -770,6 +801,7 @@ export type AppWindowAction =
 /** sid、画面通道和文件请求编号都只在这一条连接内唯一。 */
 export type SessionLink = Pick<Backend,
   "view" | "connect" | "command" | "offerFiles" | "remoteList" | "remoteRead" | "remoteClose"
+  | "panelUpload" | "panelCancel"
   | "serverStatus" | "onServerStatus" | "onHostOnline">;
 
 export interface SessionTarget {
@@ -853,6 +885,17 @@ export interface Backend {
     len: number,
   ): Promise<Uint8Array>;
   remoteClose(sid: number, file: number): void;
+  /**
+   * 文件面板：把本机磁盘上的一个文件上传到被控端面板正在浏览的目录（路径是用户在系统文件对话框里选的；
+   * 大小、修改时间由控制端服务按文件现在的样子取）。回答上传的编号和总字节数；
+   * 进展、失败经会话的 upload 事件来，取消用 panelCancel
+   */
+  panelUpload(
+    sid: number,
+    opts: { dir: string[]; name: string; path: string; overwrite?: boolean },
+  ): Promise<{ upload: number; size: number }>;
+  /** 文件面板：不要正在上传的了（编号是 panelUpload 回答的） */
+  panelCancel(sid: number, upload: number): Promise<void>;
   /** 桌面版的无边框窗口（标题栏和窗口按钮由界面自己画）；网页版在浏览器里，为 null */
   readonly frame: WindowFrame | null;
   /** 自动更新（只有桌面版；网页控制台随 Docker 镜像更新） */

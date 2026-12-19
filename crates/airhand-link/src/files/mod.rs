@@ -19,12 +19,14 @@ mod fetch;
 mod image;
 mod local;
 mod serve;
+mod upload;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use airhand_proto::files::{FileEntry, FileError, FileKind, FileMsg};
+use airhand_proto::files::{FileEntry, FileError, FileKind, FileMsg, is_upload_id};
 use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
@@ -36,6 +38,7 @@ use crate::tasks::OwnedTask;
 pub use airhand_proto::files::{MAX_FETCHES, MAX_SERVING, WINDOW};
 pub use fetch::{RemoteFile, RemoteOffer};
 pub use local::LocalFs;
+pub use upload::UploadSource;
 
 /// 把文件消息发给对方。被控端经它的 `Outbox`，控制端经命令队列（控制通道）和大块通道
 pub trait Peer: Send + Sync + 'static {
@@ -44,6 +47,15 @@ pub trait Peer: Send + Sync + 'static {
 
     /// 会话结束了（[`Files::close`]）：放开发送队列，之后不再发
     fn close(&self) {}
+}
+
+/// 为上传建的文件（[`Provider::create`] 的回答）：写端，和怎么收尾
+pub struct CreatedUpload {
+    /// 写端：调用的一方把内容写进来。写完要先丢掉它（Windows 上开着句柄 rename 不了），再收尾
+    pub writer: Box<dyn std::io::Write + Send>,
+    /// 收尾：`true` 是传完了（让文件正式生效，比如临时文件改成目标名字），`false` 是取消、
+    /// 失败了（清掉半成品，目标位置不留痕迹）。回 `Err`：收尾没成（原因告诉调用的一方）
+    pub finish: Box<dyn FnOnce(bool) -> Result<(), FileError> + Send>,
 }
 
 /// 给的一方读本机的文件（见模块说明）。方法都是阻塞的：在 `spawn_blocking` 的线程上调用
@@ -60,6 +72,19 @@ pub trait Provider: Send + Sync + 'static {
         path: &[String],
         offset: u64,
     ) -> Result<(Box<dyn std::io::Read + Send>, FileEntry), FileError>;
+
+    /// 为上传建一个文件（被控端的文件面板，见 `airhand_proto::files` 的"文件面板"）：
+    /// `path` 是目标目录（第一段是公告里的一项），`name` 是新文件名，`overwrite` 决定重名时覆不覆盖。
+    /// 内容先写在临时文件里，收尾（[`CreatedUpload::finish`]）时才正式生效：取消、失败不留半成品，
+    /// 重名要覆盖的原文件在传完之前一直好好的。默认不支持（图片公告之类的给不了可写的目录）
+    fn create(
+        &self,
+        _path: &[String],
+        _name: &str,
+        _overwrite: bool,
+    ) -> Result<CreatedUpload, FileError> {
+        Err(FileError::Denied)
+    }
 }
 
 /// 只有目录公告能授权访问子路径；访问公告项本身时，类型也必须和公告时一致。
@@ -79,6 +104,25 @@ pub struct FileNotice {
     pub error: FileError,
 }
 
+/// 上传的进展（控制端界面的任务列表，见 [`Files::upload_status`]）
+#[derive(Debug, Clone)]
+pub struct UploadStatus {
+    /// 上传编号（[`Files::upload`] 返回的，取消也用它）
+    pub upload: u32,
+    /// 文件名
+    pub name: String,
+    pub outcome: UploadOutcome,
+}
+
+/// 上传停在哪一步
+#[derive(Debug, Clone)]
+pub enum UploadOutcome {
+    /// 已经写出这么多（字节）
+    Sent(u64),
+    Done,
+    Failed(FileError),
+}
+
 /// 一个会话的剪贴板文件（见模块说明）。复制出来的是同一个
 #[derive(Clone)]
 pub struct Files(Arc<Inner>);
@@ -95,9 +139,13 @@ pub(crate) struct Inner {
     rt: tokio::runtime::Handle,
     local: Mutex<serve::Local>,
     remote: Mutex<fetch::Remote>,
+    /// 正在上传的（编号带最高位标记；见 `upload`）：控制端的在发、被控端的在收
+    uploads: Mutex<HashMap<u32, upload::Upload>>,
     /// 本端最新的公告对方还没放好：它的编号（见 [`Files::await_ready`]）
     pending: watch::Sender<Option<u32>>,
     notices: Mutex<Option<mpsc::UnboundedSender<FileNotice>>>,
+    /// 上传的进展（控制端的界面；只能取一次，见 [`Files::upload_status`]）
+    upload_status: Mutex<Option<mpsc::UnboundedSender<UploadStatus>>>,
     closed: watch::Sender<bool>,
     paused: AtomicBool,
 }
@@ -124,8 +172,10 @@ impl Files {
             rt: tokio::runtime::Handle::current(),
             local: Mutex::default(),
             remote: Mutex::default(),
+            uploads: Mutex::new(HashMap::new()),
             pending: watch::Sender::new(None),
             notices: Mutex::default(),
+            upload_status: Mutex::default(),
             closed: watch::Sender::new(false),
             paused: AtomicBool::new(false),
         });
@@ -138,6 +188,18 @@ impl Files {
         let (tx, rx) = mpsc::unbounded_channel();
         *self.0.notices.lock().unwrap() = Some(tx);
         rx
+    }
+
+    /// 上传的进展（只能取一次；控制端交给界面的任务列表）
+    pub fn upload_status(&self) -> mpsc::UnboundedReceiver<UploadStatus> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.0.upload_status.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// 控制端：不要正在上传的了（编号是 [`Files::upload`] 返回的；不在就不动）
+    pub fn cancel_upload(&self, upload: u32) {
+        upload::cancel(&self.0, upload);
     }
 
     /// 本机剪贴板里有了这些文件：公告给对方（之前的公告作废，正在取的照样给完）。返回公告的编号；
@@ -155,6 +217,36 @@ impl Files {
     /// 本机剪贴板换成了别的（文字、清空了）：之前的公告不再是最新的（正在取的照样给完）
     pub fn withdraw(&self) {
         serve::withdraw(&self.0);
+    }
+
+    /// 被控端：打开文件面板——把可浏览的根公告给对方（见 `airhand_proto::files` 的"文件面板"）。
+    /// 返回公告的编号（会话结束了是 `None`）；已经开着面板的话取而代之
+    pub fn open_panel(&self, provider: Arc<dyn Provider>) -> Option<u32> {
+        serve::panel_offer(&self.0, provider)
+    }
+
+    /// 被控端：关掉文件面板（之后的上传会被拒绝；正在收的传到完或取消为止）
+    pub fn close_panel(&self) {
+        serve::close_panel(&self.0);
+    }
+
+    /// 被控端：面板开着吗（本机用户关掉了"允许文件传输"时要撤下，见桌面版的 `host::file_panel`）
+    pub fn panel_open(&self) -> bool {
+        self.0.local.lock().unwrap().panel.is_some()
+    }
+
+    /// 控制端：把本机文件上传到对方面板正在浏览的目录（`dir` 的第一段是公告里的一项）。
+    /// 返回上传的编号（`None`：没开始，原因已经告诉用户了）
+    pub fn upload(
+        &self,
+        source: UploadSource,
+        dir: Vec<String>,
+        name: String,
+        size: u64,
+        mtime: Option<u64>,
+        overwrite: bool,
+    ) -> Option<u32> {
+        upload::begin(&self.0, source, dir, name, size, mtime, overwrite)
     }
 
     /// 本机最新的公告对方还没放好时等它放好（最多 `wait`）。返回 `true`：没有在等的，或者等到了
@@ -181,8 +273,13 @@ impl Files {
             return None;
         }
         match msg {
-            FileMsg::Offer { clip, items, png } => {
-                return Some(fetch::offered(&self.0, clip, items, png));
+            FileMsg::Offer {
+                clip,
+                items,
+                png,
+                panel,
+            } => {
+                return Some(fetch::offered(&self.0, clip, items, png, panel));
             }
             FileMsg::Ready { clip } => {
                 self.0.pending.send_if_modified(|p| {
@@ -227,8 +324,23 @@ impl Files {
                 },
             ),
             FileMsg::Credit { fetch, until } => serve::credit(&self.0, fetch, until),
+            // 编号带最高位标记的是上传（见 airhand_proto::files 的"文件面板"）
+            FileMsg::Cancel { fetch } if is_upload_id(fetch) => upload::cancel(&self.0, fetch),
             FileMsg::Cancel { fetch } => serve::cancel(&self.0, fetch),
+            FileMsg::Failed { fetch, error } if is_upload_id(fetch) => {
+                upload::failed(&self.0, fetch, error)
+            }
             FileMsg::Failed { fetch, error } => fetch::failed(&self.0, fetch, error),
+            FileMsg::UploadStart {
+                upload,
+                dir,
+                name,
+                size,
+                // mtime 暂时不用（写完不把修改时间设成对方说的：要按平台调 utime，以后再说）
+                mtime: _,
+                overwrite,
+            } => upload::start(&self.0, upload, dir, name, size, overwrite),
+            FileMsg::UploadReady { upload } => upload::ready(&self.0, upload),
         }
         None
     }
@@ -247,6 +359,7 @@ impl Files {
     fn reset(&self) {
         serve::close(&self.0);
         fetch::close(&self.0);
+        upload::close(&self.0);
         self.0.pending.send_replace(None);
     }
 
@@ -289,6 +402,17 @@ impl Inner {
             let _ = tx.send(FileNotice {
                 name: name.to_string(),
                 error,
+            });
+        }
+    }
+
+    /// 上传的进展（控制端界面的任务列表）
+    fn upload_status(&self, upload: u32, name: &str, outcome: UploadOutcome) {
+        if let Some(tx) = &*self.upload_status.lock().unwrap() {
+            let _ = tx.send(UploadStatus {
+                upload,
+                name: name.to_string(),
+                outcome,
             });
         }
     }

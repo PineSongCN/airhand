@@ -8,11 +8,12 @@
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use airhand_proto::files::{FileEntry, FileError, FileKind, MAX_DEPTH, valid_name};
 
-use super::{Provider, matches_offered_root};
+use super::{CreatedUpload, Provider, matches_offered_root};
 
 /// 协议里的名字要原样对应本机的一个普通路径段。Windows 上冒号还能指定盘符或 NTFS 数据流。
 fn valid_local_name(name: &str) -> bool {
@@ -73,6 +74,37 @@ impl LocalFs {
         Self { roots }
     }
 
+    /// 文件面板的根（平台给的 (路径, 公告里的名称)，如盘符、用户目录）：名称按协议的规矩查（Windows 盘符的
+    /// 冒号可以）；路径在、是目录、名称不重复的才要。最上层是链接时跟随它（和 [`LocalFs::new`] 一样：用户要的是内容）
+    pub fn panel(roots: Vec<(PathBuf, String)>) -> Self {
+        let mut out: Vec<(PathBuf, FileEntry)> = Vec::new();
+        for (path, name) in roots {
+            if !valid_name(&name) || out.iter().any(|(_, e)| e.name() == name) {
+                continue;
+            }
+            let Ok(real) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&real) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            out.push((
+                real,
+                FileEntry {
+                    path: vec![name],
+                    kind: FileKind::Dir,
+                    size: 0,
+                    mtime: mtime(&meta),
+                    target: None,
+                },
+            ));
+        }
+        Self { roots: out }
+    }
+
     /// 一个都没有（剪贴板里的路径都不在了）
     pub fn is_empty(&self) -> bool {
         self.roots.is_empty()
@@ -83,9 +115,13 @@ impl LocalFs {
         self.roots.iter().map(|(p, _)| p.as_path())
     }
 
-    /// `path` 在本机的哪里：第一段是公告里的一项，之后的每一段都不能是链接（最后一段由调用的一方检查）
+    /// `path` 在本机的哪里：第一段是公告里的一项（面板的根名可以是盘符这种带冒号的：只用来对根，不拼进路径），
+    /// 之后的每一段都不能是链接（最后一段由调用的一方检查）
     fn resolve(&self, path: &[String], kind: FileKind) -> Result<PathBuf, FileError> {
-        if path.is_empty() || path.len() > MAX_DEPTH || !path.iter().all(|p| valid_local_name(p)) {
+        if path.is_empty()
+            || path.len() > MAX_DEPTH
+            || !path[1..].iter().all(|p| valid_local_name(p))
+        {
             return Err(FileError::Invalid);
         }
         let (root, _) = self
@@ -164,6 +200,78 @@ impl Provider for LocalFs {
         };
         file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
         Ok((Box::new(file), e))
+    }
+
+    fn create(
+        &self,
+        path: &[String],
+        name: &str,
+        overwrite: bool,
+    ) -> Result<CreatedUpload, FileError> {
+        // 上传的目标目录和文件名（文件面板，见 upload）：目录的第一段是公告里的一项，
+        // 名字这里也查一遍（调用的一方查过了，多一道防线——`..`、分隔符之类的进不来）
+        if !valid_local_name(name) {
+            return Err(FileError::Invalid);
+        }
+        let dir = self.resolve(path, FileKind::Dir)?;
+        let meta = std::fs::symlink_metadata(&dir).map_err(io_error)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(FileError::NotFound);
+        }
+        let target = dir.join(name);
+        // 重名的：链接和目录不覆盖（覆盖链接等于写它指的地方），普通文件看 `overwrite`
+        match std::fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err(FileError::Invalid);
+            }
+            Ok(_) if !overwrite => return Err(FileError::AlreadyExists),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_error(e)),
+            _ => {}
+        }
+        // 内容先写在同目录的临时文件里，收尾时才改成正式的名字：取消、失败清掉临时文件就行，
+        // 目标位置不留半成品；重名要覆盖的原文件在这之前也一直好好的。进程被杀时临时文件会
+        // 留在目录里（下次传同名文件不冲突：编号各不相同）
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let temp = dir.join(format!(
+            ".airhand-upload-{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = o.open(&temp).map_err(io_error)?;
+        if !file.metadata().map_err(io_error)?.is_file() {
+            return Err(FileError::Invalid);
+        }
+        let finish: Box<dyn FnOnce(bool) -> Result<(), FileError> + Send> =
+            Box::new(move |done: bool| {
+                if !done {
+                    let _ = std::fs::remove_file(&temp);
+                    return Ok(());
+                }
+                // 不覆盖的：收尾时目标位置又有了重名的（传的过程当中对方建的）就不改了，
+                // 临时文件也清掉，报错让调用的一方告诉控制端
+                if !overwrite && std::fs::symlink_metadata(&target).is_ok() {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(FileError::AlreadyExists);
+                }
+                match std::fs::rename(&temp, &target) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&temp);
+                        Err(io_error(e))
+                    }
+                }
+            });
+        Ok(CreatedUpload {
+            writer: Box::new(file),
+            finish,
+        })
     }
 }
 
@@ -292,6 +400,75 @@ mod tests {
             fs.open(&p(&["photos", "2024"]), 0).err(),
             Some(FileError::Invalid)
         );
+    }
+
+    /// 上传建文件：内容先进临时文件，收尾后才落到目标位置；取消、失败清掉临时文件，
+    /// 重名要覆盖的原文件在收尾之前一直好好的
+    #[test]
+    fn upload_create_commits_and_rolls_back() {
+        let t = Temp::new("upload");
+        let dir = t.0.join("d");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("orig.txt"), b"original").unwrap();
+        let fs = LocalFs::panel(vec![(dir.clone(), "d".to_string())]);
+        let path = p(&["d"]);
+        let temps = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(".airhand-upload-"))
+                .collect()
+        };
+
+        // 传完：收尾之后内容才出现在目标位置，临时文件没了
+        let mut c = fs.create(&path, "new.txt", true).unwrap();
+        c.writer.write_all(b"hello").unwrap();
+        drop(c.writer);
+        assert!(!dir.join("new.txt").exists());
+        assert_eq!(temps(&dir).len(), 1);
+        (c.finish)(true).unwrap();
+        assert_eq!(std::fs::read(dir.join("new.txt")).unwrap(), b"hello");
+        assert!(temps(&dir).is_empty());
+
+        // 取消、失败：半成品清掉，目标位置不留东西
+        let mut c = fs.create(&path, "gone.txt", false).unwrap();
+        c.writer.write_all(b"partial").unwrap();
+        drop(c.writer);
+        (c.finish)(false).unwrap();
+        assert!(!dir.join("gone.txt").exists());
+        assert!(temps(&dir).is_empty());
+
+        // 覆盖：收尾之前原文件好好的；回滚了原文件还在
+        let mut c = fs.create(&path, "orig.txt", true).unwrap();
+        c.writer.write_all(b"replaced").unwrap();
+        drop(c.writer);
+        assert_eq!(std::fs::read(dir.join("orig.txt")).unwrap(), b"original");
+        (c.finish)(false).unwrap();
+        assert_eq!(std::fs::read(dir.join("orig.txt")).unwrap(), b"original");
+        assert!(temps(&dir).is_empty());
+
+        // 再覆盖一次、收尾成功：原文件被替换
+        let mut c = fs.create(&path, "orig.txt", true).unwrap();
+        c.writer.write_all(b"replaced").unwrap();
+        drop(c.writer);
+        (c.finish)(true).unwrap();
+        assert_eq!(std::fs::read(dir.join("orig.txt")).unwrap(), b"replaced");
+
+        // 不覆盖：建的时候就有重名的，马上报错
+        assert_eq!(
+            fs.create(&path, "orig.txt", false).err(),
+            Some(FileError::AlreadyExists)
+        );
+
+        // 不覆盖：传的过程当中目标位置有了重名的，收尾时报错；临时文件清掉，新出现的文件不动
+        let mut c = fs.create(&path, "race.txt", false).unwrap();
+        c.writer.write_all(b"mine").unwrap();
+        drop(c.writer);
+        std::fs::write(dir.join("race.txt"), b"theirs").unwrap();
+        assert_eq!((c.finish)(true).err(), Some(FileError::AlreadyExists));
+        assert_eq!(std::fs::read(dir.join("race.txt")).unwrap(), b"theirs");
+        assert!(temps(&dir).is_empty());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useId,
@@ -46,6 +48,7 @@ import {
   IconMicOff,
   IconMonitor,
   IconExtension,
+  IconFolder,
   IconMouse,
   IconPointer,
   IconPlus,
@@ -68,6 +71,9 @@ import { canPickShortcutModes, ShortcutPicker, SystemShortcuts } from "./SystemS
 import { FullscreenControls, SessionToolbar } from "./SessionToolbar";
 import { QualityPanel, fmtKbps } from "./QualityPanel";
 import { VirtualDisplayPanel } from "./VirtualDisplayPanel";
+
+// 文件面板只有桌面版用得了（系统文件对话框是 Tauri 插件），网页控制台里没有入口
+const FilePanel = lazy(() => import("./FilePanel"));
 import { ApplicationPicker, ApplicationStatus, DetachedApplication } from "./ApplicationPanel";
 import { AnnotationPanel, AnnotationToggle } from "./Annotation";
 
@@ -594,6 +600,17 @@ export function SessionView({ s }: { s: RemoteSession }) {
               </Dropdown>
             )}
           </div>}
+          {s.mode === "desktop" && api.kind !== "web" && <div className="menu-anchor">
+            <button
+              className="tb-btn icon"
+              title={t("session.filePanel")}
+              aria-label={t("session.filePanel")}
+              disabled={s.filePanel !== null}
+              onClick={() => s.openFilePanel()}
+            >
+              <IconFolder size={17} />
+            </button>
+          </div>}
           {!s.application && <div className="menu-anchor">
             <button
               className="tb-btn icon" aria-expanded={menu === "audio"}
@@ -900,6 +917,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </div>
         )}
         {toast && <div className="toast" role="status">{toast}</div>}
+        {s.filePanel && (
+          <Suspense fallback={null}>
+            <FilePanel s={s} />
+          </Suspense>
+        )}
       </div>
     </div>
   );

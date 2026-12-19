@@ -44,6 +44,22 @@
 //! 文件夹里的链接（符号链接、Windows 的目录联接）不跟随，列成 [`FileKind::Link`]，带着它指向的路径（`target`，分隔符一律是 `/`）。
 //! 最上层那一项本身是链接时，公告的是它指向的东西（用户选中它，要的是内容）。取的一方只重建 `target` 是相对路径、
 //! 不出这个文件夹的链接（[`link_stays_inside`]），别的跳过。
+//!
+//! # 文件面板
+//!
+//! 会话里还可以打开文件面板（[`FilePanelRequest`]，包在 [`crate::session::ControllerMsg::FilePanel`] 里；
+//! 被控端回答 [`FilePanelEvent`]）：控制端浏览被控端的文件系统，下载文件，或者上传文件到被控端。
+//!
+//! * **下载**：被控端把可浏览的根（盘符、用户目录）当作公告发出去——[`FileMsg::Offer`] 的 `panel` 是 `true`
+//!   （和剪贴板公告区分：控制端不把它放进本机剪贴板）。之后的 [`FileMsg::List`] / [`FileMsg::Fetch`] 和上面
+//!   一模一样，分页、额度、每次取用一把密钥、链接防护都相同。区别只在限额：剪贴板公告经中转时算**整个公告**
+//!   的总大小，面板公告是整个盘、算不了也不该算——经中转时按**单个文件**的大小核对上限。
+//! * **上传**：控制端发 [`FileMsg::UploadStart`]（目标目录、文件名、大小；`overwrite`：重名时覆盖还是
+//!   [`FileError::AlreadyExists`]），被控端回 [`FileMsg::UploadReady`]（或者 [`FileMsg::Failed`]）。然后控制端
+//!   在文件通道上开一条流：开头是明文的上传编号（`u32 LE`，**带最高位标记**，和取用编号区分开——被控端按这一位
+//!   路由），之后一帧一帧的密文（和取用的流结构相同，密钥按上传编号派生）。被控端写盘，写完结束这条流。
+//!   上传不用额度：控制端主动写，被控端不读时 QUIC 流自身的窗口就是背压。[`FileMsg::Cancel`] /
+//!   [`FileMsg::Failed`] 的编号字段也承载上传编号（同样按最高位区分）。
 
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
@@ -137,6 +153,8 @@ open_enum! {
         TooMany = 8 => "tooMany",
         /// 会话结束了、连接断了
         Closed = 9 => "closed",
+        /// 上传的地方已经有重名的文件，而控制端没有要求覆盖
+        AlreadyExists = 10 => "alreadyExists",
     }
 }
 
@@ -183,6 +201,10 @@ pub enum FileMsg {
         /// 图片剪贴板；不认识这个字段的接收端仍可照常粘贴 / 保存 PNG 文件。
         #[cbor(n(2), default, skip_if = "crate::session::is_false")]
         png: bool,
+        /// 这是文件面板的可浏览根（见模块说明的"文件面板"），不是剪贴板里复制的文件：
+        /// 控制端不把它放进本机剪贴板。不认识这个字段的接收端照常处理（可能放进剪贴板）
+        #[cbor(n(3), default, skip_if = "crate::session::is_false")]
+        panel: bool,
     },
     /// 取的一方：公告放进本机剪贴板了（放不了也回答，别让对方一直等）
     #[n(1)]
@@ -244,13 +266,14 @@ pub enum FileMsg {
         #[n(1)]
         until: u64,
     },
-    /// 取的一方：不要了
+    /// 取的一方：不要了。编号字段也承载上传编号（带最高位标记的，见模块说明的"上传"）
     #[n(6)]
     Cancel {
         #[n(0)]
         fetch: u32,
     },
-    /// 给的一方：取用 `fetch` 给不了（流开了的话随之 reset）
+    /// 给的一方：取用 `fetch` 给不了（流开了的话随之 reset）。编号字段也承载上传编号（带最高位标记的）：
+    /// 被控端收不了上传 `upload` 时用 [`FileMsg::Failed`] 报（`fetch` 里放的是 `upload`）
     #[n(7)]
     Failed {
         #[n(0)]
@@ -258,6 +281,38 @@ pub enum FileMsg {
         #[n(1)]
         error: FileError,
     },
+    /// 控制端：把 `name` 上传到被控端的目录 `dir`（第一段是面板公告里的一项，见模块说明的"文件面板"）。
+    /// `upload` 由控制端分配：带最高位标记（[`UPLOAD_BIT`]），一个会话里递增。`size`、`mtime`：它在控制端
+    /// 本机看到的样子。`overwrite`：已经有重名的文件时覆盖它；`false` 时回答 [`FileError::AlreadyExists`]
+    #[n(8)]
+    UploadStart {
+        #[n(0)]
+        upload: u32,
+        #[n(1)]
+        dir: Vec<String>,
+        #[n(2)]
+        name: String,
+        #[n(3)]
+        size: u64,
+        #[n(4)]
+        mtime: Option<u64>,
+        #[n(5)]
+        overwrite: bool,
+    },
+    /// 被控端：可以开始上传 `upload` 了（控制端随后在文件通道上开一条流写内容）
+    #[n(9)]
+    UploadReady {
+        #[n(0)]
+        upload: u32,
+    },
+}
+
+/// 上传编号的最高位标记：带这一位的编号是上传，不带的是取用（两类编号互不碰撞，见模块说明的"上传"）
+pub const UPLOAD_BIT: u32 = 0x8000_0000;
+
+/// 上传编号是不是带标记的（被控端按它路由文件流）
+pub const fn is_upload_id(id: u32) -> bool {
+    id & UPLOAD_BIT != 0
 }
 
 impl FileMsg {
@@ -270,9 +325,39 @@ impl FileMsg {
             | FileMsg::Fetch { .. }
             | FileMsg::Credit { .. }
             | FileMsg::Cancel { .. }
-            | FileMsg::Failed { .. } => SessionLane::Control,
+            | FileMsg::Failed { .. }
+            | FileMsg::UploadStart { .. }
+            | FileMsg::UploadReady { .. } => SessionLane::Control,
         }
     }
+}
+
+/// 控制端 → 被控端：文件面板的开和关（包在 [`crate::session::ControllerMsg::FilePanel`] 里）。
+/// 变体的编号是线上的类型，不能改、不能复用
+#[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilePanelRequest {
+    /// 打开文件面板：被控端把可浏览的根公告出来（[`FileMsg::Offer`] 的 `panel` 是 `true`），
+    /// 并回答 [`FilePanelEvent::Opened`]。不能开时回答 [`FilePanelEvent::Refused`]
+    #[n(0)]
+    Open,
+    /// 关闭文件面板：被控端撤下面板公告（正在传的照样传完还是停下由被控端定，停下是 [`FileError::Closed`]）
+    #[n(1)]
+    Close,
+}
+
+/// 被控端 → 控制端：文件面板（包在 [`crate::session::HostMsg::FilePanel`] 里）。
+/// 变体的编号是线上的类型，不能改、不能复用
+#[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilePanelEvent {
+    /// 开好了（根公告随后经 [`crate::session::HostMsg::Files`] 发过来）
+    #[n(0)]
+    Opened,
+    /// 开不了（没有权限、已经开着、面板起不来）
+    #[n(1)]
+    Refused {
+        #[n(0)]
+        error: FileError,
+    },
 }
 
 /// 协议里的路径段：不是空的、`.`、`..`，没有分隔符和 NUL，不太长。本机文件系统可能有额外限制。
@@ -375,6 +460,7 @@ mod tests {
                 clip: 3,
                 items: vec![entry.clone()],
                 png: false,
+                panel: false,
             },
             FileMsg::Ready { clip: 3 },
             FileMsg::List {
@@ -408,6 +494,17 @@ mod tests {
                 fetch: 9,
                 error: FileError::TooLarge,
             },
+            FileMsg::UploadStart {
+                upload: UPLOAD_BIT | 4,
+                dir: vec!["C:".into()],
+                name: "a.txt".into(),
+                size: 10,
+                mtime: None,
+                overwrite: false,
+            },
+            FileMsg::UploadReady {
+                upload: UPLOAD_BIT | 4,
+            },
         ];
         for m in msgs {
             let back: FileMsg = minicbor::decode(&minicbor::to_vec(&m).unwrap()).unwrap();
@@ -420,6 +517,29 @@ mod tests {
                 _ => assert_eq!(lane, SessionLane::Control),
             }
         }
+    }
+
+    #[test]
+    fn panel_offers_and_upload_ids_are_distinct_from_clipboard() {
+        assert!(is_upload_id(UPLOAD_BIT));
+        assert!(is_upload_id(UPLOAD_BIT | 7));
+        assert!(!is_upload_id(0));
+        assert!(!is_upload_id(7));
+        // 面板公告：panel 是 true，旧端（不认识这个字段）照常解出 items
+        let offer = FileMsg::Offer {
+            clip: 1,
+            items: vec![FileEntry {
+                path: vec!["C:".into()],
+                kind: FileKind::Dir,
+                size: 0,
+                mtime: None,
+                target: None,
+            }],
+            png: false,
+            panel: true,
+        };
+        let wire = minicbor::to_vec(&offer).unwrap();
+        assert_eq!(minicbor::decode::<FileMsg>(&wire).unwrap(), offer);
     }
 
     #[test]
@@ -445,6 +565,7 @@ mod tests {
             clip: 5,
             items: items.clone(),
             png: true,
+            panel: false,
         };
         let wire = minicbor::to_vec(&new).unwrap();
         assert_eq!(minicbor::decode::<FileMsg>(&wire).unwrap(), new);
@@ -463,7 +584,8 @@ mod tests {
             FileMsg::Offer {
                 clip,
                 items,
-                png: false
+                png: false,
+                panel: false
             }
         );
     }

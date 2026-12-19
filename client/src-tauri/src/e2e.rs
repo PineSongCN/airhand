@@ -443,6 +443,8 @@ async fn e2e_roundtrip() {
             HostMsg::Direct(_) | HostMsg::MediaPath { .. } | HostMsg::PathReport(_) => {}
             // 剪贴板里的文件：这个测试不管（见 airhand_link::files 的测试、服务器的测试）
             HostMsg::Files(_) => {}
+            // 文件面板事件：这个测试不开面板（见 airhand_link::files 的测试）
+            HostMsg::FilePanel(_) => {}
             HostMsg::Displays { displays, .. } => {
                 if !sharing && !displays.is_empty() {
                     sharing = true;

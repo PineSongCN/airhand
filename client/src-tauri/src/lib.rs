@@ -35,7 +35,9 @@ pub mod host;
 mod login_item;
 #[cfg(any(target_os = "macos", test))]
 mod metal;
+mod local_browse;
 mod logging;
+mod panel_download;
 mod pointer;
 mod popout;
 mod single_instance;
@@ -181,6 +183,20 @@ impl Hosting {
             }
             #[cfg(windows)]
             Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::SetRemoteTerminal { on }),
+        }
+    }
+
+    /// 托盘菜单里切换"允许文件传输"（见 `host::file_panel`）。`hub`：本进程里的被控端用的状态（就是托盘的）
+    fn set_file_transfer(&self, hub: &StatusHub, on: bool) {
+        match self {
+            Hosting::InProcess(_) => {
+                let hub = hub.clone();
+                // 要写配置文件，不在主线程上做
+                std::thread::spawn(move || host::file_panel::save_allowed(&hub, on));
+            }
+            // 服务里的被控端是 SYSTEM，不提文件面板（见 file_panel::offered）：菜单里也不显示这一项，走不到这里
+            #[cfg(windows)]
+            Hosting::Service(_) => {}
         }
     }
 
@@ -550,6 +566,10 @@ enum Action {
     SetRemoteTerminal {
         on: bool,
     },
+    /// 允许文件传输（会话里的文件面板，见 `host::file_panel`）
+    SetFileTransfer {
+        on: bool,
+    },
     #[cfg(target_os = "linux")]
     SetWaylandMode {
         mode: config::wayland::Mode,
@@ -651,6 +671,11 @@ fn do_action(app: &AppHandle, action: Action) {
         Action::SetRemoteTerminal { on } => {
             if let Some(h) = &state.services.lock().unwrap().host {
                 h.set_remote_terminal(&state.hub, on);
+            }
+        }
+        Action::SetFileTransfer { on } => {
+            if let Some(h) = &state.services.lock().unwrap().host {
+                h.set_file_transfer(&state.hub, on);
             }
         }
         #[cfg(target_os = "linux")]
@@ -1367,6 +1392,9 @@ pub fn run() {
             update_open_page,
             update_set_channel,
             update_set_auto_check,
+            panel_download::panel_download_save,
+            local_browse::local_list,
+            local_browse::local_mkdir,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

@@ -531,6 +531,24 @@ export class ConsoleLink {
     if (this.connected) this.post({ t: "send", text: JSON.stringify({ cmd: "remoteClose", sid, file }) });
   }
 
+  // ───────────────────────── 文件面板（上传） ─────────────────────────
+
+  /**
+   * 把本机磁盘上的一个文件上传到被控端面板正在浏览的目录（路径是用户在系统对话框里选的）。
+   * 回答上传的编号和总字节数；进展、失败经会话的 upload 事件来（见 files.ts 的下载部分）
+   */
+  async panelUpload(
+    sid: number,
+    opts: { dir: string[]; name: string; path: string; overwrite?: boolean },
+  ): Promise<{ upload: number; size: number }> {
+    return this.call("panelUpload", { sid, ...opts });
+  }
+
+  /** 不要正在上传的了（编号是 panelUpload 回答的） */
+  panelCancel(sid: number, upload: number): Promise<void> {
+    return this.call("panelCancel", { sid, upload });
+  }
+
   /** 对会话的操作。输入这类高频消息不等回复 */
   command(c: Command): Promise<void> {
     switch (c.cmd) {

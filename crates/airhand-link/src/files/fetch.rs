@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use airhand_proto::SessionLane;
-use airhand_proto::files::{FileEntry, FileError, FileMsg, MAX_FETCHES, WINDOW, reset};
+use airhand_proto::files::{
+    FileEntry, FileError, FileMsg, MAX_FETCHES, WINDOW, is_upload_id, reset,
+};
 use bytes::Bytes;
 use quinn::{ReadError, RecvStream, VarInt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -31,11 +33,16 @@ const KEEP_OFFERS: usize = 2;
 pub(super) struct Remote {
     /// 对方的公告（编号），最新的在后面
     offers: VecDeque<u32>,
+    /// 对方的文件面板公告（编号，见 `airhand_proto::files` 的"文件面板"）：不进 `offers`、不受
+    /// [`KEEP_OFFERS`] 淘汰、不被剪贴板的文字取代。一个会话最多一个
+    panel: Option<u32>,
     /// 最新的公告已经被对方的文字取代了
     cleared: bool,
     next_req: u32,
     lists: HashMap<u32, oneshot::Sender<Page>>,
     next_fetch: u32,
+    /// 本端发出的上传编号计数（带最高位标记，见 `super::upload`）
+    pub(super) next_upload: u32,
     slots: HashMap<u32, Slot>,
     /// 同时最多取 [`MAX_FETCHES`] 个
     permits: Arc<Semaphore>,
@@ -45,13 +52,22 @@ impl Default for Remote {
     fn default() -> Self {
         Self {
             offers: VecDeque::new(),
+            panel: None,
             cleared: false,
             next_req: 0,
             lists: HashMap::new(),
             next_fetch: 0,
+            next_upload: 0,
             slots: HashMap::new(),
             permits: Arc::new(Semaphore::new(MAX_FETCHES)),
         }
+    }
+}
+
+impl Remote {
+    /// 这个编号还是有效的公告（剪贴板的或面板的）
+    fn active(&self, clip: u32) -> bool {
+        self.offers.contains(&clip) || self.panel == Some(clip)
     }
 }
 
@@ -82,6 +98,9 @@ pub struct RemoteOffer {
     clip: u32,
     items: Arc<Vec<FileEntry>>,
     png: bool,
+    /// 文件面板的可浏览根（见 `airhand_proto::files` 的"文件面板"）：不放本机剪贴板，
+    /// 界面从这里列目录、下载文件、上传
+    panel: bool,
 }
 
 impl std::fmt::Debug for RemoteOffer {
@@ -105,6 +124,7 @@ pub(super) fn offered(
     clip: u32,
     items: Vec<FileEntry>,
     png: bool,
+    panel: bool,
 ) -> RemoteOffer {
     let png = png && items.len() == 1;
     // 名称不合规矩的、重名的不要（给的一方不该发这样的）
@@ -118,22 +138,29 @@ pub(super) fn offered(
         })
         .collect();
     let mut r = inner.remote.lock().unwrap();
-    r.offers.push_back(clip);
-    while r.offers.len() > KEEP_OFFERS {
-        r.offers.pop_front();
+    if panel {
+        // 文件面板的公告：取代之前的面板公告，不进剪贴板的公告表（不受淘汰、不被文字取代）
+        r.panel = Some(clip);
+    } else {
+        r.offers.push_back(clip);
+        while r.offers.len() > KEEP_OFFERS {
+            r.offers.pop_front();
+        }
+        r.cleared = false;
     }
-    r.cleared = false;
     drop(r);
     debug!(
         clip,
         items = items.len(),
-        "the peer offered clipboard files"
+        panel,
+        "the peer offered files"
     );
     RemoteOffer {
         inner: inner.clone(),
         clip,
         items: Arc::new(items),
         png,
+        panel,
     }
 }
 
@@ -166,6 +193,7 @@ pub(super) fn failed(inner: &Inner, fetch: u32, error: FileError) {
 pub(super) fn close(inner: &Inner) {
     let mut r = inner.remote.lock().unwrap();
     r.offers.clear();
+    r.panel = None;
     r.cleared = true;
     r.lists.clear();
     for (_, s) in r.slots.drain() {
@@ -181,6 +209,11 @@ impl RemoteOffer {
     /// 公告的编号
     pub fn clip(&self) -> u32 {
         self.clip
+    }
+
+    /// 文件面板的可浏览根（不放本机剪贴板，见 [`RemoteOffer::panel`]）
+    pub fn panel(&self) -> bool {
+        self.panel
     }
 
     /// 这个进程里不重复的编号（会话和公告的编号）：平台认出剪贴板里放的是不是它
@@ -254,7 +287,7 @@ impl RemoteOffer {
         let (tx, rx) = oneshot::channel();
         let req = {
             let mut r = self.inner.remote.lock().unwrap();
-            if !r.offers.contains(&self.clip) {
+            if !r.active(self.clip) {
                 return Err(FileError::Expired);
             }
             r.next_req = r.next_req.wrapping_add(1);
@@ -423,7 +456,7 @@ impl RemoteFile {
         let until = (self.pos + WINDOW).min(self.size);
         let fetch = {
             let mut r = self.inner.remote.lock().unwrap();
-            if !r.offers.contains(&self.clip) {
+            if !r.active(self.clip) {
                 return Err(FileError::Expired);
             }
             r.next_fetch = r.next_fetch.wrapping_add(1).max(1);
@@ -475,14 +508,31 @@ impl Drop for RemoteFile {
     }
 }
 
-/// 收对方开过来的文件流（中转、直连上的都在 `files` 里），一条一个任务
+/// 收对方开过来的文件流（中转、直连上的都在 `files` 里），一条一个任务。
+/// 流开头的编号决定它是哪来的：带最高位标记的是上传（[`super::upload`]），不带的是一次取用（[`receive`]）
 pub(super) async fn accept(inner: Arc<Inner>, mut files: LaneStreams) {
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             s = files.recv() => match s {
                 Some(s) => {
-                    tasks.spawn(receive(inner.clone(), s.recv));
+                    let inner = inner.clone();
+                    tasks.spawn(async move {
+                        let mut s = s;
+                        let mut id = [0u8; 4];
+                        if tokio::time::timeout(STREAM_TIMEOUT, s.recv.read_exact(&mut id))
+                            .await
+                            .map_or(true, |r| r.is_err())
+                        {
+                            return stop(s.recv, reset::CANCELLED);
+                        }
+                        let id = u32::from_le_bytes(id);
+                        if is_upload_id(id) {
+                            super::upload::receive(inner, s.recv, id).await;
+                        } else {
+                            receive(inner, s.recv, id).await;
+                        }
+                    });
                 }
                 None => break,
             },
@@ -491,20 +541,12 @@ pub(super) async fn accept(inner: Arc<Inner>, mut files: LaneStreams) {
     }
 }
 
-fn stop(mut recv: RecvStream, code: u32) {
+pub(super) fn stop(mut recv: RecvStream, code: u32) {
     let _ = recv.stop(VarInt::from_u32(code));
 }
 
 /// 一条文件流：开头的取用编号找到它是哪次取用，一帧一帧解密、交给读的一方，核对长度
-async fn receive(inner: Arc<Inner>, mut recv: RecvStream) {
-    let mut id = [0u8; 4];
-    if tokio::time::timeout(STREAM_TIMEOUT, recv.read_exact(&mut id))
-        .await
-        .map_or(true, |r| r.is_err())
-    {
-        return stop(recv, reset::CANCELLED);
-    }
-    let fetch = u32::from_le_bytes(id);
+async fn receive(inner: Arc<Inner>, mut recv: RecvStream, fetch: u32) {
     let slot = {
         let mut r = inner.remote.lock().unwrap();
         r.slots.get_mut(&fetch).and_then(|s| {

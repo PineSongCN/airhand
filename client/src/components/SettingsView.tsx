@@ -400,7 +400,7 @@ function HostPage({ host }: { host: HostState }) {
         </Group>
       )}
 
-      {(host.viewOnly != null || host.lockOnEnd !== null || host.remoteTerminal !== null || host.waylandMode || host.usbKeyboardMouse != null || host.virtualDisplayGpu != null || host.preventSleep !== null || awdl) && (
+      {(host.viewOnly != null || host.lockOnEnd !== null || host.remoteTerminal !== null || host.fileTransfer !== null || host.waylandMode || host.usbKeyboardMouse != null || host.virtualDisplayGpu != null || host.preventSleep !== null || awdl) && (
         <Group title={t("settings.remote")}>
           {host.viewOnly != null && <AccessToggle viewOnly={host.viewOnly} />}
           {host.lockOnEnd !== null && (
@@ -418,6 +418,14 @@ function HostPage({ host }: { host: HostState }) {
               checked={!host.viewOnly && host.remoteTerminal}
               disabled={!!host.viewOnly}
               onChange={(on) => hostAction({ cmd: "setRemoteTerminal", on })}
+            />
+          )}
+          {host.fileTransfer !== null && (
+            <ToggleRow
+              title={t("fileTransfer.title")}
+              desc={t("fileTransfer.hint")}
+              checked={host.fileTransfer}
+              onChange={(on) => hostAction({ cmd: "setFileTransfer", on })}
             />
           )}
           {host.waylandMode && (

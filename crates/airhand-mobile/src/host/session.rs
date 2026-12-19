@@ -13,6 +13,7 @@ use airhand_link::host::{
     Acks, Admitted, Encoded, Outbox, Platform, Request, SendError, Senders, Start, serve,
 };
 use airhand_proto::SessionLane;
+use airhand_proto::files::{FileError, FilePanelEvent, FilePanelRequest};
 use airhand_proto::handshake::{DeviceAction, SessionMode};
 use airhand_proto::session::{
     ByeReason, DeviceActionStatus, HostHello, HostMsg, InputEvent, Notice, SystemAction,
@@ -294,6 +295,13 @@ impl Platform for Phone {
             | Request::Annotate { .. } => {}
             // 手机开不了终端（Gate::terminal 默认不提供，终端会话进不来；终端的请求也不会到平台）
             Request::Terminal(_) => {}
+            // 手机开不了文件面板（v1 只有桌面被控端）：告诉控制端开不了
+            Request::FilePanel(FilePanelRequest::Open) => {
+                self.out.send(&HostMsg::FilePanel(Some(FilePanelEvent::Refused {
+                    error: FileError::Denied,
+                })))?;
+            }
+            Request::FilePanel(_) => {}
         }
         Ok(())
     }

@@ -668,6 +668,7 @@ fn file_formats_keep_their_wire_encoding() {
     let offer = HostMsg::Files(Some(FileMsg::Offer {
         clip: 1,
         png: false,
+        panel: false,
         items: vec![FileEntry {
             path: vec!["a".into()],
             kind: FileKind::File,

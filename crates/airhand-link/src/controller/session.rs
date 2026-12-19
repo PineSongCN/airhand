@@ -36,9 +36,9 @@ use super::{CLIPBOARD_POLL, Clip, ClipboardSync, send_clipboard};
 use crate::Problem;
 use crate::clock::now_us;
 use crate::direct::controller::{Diagnostics, RouteStats};
-use crate::files::{Files, LocalFs, RemoteOffer};
+use crate::files::{Files, LocalFs, RemoteOffer, UploadOutcome};
 use crate::tasks::OwnedTask;
-use airhand_proto::files::{FileEntry, FileError};
+use airhand_proto::files::{FileEntry, FileError, FilePanelEvent};
 
 /// 这么久没有收到被控端的任何消息（它每秒回 Pong），或者控制流这么久写不进去，才算失联。
 /// 网络卡一下不断开：卡住期间排着的输入由命令队列丢掉（见 [`super::queue`]）
@@ -312,6 +312,22 @@ pub enum SessionEvent {
     /// 剪贴板里的文件传不了（被控端那边的、本机这边的）：`name` 是哪个文件，`error` 是为什么
     /// （例如只能走中转、又超过了服务器允许的大小），界面按自己的语言显示
     FileError { name: String, error: FileError },
+    /// 被控端公告了文件面板的可浏览根（见 `airhand_proto::files` 的"文件面板"）：界面从这里开始浏览，
+    /// 编号是 `clip`（取用见 [`super::ControllerService`] 的面板接口）
+    FilePanel { clip: u32, items: Vec<FileEntry> },
+    /// 文件面板开好了（[`super::Command::FilePanelOpen`] 的回答）；根公告随后经 [`SessionEvent::FilePanel`] 来
+    FilePanelOpened,
+    /// 文件面板开不了（对方没允许、版本旧等），界面按自己的语言显示
+    FilePanelFailed { error: FileError },
+    /// 文件面板撤下了（切到仅观看）：界面应关掉面板
+    FilePanelClosed,
+    /// 上传的进展（界面的任务列表）：编号是 [`super::ControllerService::panel_upload`] 回的，
+    /// `state`：写出多少了、传完了、失败了（带原因）
+    Upload {
+        upload: u32,
+        name: String,
+        state: UploadState,
+    },
     /// 被控端现在能不能接本机的麦克风（见 [`super`] 的"麦克风"）：会话开始时一次，之后有变化再来。
     /// 被控端不支持（版本旧）时不会有。`detail`：出错时给排查问题用的技术信息（英文）
     Mic {
@@ -380,6 +396,20 @@ pub enum SessionEvent {
     },
     /// `retry=false` 表示对方主动断开，不应自动重连
     Closed { reason: Problem, retry: bool },
+}
+
+/// [`SessionEvent::Upload`] 的 `state` 发给控制台时的 JSON 形状：`{ "state": "sent", "sent": 1024 }`
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum UploadState {
+    /// 已经写出这么多（字节）
+    Sent { sent: u64 },
+    Done,
+    Failed { error: FileError },
 }
 
 /// [`Notice`] 发给控制台时的 JSON 形状：`{ "kind": "captureFailed", "detail": "..." }`
@@ -610,6 +640,8 @@ pub(super) struct SessionIo {
     pub files: (Files, OwnedTask<()>),
     /// 被控端剪贴板里最新的文件（网页版、Android 从这里取）
     pub remote: Arc<std::sync::Mutex<Option<RemoteOffer>>>,
+    /// 被控端的文件面板（开着才有，界面从这里浏览和上传）
+    pub panel: Arc<std::sync::Mutex<Option<RemoteOffer>>>,
 }
 
 /// 会话的直连任务（[`crate::direct::controller`]）：被控端发来的候选地址交给它
@@ -656,6 +688,7 @@ pub(super) async fn run(
         camera: (camera, camera_sealer),
         files: (files, _files_task),
         remote,
+        panel,
     } = io;
     let mut file_notices = files.notices();
     let notices_ui = ui.clone();
@@ -664,6 +697,23 @@ pub(super) async fn run(
             let _ = notices_ui.event(SessionEvent::FileError {
                 name: n.name,
                 error: n.error,
+            });
+        }
+        std::future::pending::<()>().await
+    };
+    // 上传的进展（任务的编号、名字界面自己有：编号是 panel_upload 回的）
+    let mut upload_status = files.upload_status();
+    let status_ui = ui.clone();
+    let uploads = async move {
+        while let Some(s) = upload_status.recv().await {
+            let _ = status_ui.event(SessionEvent::Upload {
+                upload: s.upload,
+                name: s.name,
+                state: match s.outcome {
+                    UploadOutcome::Sent(n) => UploadState::Sent { sent: n },
+                    UploadOutcome::Done => UploadState::Done,
+                    UploadOutcome::Failed(e) => UploadState::Failed { error: e },
+                },
             });
         }
         std::future::pending::<()>().await
@@ -888,6 +938,9 @@ pub(super) async fn run(
                     files_in.set_paused(on);
                     if on {
                         remote.lock().unwrap().take();
+                        if panel.lock().unwrap().take().is_some() {
+                            let _ = out.event(SessionEvent::FilePanelClosed);
+                        }
                         camera.request(0);
                     }
                     let _ = out.event(SessionEvent::ViewOnly { on, locked });
@@ -909,26 +962,45 @@ pub(super) async fn run(
                 }
                 HostMsg::Files(Some(m)) => {
                     if let Some(offer) = files_in.handle(m) {
-                        *remote.lock().unwrap() = Some(offer.clone());
-                        match &clip_in {
-                            Some((clip, enabled)) => {
-                                if enabled.load(Ordering::Relaxed) {
-                                    clip.lock().unwrap().apply_files(offer);
-                                } else {
-                                    // 不同步剪贴板：不放进本机剪贴板，但别让被控端一直等
+                        if offer.panel() {
+                            // 文件面板的根：不进本机剪贴板、不占 remote 句柄，界面从 panel 句柄浏览
+                            *panel.lock().unwrap() = Some(offer.clone());
+                            offer.ready();
+                            let _ = out.event(SessionEvent::FilePanel {
+                                clip: offer.clip(),
+                                items: offer.items().to_vec(),
+                            });
+                        } else {
+                            *remote.lock().unwrap() = Some(offer.clone());
+                            match &clip_in {
+                                Some((clip, enabled)) => {
+                                    if enabled.load(Ordering::Relaxed) {
+                                        clip.lock().unwrap().apply_files(offer);
+                                    } else {
+                                        // 不同步剪贴板：不放进本机剪贴板，但别让被控端一直等
+                                        offer.ready();
+                                    }
+                                }
+                                None => {
+                                    let _ = out.event(SessionEvent::ClipboardFiles {
+                                        clip: offer.clip(),
+                                        items: offer.items().to_vec(),
+                                    });
                                     offer.ready();
                                 }
-                            }
-                            None => {
-                                let _ = out.event(SessionEvent::ClipboardFiles {
-                                    clip: offer.clip(),
-                                    items: offer.items().to_vec(),
-                                });
-                                offer.ready();
                             }
                         }
                     }
                 }
+                // 文件面板：开好了 / 开不了（根公告随后经 HostMsg::Files 来）
+                HostMsg::FilePanel(Some(FilePanelEvent::Opened)) => {
+                    let _ = out.event(SessionEvent::FilePanelOpened);
+                }
+                HostMsg::FilePanel(Some(FilePanelEvent::Refused { error })) => {
+                    let _ = out.event(SessionEvent::FilePanelFailed { error });
+                }
+                // 对方版本新增的文件面板消息：跳过
+                HostMsg::FilePanel(None) => {}
                 // 对方版本新增的文件消息：跳过
                 HostMsg::Files(None) => {}
                 // 只有独立的设备操作会话才接收结果，普通会话不处理。
@@ -1246,6 +1318,7 @@ pub(super) async fn run(
         () = mic => Ok(()),
         () = camera_writer => Ok(()),
         () = notices => Ok(()),
+        () = uploads => Ok(()),
         () = pads => Ok(()),
         r = writer => r.and(Err(Problem::SessionEnded.into())),
         r = bulk_writer => r.and(Err(Problem::SessionEnded.into())),

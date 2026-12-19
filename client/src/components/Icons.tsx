@@ -355,8 +355,110 @@ export const IconKey = (p: P) =>
   );
 /** 返回 */
 export const IconArrowLeft = (p: P) => base(p, <path d="M19 12H5M11 6l-6 6 6 6" />);
+export const IconArrowUp = (p: P) => base(p, <path d="M12 19V5M5 12l7-7 7 7" />);
+export const IconArrowDown = (p: P) => base(p, <path d="M12 5v14M5 12l7 7 7-7" />);
 /** 更新 */
 export const IconDownload = (p: P) => base(p, <path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14" />);
+/** 文件夹（文件面板） */
+export const IconFolder = (p: P) =>
+  base(p, <path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />);
+/** 新建文件夹 */
+export const IconFolderPlus = (p: P) =>
+  base(p, <>
+    <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+    <path d="M12 10v6M9 13h6" />
+  </>);
+
+/** 文件面板里文件项的类型图标（着色描边，配色跟文件传输 demo 一致） */
+export type FileKind =
+  | "folder"
+  | "doc"
+  | "pdf"
+  | "img"
+  | "video"
+  | "zip"
+  | "code"
+  | "sheet"
+  | "ppt"
+  | "exe"
+  | "audio"
+  | "other";
+
+const KIND_COLOR: Record<FileKind, string> = {
+  folder: "#eab308",
+  doc: "#2563eb",
+  pdf: "#dc2626",
+  img: "#16a34a",
+  video: "#7c3aed",
+  zip: "#d97706",
+  code: "#0891b2",
+  sheet: "#15803d",
+  ppt: "#ea580c",
+  exe: "#475569",
+  audio: "#db2777",
+  other: "#9ca3af",
+};
+
+/** 按扩展名定类型；没扩展名、不认识的是 other */
+export function fileKind(name: string): FileKind {
+  const i = name.lastIndexOf(".");
+  if (i > 0) {
+    const kind = EXT_KIND[name.slice(i + 1).toLowerCase()];
+    if (kind) return kind;
+  }
+  return "other";
+}
+
+const EXT_KIND: Record<string, FileKind> = {
+  doc: "doc", docx: "doc", odt: "doc", rtf: "doc",
+  pdf: "pdf",
+  png: "img", jpg: "img", jpeg: "img", gif: "img", bmp: "img", svg: "img", webp: "img", ico: "img", avif: "img",
+  mp4: "video", mkv: "video", avi: "video", mov: "video", wmv: "video", flv: "video", webm: "video", m4v: "video", mpg: "video", mpeg: "video",
+  zip: "zip", rar: "zip", "7z": "zip", tar: "zip", gz: "zip", bz2: "zip", xz: "zip", tgz: "zip",
+  js: "code", jsx: "code", ts: "code", tsx: "code", py: "code", rs: "code", go: "code", java: "code",
+  c: "code", cpp: "code", h: "code", hpp: "code", cs: "code", rb: "code", php: "code", sh: "code",
+  bash: "code", zsh: "code", ps1: "code", yaml: "code", yml: "code", json: "code", xml: "code",
+  html: "code", css: "code", scss: "code", vue: "code", swift: "code", kt: "code", sql: "code",
+  md: "code", toml: "code", ini: "code", conf: "code",
+  xls: "sheet", xlsx: "sheet", csv: "sheet", ods: "sheet",
+  ppt: "ppt", pptx: "ppt", odp: "ppt",
+  exe: "exe", msi: "exe", bat: "exe", cmd: "exe", com: "exe",
+  mp3: "audio", wav: "audio", flac: "audio", ogg: "audio", m4a: "audio", aac: "audio", wma: "audio", opus: "audio",
+};
+
+/** 类型图标（颜色随类型；文件夹由调用方按目录属性定） */
+export const IconFileKind = ({ kind, ...p }: P & { kind: FileKind }) =>
+  base({ ...p, stroke: KIND_COLOR[kind], strokeWidth: 2 }, kindPaths(kind));
+
+function kindPaths(kind: FileKind) {
+  switch (kind) {
+    case "folder":
+      return <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />;
+    case "doc":
+      return <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /><path d="M8 13h8M8 17h5" /></>;
+    case "pdf":
+    case "other":
+      return <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></>;
+    case "img":
+      return <><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="9" cy="9" r="2" /><path d="m21 15-3.5-3.5L6 23" /></>;
+    case "video":
+      return <><rect x="2" y="4" width="20" height="16" rx="2" /><path d="m10 9 5 3-5 3z" /></>;
+    case "zip":
+      return <path d="M21 8v13H3V8M1 3h22v5H1zM10 12h4M10 16h4" />;
+    case "code":
+      return <path d="m16 18 6-6-6-6M8 6l-6 6 6 6" />;
+    case "sheet":
+      return <><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M3 9h18M3 15h18M9 3v18M15 3v18" /></>;
+    case "ppt":
+      return <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></>;
+    case "exe":
+      return <><rect x="4" y="4" width="16" height="16" rx="2" /><path d="M9 12h6M12 9v6" /></>;
+    case "audio":
+      return <><path d="M9 18V5l12-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="18" cy="16" r="3" /></>;
+  }
+}
+/** 上传（把本机文件传到被控端） */
+export const IconUpload = (p: P) => base(p, <path d="M12 20V9M7 13.5l5-5 5 5M5 4.5h14" />);
 /** 退出 */
 export const IconLogOut = (p: P) =>
   base(p, <path d="M14 4.5h3.5A1.5 1.5 0 0 1 19 6v12a1.5 1.5 0 0 1-1.5 1.5H14M10 16.5L5.5 12 10 7.5M5.5 12H15" />);
