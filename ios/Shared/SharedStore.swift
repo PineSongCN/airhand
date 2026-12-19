@@ -61,6 +61,7 @@ enum SharedStore {
 /// 设置（App 和扩展都读；只有 App 写）
 struct AppSettings: Codable, Equatable {
     var server: String = BuildDefaults.server
+    var route: RoutePolicy = .auto
     var fingerprint: String = BuildDefaults.fingerprint
     /// 第一次连上服务器时记下的证书指纹（指纹留空时）
     var trustServer: String? = nil
@@ -71,10 +72,12 @@ struct AppSettings: Codable, Equatable {
     var codec: String = ""
     /// auto / trackpad / touch
     var touchMode: String = "auto"
+    var followPhoneOrientation: Bool = false
     var audio: Bool = true
     var avSync: Bool = false
     var navKeys: Bool = true
     var localCursor: Bool = true
+    var doubleTapKeyboard: Bool = false
     var tipsShown: Bool = false
     /// 更新通道：stable（默认）/ prerelease（见 Updater.swift 的 UpdateChannel）
     var updateChannel: String = "stable"
@@ -82,8 +85,10 @@ struct AppSettings: Codable, Equatable {
     var checkUpdates: Bool = true
     /// 远程终端的字号（终端页面的 CSS 像素，8...28）：双指缩放、菜单里改，所有终端共用
     var terminalFont: Int = 13
-    /// 首页输满控制码时开终端而不是远程画面：跟着最近一次点的是“终端”还是“连接”
+    /// 仅用于首页输入、粘贴控制码的连接偏好。保留旧版的三个 JSON 字段。
     var preferTerminal: Bool = false
+    var preferViewOnly: Bool = false
+    var preferExtension: Bool = false
 
     init() {}
 
@@ -92,6 +97,7 @@ struct AppSettings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings()
         server = (try? c.decode(String.self, forKey: .server)) ?? d.server
+        route = (try? c.decode(RoutePolicy.self, forKey: .route)) ?? d.route
         fingerprint = (try? c.decode(String.self, forKey: .fingerprint)) ?? d.fingerprint
         trustServer = try? c.decode(String.self, forKey: .trustServer)
         trustFp = try? c.decode(String.self, forKey: .trustFp)
@@ -99,15 +105,19 @@ struct AppSettings: Codable, Equatable {
         preset = (try? c.decode(String.self, forKey: .preset)) ?? d.preset
         codec = (try? c.decode(String.self, forKey: .codec)) ?? d.codec
         touchMode = (try? c.decode(String.self, forKey: .touchMode)) ?? d.touchMode
+        followPhoneOrientation = (try? c.decode(Bool.self, forKey: .followPhoneOrientation)) ?? d.followPhoneOrientation
         audio = (try? c.decode(Bool.self, forKey: .audio)) ?? d.audio
         avSync = (try? c.decode(Bool.self, forKey: .avSync)) ?? d.avSync
         navKeys = (try? c.decode(Bool.self, forKey: .navKeys)) ?? d.navKeys
         localCursor = (try? c.decode(Bool.self, forKey: .localCursor)) ?? d.localCursor
+        doubleTapKeyboard = (try? c.decode(Bool.self, forKey: .doubleTapKeyboard)) ?? d.doubleTapKeyboard
         tipsShown = (try? c.decode(Bool.self, forKey: .tipsShown)) ?? d.tipsShown
         updateChannel = (try? c.decode(String.self, forKey: .updateChannel)).flatMap { ["stable", "prerelease"].contains($0) ? $0 : nil } ?? d.updateChannel
         checkUpdates = (try? c.decode(Bool.self, forKey: .checkUpdates)) ?? d.checkUpdates
         terminalFont = (try? c.decode(Int.self, forKey: .terminalFont)).flatMap { (8...28).contains($0) ? $0 : nil } ?? d.terminalFont
         preferTerminal = (try? c.decode(Bool.self, forKey: .preferTerminal)) ?? d.preferTerminal
+        preferViewOnly = (try? c.decode(Bool.self, forKey: .preferViewOnly)) ?? d.preferViewOnly
+        preferExtension = (try? c.decode(Bool.self, forKey: .preferExtension)) ?? d.preferExtension
     }
 
     static func load() -> AppSettings { SharedStore.read(SharedStore.settingsFile, as: AppSettings.self) ?? AppSettings() }

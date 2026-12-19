@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="252" height="158" viewBox="0 0 252 158" fill="none">
+  <defs>
+    <linearGradient id="glass" x2=".92" y2="1">
+      <stop stop-color="#effbff"/><stop offset=".07" stop-color="#9bccfa" stop-opacity=".6"/>
+      <stop offset=".28" stop-color="#1c5994" stop-opacity=".5"/><stop offset=".64" stop-color="#2d699f" stop-opacity=".3"/>
+      <stop offset=".94" stop-color="#81c8f4" stop-opacity=".72"/><stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1=".07" x2=".81" y2="1">
+      <stop stop-color="#fff"/><stop offset=".26" stop-color="#b8eaff" stop-opacity=".6"/>
+      <stop offset=".48" stop-color="#9fd5ff" stop-opacity=".25"/><stop offset=".81" stop-color="#cff7ff" stop-opacity=".72"/>
+      <stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <linearGradient id="panel" x1=".28" y1="0" x2=".68" y2="1">
+      <stop stop-color="#0b223d" stop-opacity=".9"/><stop offset="1" stop-color="#154374" stop-opacity=".7"/>
+    </linearGradient>
+    <linearGradient id="wave" x1=".54" y1=".34" x2=".71" y2=".77">
+      <stop stop-color="#478bd0" stop-opacity=".13"/><stop offset=".38" stop-color="#76dfff" stop-opacity=".78"/>
+      <stop offset=".41" stop-color="#49b4ff" stop-opacity=".32"/><stop offset="1" stop-color="#287dd3" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="foot" x2="0" y2="1">
+      <stop stop-color="#e4faff"/><stop offset=".2" stop-color="#95cbff"/><stop offset=".75" stop-color="#356296"/>
+      <stop offset="1" stop-color="#b0ddff"/>
+    </linearGradient>
+    <radialGradient id="flare"><stop stop-color="#80d8ff" stop-opacity=".85"/><stop offset="1" stop-color="#2799ff" stop-opacity="0"/></radialGradient>
+    <clipPath id="display"><rect x="44" y="30" width="146" height="92" rx="8"/></clipPath>
+    <clipPath id="phone"><rect x="171" y="60" width="46" height="78" rx="9"/></clipPath>
+  </defs>
+  <g stroke="#97d8ff" stroke-width="1.3" stroke-linecap="round">
+    <path d="M24 102C-15 29 84-4 174 14C217 22 243 50 232 83" stroke-dasharray="2 6" opacity=".72"/>
+    <circle cx="210" cy="28" r="3" fill="#a8ebff"/><circle cx="22" cy="62" r="2.5" fill="#66b1f8"/>
+  </g>
+  <ellipse cx="208" cy="28" rx="15" ry="15" fill="url(#flare)"/>
+  <ellipse cx="127" cy="134" rx="120" ry="13" fill="url(#flare)" opacity=".6"/>
+  <rect x="38" y="24" width="158" height="106" rx="13" fill="url(#glass)" stroke="url(#rim)" stroke-width="1.5"/>
+  <g clip-path="url(#display)">
+    <rect x="44" y="30" width="146" height="92" fill="url(#panel)"/>
+    <path d="M25 116C90 54 148 102 201 46V136H25Z" fill="url(#wave)" stroke="#72cdff" stroke-opacity=".72"/>
+    <path d="M24 143C99 137 131 36 202 60V144H24Z" fill="url(#wave)" stroke="#92e1ff"/>
+    <path d="M41 72L150 24H41Z" fill="#e0f5ff" opacity=".05"/>
+  </g>
+  <rect x="44" y="30" width="146" height="92" rx="8" stroke="url(#rim)"/>
+  <path d="M21 126H211L206 131Q202 135 195 135H39Q29 135 21 126Z" fill="url(#foot)" stroke="url(#rim)"/>
+  <path d="M98 126H136L133 129H101Z" fill="#205682" opacity=".6"/>
+  <rect x="166" y="55" width="56" height="88" rx="14" fill="url(#glass)" stroke="url(#rim)" stroke-width="1.6"/>
+  <g clip-path="url(#phone)">
+    <rect x="171" y="60" width="46" height="78" fill="#0a253f"/>
+    <path d="M146 142C175 107 204 109 232 65V157H146Z" fill="url(#wave)" stroke="#6bb8ff"/>
+    <path d="M165 148Q188 95 232 94V145Z" fill="url(#wave)" stroke="#82d5ff"/>
+  </g>
+  <rect x="171" y="60" width="46" height="78" rx="9" stroke="url(#rim)"/>
+  <path d="M189 65H199M187 134H201" stroke="#d1ebff" stroke-linecap="round" stroke-width="2"/>
+  <g stroke="#e0faff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M103 64A12 12 0 0 1 115 52M96 64A19 19 0 0 1 115 45" opacity=".9"/>
+    <path d="M115 65V92L122 85L127 95L132 93L127 82H137Z" fill="#abecff"/>
+  </g>
+</svg>

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use airhand_proto::datagram;
 use airhand_proto::framing;
-use airhand_proto::handshake::{Confirm, PublicKey};
+use airhand_proto::handshake::{Confirm, PublicKey, SessionMode};
 use airhand_proto::session::{
     ControllerDatagram, ControllerMsg, DirectOffer, HostDatagram, InputEvent, MAX_CLIPBOARD_TEXT,
     QualitySettings, StreamView,
@@ -27,7 +27,7 @@ use airhand_proto::session::{
 use airhand_proto::{MAX_STREAMS, SessionLane};
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use super::Incoming;
@@ -45,6 +45,7 @@ use crate::secure::{self, Admission, Gate, Opener, ResponderParams, STEP_TIMEOUT
 use crate::tasks::OwnedTask;
 use crate::transport::{next_msg, open_datagram};
 use airhand_proto::files::FileMsg;
+use airhand_proto::handshake::RoutePolicy;
 use airhand_proto::session::HostMsg;
 
 /// 被控端一个会话的链路。
@@ -80,6 +81,7 @@ pub struct HostStreams {
 /// 控制端的请求，交给会话的主循环（Ping、确认已经在读任务里处理掉了，见模块说明）。
 /// 控制和大块消息使用独立信箱，批量剪贴板不能占满输入的接收位置。
 pub struct ControllerReceiver {
+    camera: watch::Receiver<Option<crate::camera::Frame>>,
     control: mpsc::Receiver<Request>,
     bulk: mpsc::Receiver<Request>,
     bulk_open: bool,
@@ -95,6 +97,7 @@ impl ControllerReceiver {
         express: Express,
     ) -> Self {
         Self {
+            camera: express.camera.subscribe(),
             control,
             bulk,
             bulk_open: true,
@@ -111,6 +114,11 @@ impl ControllerReceiver {
                 m = self.bulk.recv(), if self.bulk_open => match m {
                     Some(m) => return Some(m),
                     None => self.bulk_open = false,
+                },
+                Ok(()) = self.camera.changed() => {
+                    if let Some((generation, jpeg)) = self.camera.borrow_and_update().clone() {
+                        return Some(Request::CameraFrame { generation, jpeg });
+                    }
                 }
             }
         }
@@ -127,9 +135,9 @@ impl ControllerReceiver {
         let _ = self.express.acks.set(acks);
     }
 
-    /// 控制端麦克风的声音从现在起交给 `mic`（只能设一次）。之前收到的丢掉
-    pub fn set_mic(&self, mic: Arc<dyn MicSink>) {
-        let _ = self.express.mic.set(mic);
+    /// 仅在允许控制时转交麦克风数据报。
+    pub fn set_mic(&self, mic: Option<Arc<dyn MicSink>>) {
+        *self.express.mic.lock().unwrap() = mic;
     }
 
     /// 多久没收到控制端的任何消息了（包括读任务自己处理掉的 Ping、确认）
@@ -151,7 +159,8 @@ impl ControllerReceiver {
 pub(crate) struct Express {
     pong: Arc<dyn Fn(u64) + Send + Sync>,
     acks: Arc<OnceLock<Arc<dyn Acks>>>,
-    mic: Arc<OnceLock<Arc<dyn MicSink>>>,
+    mic: Arc<Mutex<Option<Arc<dyn MicSink>>>>,
+    camera: watch::Sender<Option<crate::camera::Frame>>,
     /// 上次收到控制端消息的时刻（tokio 的时钟：测试里可以拨）
     heard: Arc<Mutex<tokio::time::Instant>>,
     /// 每一路在途的帧流
@@ -165,6 +174,7 @@ impl Express {
             pong: Arc::new(pong),
             acks: Arc::default(),
             mic: Arc::default(),
+            camera: watch::Sender::new(None),
             heard: Arc::new(Mutex::new(tokio::time::Instant::now())),
             frames: Vec::new(),
         }
@@ -178,7 +188,7 @@ impl Express {
 
     /// 控制端麦克风的一个声音包（还没有人收时丢掉）
     pub(crate) fn mic(&self, packet: Vec<u8>) {
-        if let Some(m) = self.mic.get() {
+        if let Some(m) = self.mic.lock().unwrap().as_ref() {
             m.packet(packet);
         }
     }
@@ -267,6 +277,11 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             Request::Keyframe(Some((stream, after)))
         }
         ControllerMsg::SelectDisplay { index } => Request::View(vec![StreamView::display(index)]),
+        ControllerMsg::Application { id, size: None } => Request::Application(id),
+        ControllerMsg::Application {
+            id,
+            size: Some(size),
+        } => Request::ResizeApplication { id: id?, size },
         ControllerMsg::View { mut streams } => {
             // 太长的不要（平台再按自己有几个显示器、能发几路去掉不要的，见 resolve_view）
             streams.truncate(MAX_STREAMS as usize);
@@ -277,18 +292,26 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             return None;
         }
         ControllerMsg::Clipboard { text } => Request::Clipboard(text),
-        ControllerMsg::ClipboardImage { png }
-            if png.len() > airhand_proto::session::MAX_CLIPBOARD_IMAGE =>
-        {
-            warn!(len = png.len(), "ignoring an oversized clipboard image");
-            return None;
-        }
-        ControllerMsg::ClipboardImage { png } => Request::ClipboardImage(png),
         ControllerMsg::Audio { enabled } => Request::Audio(enabled),
+        ControllerMsg::HostMute { on } => Request::HostMute(on),
+        ControllerMsg::Annotate { generation, action } => {
+            if generation == 0 || !action.valid() {
+                return None;
+            }
+            Request::Annotate { generation, action }
+        }
+        ControllerMsg::ViewOnly { on } => Request::ViewOnly(on),
         ControllerMsg::Mic { enabled } => Request::Mic(enabled),
+        ControllerMsg::Camera { generation } => Request::Camera(generation),
         ControllerMsg::Privacy { on } => Request::Privacy(on),
-        ControllerMsg::AddVirtualDisplay => Request::AddVirtualDisplay,
-        ControllerMsg::RemoveVirtualDisplay { index } => Request::RemoveVirtualDisplay(index),
+        ControllerMsg::Extend { on } => Request::Extend(on),
+        ControllerMsg::OrientExtension { landscape } => Request::OrientExtension(landscape),
+        ControllerMsg::VirtualDisplay(settings) => {
+            if !settings.valid() {
+                return None;
+            }
+            Request::VirtualDisplay(settings)
+        }
         ControllerMsg::Terminal(Some(t)) => Request::Terminal(t),
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）；对方版本新增的终端消息跳过
         ControllerMsg::Direct(_) | ControllerMsg::Files(_) | ControllerMsg::Terminal(None) => {
@@ -346,8 +369,7 @@ pub struct Admitted {
     pub view: Vec<StreamView>,
     /// 开始时要不要防窥模式（见 `airhand_proto::session` 的"防窥模式"）
     pub privacy: bool,
-    /// 终端会话（见 `airhand_proto::terminal`）：不要画面和声音，只开终端。被控端不提供终端时握手里就拒绝了
-    pub terminal: bool,
+    pub mode: SessionMode,
 }
 
 impl HostStreams {
@@ -390,7 +412,7 @@ impl HostStreams {
                 .take(MAX_STREAMS as usize)
                 .collect(),
             privacy: r.intro.privacy,
-            terminal: r.intro.terminal,
+            mode: r.intro.mode,
         };
         info!(
             session_id,
@@ -404,12 +426,16 @@ impl HostStreams {
         let frames: Vec<Arc<FrameStreams>> =
             (0..secured.video.len()).map(|_| Arc::default()).collect();
         let (out, ctl_rx, bulk_rx) = queue::channel();
-        let (video_tx, video): (Vec<_>, Vec<_>) = std::mem::take(&mut secured.video)
+        let (sealers, mut openers): (Vec<_>, Vec<_>) = std::mem::take(&mut secured.video)
+            .into_iter()
+            .map(|k| (k.sealer, k.opener))
+            .unzip();
+        let (video_tx, video): (Vec<_>, Vec<_>) = sealers
             .into_iter()
             .zip(&frames)
-            .map(|(keys, streams)| {
+            .map(|(sealer, streams)| {
                 let (tx, rx) = mpsc::channel(video_queue);
-                (tx, (streams.clone(), rx, keys.sealer))
+                (tx, (streams.clone(), rx, sealer))
             })
             .unzip();
         let (audio_tx, audio_rx) = mpsc::channel(audio_queue);
@@ -442,34 +468,55 @@ impl HostStreams {
         let (answers_tx, answers) = mpsc::channel(4);
         let (echoes_tx, echoes) = mpsc::channel(ECHO_QUEUE);
         let started = Arc::new(Notify::new());
-        let (files, files_task) = Files::start(
-            session_id,
-            paths.clone(),
-            secured.files,
-            inc.file_limit,
-            HostPeer(Mutex::new(Some(out.clone()))),
-            inbox.files,
+        // 文件消息在读任务里直接处理，不经过平台请求的过滤。仅观看从读任务启动前就暂停。
+        let action_only = matches!(admitted.mode, SessionMode::DeviceAction(_));
+        let (files, files_task) = (!action_only)
+            .then(|| {
+                Files::start(
+                    session_id,
+                    paths.clone(),
+                    secured.files,
+                    inc.file_limit,
+                    HostPeer(Mutex::new(Some(out.clone()))),
+                    inbox.files,
+                )
+            })
+            .unzip();
+        if let Some(files) = &files {
+            files.set_paused(admitted.mode == SessionMode::ViewOnly);
+        }
+        let policy = r.intro.route.unwrap_or_default();
+        // 仅中转从源头跳过候选收集和交换，不只是禁止切换媒体。
+        let direct = inc
+            .direct
+            .as_ref()
+            .filter(|_| !action_only && policy != RoutePolicy::RelayOnly)
+            .map(|link| {
+                OwnedTask(tokio::spawn(direct::host::run(direct::host::Session {
+                    policy,
+                    link: link.clone(),
+                    session_id,
+                    paths,
+                    datagrams,
+                    echoes,
+                    feed: inbox.feed.clone(),
+                    out: out.clone(),
+                    answers,
+                    acks: express.acks.clone(),
+                    keyframe: control_tx.downgrade(),
+                    started: started.clone(),
+                })))
+            });
+        let camera = crate::camera::receive(
+            inbox.video.remove(0),
+            openers.remove(0),
+            express.camera.clone(),
         );
-        let direct = inc.direct.as_ref().map(|link| {
-            OwnedTask(tokio::spawn(direct::host::run(direct::host::Session {
-                link: link.clone(),
-                session_id,
-                paths,
-                datagrams,
-                echoes,
-                feed: inbox.feed.clone(),
-                out: out.clone(),
-                answers,
-                acks: express.acks.clone(),
-                keyframe: control_tx.downgrade(),
-                started: started.clone(),
-            })))
-        });
-        let reader = OwnedTask(tokio::spawn(read_all(Readers {
+        let readers = Readers {
             session_id,
             control,
             bulk,
-            files: Some(files.clone()),
+            files: files.clone(),
             datagrams: (inbox.datagrams, secured.datagrams.opener),
             mic: (inbox.audio, secured.audio.opener),
             express,
@@ -478,7 +525,13 @@ impl HostStreams {
             bulk_tx,
             answers: answers_tx,
             echoes: echoes_tx,
-        })));
+        };
+        let reader = OwnedTask(tokio::spawn(async move {
+            tokio::select! {
+                r = read_all(readers) => r,
+                () = camera => Ok(()),
+            }
+        }));
         Ok((
             Self {
                 out,
@@ -488,8 +541,8 @@ impl HostStreams {
                 writer: Writer(writer),
                 reader,
                 direct,
-                files: Some(files),
-                _files_task: Some(files_task),
+                files,
+                _files_task: files_task,
                 started,
                 _registration: registration,
             },
@@ -645,7 +698,7 @@ async fn read_all(r: Readers) -> Result<()> {
                     .and_then(|(files, f)| files.handle(f))
                     .map(Request::ClipboardFiles),
             ),
-            ControllerMsg::Clipboard { .. } | ControllerMsg::ClipboardImage { .. } => {
+            ControllerMsg::Clipboard { .. } => {
                 if let Some(f) = &files {
                     f.remote_cleared();
                 }
@@ -658,6 +711,9 @@ async fn read_all(r: Readers) -> Result<()> {
     let bulk = async {
         while let Some(m) = next_msg::<ControllerMsg>(&mut bulk, SessionLane::Bulk).await? {
             express.heard();
+            if files.as_ref().is_some_and(Files::paused) {
+                continue;
+            }
             let r = match files_msg(&m) {
                 Some(r) => r,
                 None => request(m),
@@ -797,6 +853,21 @@ mod tests {
             request(ControllerMsg::SelectDisplay { index: 3 }),
             Some(Request::View(vec![StreamView::display(3)]))
         );
+        let size = [1200, 900];
+        assert_eq!(
+            request(ControllerMsg::Application {
+                id: Some(3),
+                size: Some(size)
+            }),
+            Some(Request::ResizeApplication { id: 3, size })
+        );
+        assert_eq!(
+            request(ControllerMsg::Application {
+                id: None,
+                size: Some(size)
+            }),
+            None
+        );
         let many: Vec<_> = (0..9).map(StreamView::display).collect();
         assert_eq!(
             request(ControllerMsg::View {
@@ -813,12 +884,33 @@ mod tests {
             Some(Request::Privacy(false))
         );
         assert_eq!(
-            request(ControllerMsg::AddVirtualDisplay),
-            Some(Request::AddVirtualDisplay)
+            request(ControllerMsg::HostMute { on: true }),
+            Some(Request::HostMute(true))
         );
         assert_eq!(
-            request(ControllerMsg::RemoveVirtualDisplay { index: 2 }),
-            Some(Request::RemoveVirtualDisplay(2))
+            request(ControllerMsg::Extend { on: true }),
+            Some(Request::Extend(true))
+        );
+        assert_eq!(
+            request(ControllerMsg::OrientExtension { landscape: false }),
+            Some(Request::OrientExtension(false))
+        );
+        let settings = airhand_proto::session::VirtualDisplaySettings {
+            scale: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            request(ControllerMsg::VirtualDisplay(settings)),
+            Some(Request::VirtualDisplay(settings))
+        );
+        assert_eq!(
+            request(ControllerMsg::VirtualDisplay(
+                airhand_proto::session::VirtualDisplaySettings {
+                    scale: 99,
+                    ..settings
+                }
+            )),
+            None
         );
         let wild = QualitySettings {
             fps: 0,
@@ -1068,7 +1160,7 @@ mod tests {
             oneshot::channel().1,
             express.clone(),
         );
-        receiver.set_mic(Arc::new(Sink(got.clone())));
+        receiver.set_mic(Some(Arc::new(Sink(got.clone()))));
         // 第 3 个数据报丢了；一个伪造的、一个重放的
         let (d2, _d3, d4) = (sealed(2), sealed(3), sealed(4));
         for d in [d2, Bytes::from(vec![0u8; 60]), d4.clone(), d4] {

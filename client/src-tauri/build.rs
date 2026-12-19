@@ -25,6 +25,9 @@ fn main() {
     let mic = "src/host/mic";
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
+            let output = "src/host/audio/output.c";
+            println!("cargo:rerun-if-changed={output}");
+            cc::Build::new().file(output).compile("airhand_output");
             println!("cargo:rerun-if-changed={mic}/pcm.h");
             println!("cargo:rerun-if-changed={mic}/tap.m");
             cc::Build::new()
@@ -44,20 +47,37 @@ fn main() {
                 .compile("airhand_vd");
             // 防窥模式盖在本机显示器上的黑窗口（见 src/host/virtual_display/curtain.rs）
             let curtain = "src/host/virtual_display/curtain.m";
+            let annotation = "src/host/annotation/macos.m";
             println!("cargo:rerun-if-changed={curtain}");
+            println!("cargo:rerun-if-changed={annotation}");
             cc::Build::new()
                 .std("gnu11")
                 .flag("-fobjc-arc")
                 .flag("-fblocks")
                 .file(curtain)
+                .file(annotation)
                 .compile("airhand_curtain");
+            let video = "src/metal/player.m";
+            println!("cargo:rerun-if-changed={video}");
+            cc::Build::new()
+                .std("gnu11")
+                .flag("-fobjc-arc")
+                .flag("-fblocks")
+                .file(video)
+                .compile("airhand_metal");
             awdl_helper();
             for framework in [
                 "AppKit",
                 "AVFAudio",
                 "CoreAudio",
                 "CoreGraphics",
+                "CoreMedia",
+                "CoreVideo",
                 "Foundation",
+                "Metal",
+                "MetalPerformanceShaders",
+                "QuartzCore",
+                "VideoToolbox",
             ] {
                 println!("cargo:rustc-link-lib=framework={framework}");
             }

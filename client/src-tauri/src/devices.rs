@@ -9,15 +9,16 @@
 //! last_used = 2026-11-08T10:20:30Z
 //! quality = { fps = 30, bitrate_kbps = 4000, max_short = 1080, adaptive = true, codec = "h264" }
 //! mouse = "game"
+//! auto_privacy = true
+//! auto_host_mute = true
+//! view_style = { mode = "native", percent = 150 }
+//! virtual_display = { width = 2560, height = 1440, follow = false, scale = 125 }
 //! resume = "q83vEjRWeJCrze8SNFZ4kA=="
 //! host_key = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 //! ```
 //!
 //! `mouse` 是上次用的鼠标模式（控制台的"桌面" / "游戏"，没有就是"自动"）。
-//! `modifier_map` 是按这台电脑记住的修饰键映射：本机的修饰键（`ctrl` / `alt` / `meta` / `shift`）→
-//! 发给对方的修饰键，没列出的原样发送（见控制台的 `lib/modifier-map.ts`）。旧版本只有一个
-//! `swap_ctrl_command = true`（操作 Mac 时互换 Ctrl 和 Command）：读到它时换成 `{ ctrl = "meta", meta = "ctrl" }`，
-//! 而写的时候两种都写，退回到旧版本也还能用。
+//! `swap_ctrl_command = true`：操作这台 Mac 时互换 Ctrl 和 Command；默认关闭。
 //!
 //! `host_key` 是那台电脑的端到端加密公钥（第一次连上时记下，见 `airhand_link::controller` 的"端到端加密"）：
 //! 之后只认它，对不上就警告。是公钥，不用加密。
@@ -29,13 +30,12 @@
 //!
 //! 手动添加时 `code` 写 6 位数字在所有平台上都可以。
 
-use airhand_proto::session::{Codec, QualitySettings};
+use airhand_proto::session::{Codec, QualitySettings, VirtualDisplaySettings};
 use airhand_proto::signal::ResumeToken;
 use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use toml_edit::{Datetime, InlineTable, Item, Table, Value};
 use tracing::warn;
 
@@ -52,6 +52,9 @@ const MAX_CODE: usize = 1024;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Device {
+    /// 控制码、重连凭证和主机公钥只属于这个中转服务器。旧记录属于主服务器。
+    #[serde(default)]
+    pub server: String,
     pub code: String,
     /// 用户起的名字（为空时显示对方的设备名）
     #[serde(default)]
@@ -76,44 +79,42 @@ pub struct Device {
     /// 上次用的鼠标模式："desktop" / "game"，`None` 是自动（不认识的也当自动，见 [`mouse_mode`]）
     #[serde(default)]
     pub mouse: Option<String>,
-    /// 修饰键映射：本机的修饰键 → 发给对方的（没写的就是原样发送）
     #[serde(default)]
-    pub modifier_map: BTreeMap<String, String>,
-    /// 上次的用户意图：防窥模式开不开（`None`：没记过，用默认关）。只记用户手动点的，
-    /// 不记对端上报的状态（对方开不了时不改下次的意图）
+    pub swap_ctrl_command: bool,
+    /// 新建远程桌面时请求防窥，不保存会话中临时切换的状态。
     #[serde(default)]
-    pub privacy: Option<bool>,
-    /// 上次的剪贴板同步开关（`None`：用默认开）
+    pub auto_privacy: bool,
+    /// 新建远程桌面时请求静音对方的默认输出，与本机播放无关。
     #[serde(default)]
-    pub clipboard: Option<bool>,
-    /// 上次连上时要不要同步本机已有的剪贴板内容（`None`：用默认不同步）
+    pub auto_host_mute: bool,
     #[serde(default)]
-    pub clipboard_at_start: Option<bool>,
-    /// 上次的声音开关（`None`：用默认开）
+    pub view_style: Option<ViewStyle>,
+    /// 普通桌面的虚拟屏请求。Windows 读回的实际值、扩展屏的握手尺寸都不保存在这里。
     #[serde(default)]
-    pub audio: Option<bool>,
-    /// 上次的麦克风开关（`None`：用默认关）
-    #[serde(default)]
-    pub mic: Option<bool>,
+    pub virtual_display: Option<VirtualDisplaySettings>,
 }
 
-/// 旧的"互换 Ctrl 和 ⌘ Command"
-fn swap_ctrl_command() -> BTreeMap<String, String> {
-    BTreeMap::from([
-        ("ctrl".to_string(), "meta".to_string()),
-        ("meta".to_string(), "ctrl".to_string()),
-    ])
+/// 本地显示方式，默认的适应窗口不写。固定倍率只接受显示方式菜单中的档位。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum ViewStyle {
+    LocalFit,
+    Native { percent: u16 },
 }
 
-fn is_modifier_kind(k: &str) -> bool {
-    matches!(k, "ctrl" | "alt" | "meta" | "shift")
+impl ViewStyle {
+    fn valid(&self) -> bool {
+        match self {
+            Self::LocalFit => true,
+            Self::Native { percent } => {
+                matches!(percent, 50 | 75 | 100 | 150 | 200 | 250 | 300 | 350 | 400)
+            }
+        }
+    }
 }
 
-/// 去掉不认识的、没变的，只留下真的映射
-fn clean_modifier_map(map: BTreeMap<String, String>) -> BTreeMap<String, String> {
-    map.into_iter()
-        .filter(|(from, to)| is_modifier_kind(from) && is_modifier_kind(to) && from != to)
-        .collect()
+fn custom_display(settings: &VirtualDisplaySettings) -> bool {
+    settings.valid() && *settings != VirtualDisplaySettings::default()
 }
 
 /// 认识的鼠标模式（自动是默认，不记）
@@ -139,7 +140,7 @@ pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
     list.retain(|d| valid_code(&d.code));
     list.sort_by_key(|d| std::cmp::Reverse(d.last_used));
     let mut seen = std::collections::HashSet::new();
-    list.retain(|d| seen.insert(d.code.clone()));
+    list.retain(|d| seen.insert((d.server.clone(), d.code.clone())));
     list.truncate(MAX);
     for d in &mut list {
         d.name = clip(&d.name);
@@ -147,7 +148,8 @@ pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
         d.alias = d.alias.as_deref().map(clip).filter(|a| !a.is_empty());
         d.host_key = d.host_key.as_deref().and_then(host_key);
         d.mouse = d.mouse.as_deref().and_then(mouse_mode).map(Into::into);
-        d.modifier_map = clean_modifier_map(std::mem::take(&mut d.modifier_map));
+        d.view_style = d.view_style.filter(ViewStyle::valid);
+        d.virtual_display = d.virtual_display.filter(custom_display);
     }
     list
 }
@@ -169,7 +171,13 @@ pub fn load() -> Vec<Device> {
         warn!("config.toml isn't valid TOML, can't read the saved devices");
         return Vec::new();
     };
-    let list = entries(&doc).into_iter().filter_map(open).collect();
+    let mut list: Vec<_> = entries(&doc).into_iter().filter_map(open).collect();
+    let primary = crate::config::configured_server(&doc);
+    for d in &mut list {
+        if d.server.is_empty() {
+            d.server = primary.to_owned();
+        }
+    }
     normalize(list)
 }
 
@@ -197,6 +205,10 @@ fn from_table(t: &Table) -> Option<Device> {
     }
     let alias = str_of("alias");
     Some(Device {
+        server: match t.get("server") {
+            Some(item) => item.as_str()?.trim().to_owned(),
+            None => String::new(),
+        },
         code,
         alias: (!alias.is_empty()).then_some(alias),
         name: str_of("name"),
@@ -217,35 +229,36 @@ fn from_table(t: &Table) -> Option<Device> {
             .and_then(Item::as_str)
             .and_then(mouse_mode)
             .map(Into::into),
-        modifier_map: modifier_map_from(t),
+        swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
+        auto_privacy: t.get("auto_privacy").and_then(Item::as_bool) == Some(true),
+        auto_host_mute: t.get("auto_host_mute").and_then(Item::as_bool) == Some(true),
+        view_style: t.get("view_style").and_then(view_style_from),
+        virtual_display: t.get("virtual_display").and_then(virtual_display_from),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
-        privacy: bool_of(t, "privacy"),
-        clipboard: bool_of(t, "clipboard"),
-        clipboard_at_start: bool_of(t, "clipboard_at_start"),
-        audio: bool_of(t, "audio"),
-        mic: bool_of(t, "mic"),
     })
 }
 
-/// 配置文件里的可选布尔：没有、不是布尔时当作没记过
-fn bool_of(t: &Table, key: &str) -> Option<bool> {
-    t.get(key).and_then(Item::as_bool)
+fn view_style_from(item: &Item) -> Option<ViewStyle> {
+    let t = item.as_table_like()?;
+    match t.get("mode")?.as_str()? {
+        "localFit" => Some(ViewStyle::LocalFit),
+        "native" => Some(ViewStyle::Native {
+            percent: u16::try_from(t.get("percent")?.as_integer()?).ok()?,
+        })
+        .filter(ViewStyle::valid),
+        _ => None,
+    }
 }
 
-/// 文件里的修饰键映射。新版本写 `modifier_map = { alt = "meta" }`；只有旧版本写的
-/// `swap_ctrl_command = true` 时，换成"互换 Ctrl 和 ⌘"
-fn modifier_map_from(t: &Table) -> BTreeMap<String, String> {
-    if let Some(it) = t.get("modifier_map").and_then(Item::as_table_like) {
-        return clean_modifier_map(
-            it.iter()
-                .filter_map(|(k, v)| Some((k.to_owned(), v.as_str()?.to_owned())))
-                .collect(),
-        );
-    }
-    if t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true) {
-        return swap_ctrl_command();
-    }
-    BTreeMap::new()
+fn virtual_display_from(item: &Item) -> Option<VirtualDisplaySettings> {
+    let t = item.as_table_like()?;
+    Some(VirtualDisplaySettings {
+        width: u32::try_from(t.get("width")?.as_integer()?).ok()?,
+        height: u32::try_from(t.get("height")?.as_integer()?).ok()?,
+        follow: t.get("follow")?.as_bool()?,
+        scale: u16::try_from(t.get("scale")?.as_integer()?).ok()?,
+    })
+    .filter(custom_display)
 }
 
 fn quality_from(item: &Item) -> Option<QualitySettings> {
@@ -263,6 +276,7 @@ fn quality_from(item: &Item) -> Option<QualitySettings> {
         codec,
         // 画不画光标跟着鼠标模式走（上面的 `mouse`），不算画质
         draw_cursor: false,
+        video_paused: false,
     })
 }
 
@@ -314,6 +328,12 @@ pub fn to_table(d: &Device) -> Option<Table> {
         return None;
     }
     let mut t = Table::new();
+    if !d.server.is_empty() {
+        if d.server.len() > 512 || d.server.chars().any(char::is_control) {
+            return None;
+        }
+        t["server"] = toml_edit::value(&d.server);
+    }
     t["code"] = toml_edit::value(code);
     t["name"] = toml_edit::value(clip(&d.name));
     if let Some(a) = d.alias.as_deref().map(clip).filter(|a| !a.is_empty()) {
@@ -337,35 +357,41 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(m) = d.mouse.as_deref().and_then(mouse_mode) {
         t["mouse"] = toml_edit::value(m);
     }
-    let map = clean_modifier_map(d.modifier_map.clone());
-    if !map.is_empty() {
+    if d.swap_ctrl_command {
+        t["swap_ctrl_command"] = toml_edit::value(true);
+    }
+    if d.auto_privacy {
+        t["auto_privacy"] = toml_edit::value(true);
+    }
+    if d.auto_host_mute {
+        t["auto_host_mute"] = toml_edit::value(true);
+    }
+    if let Some(style) = d.view_style.filter(ViewStyle::valid) {
         let mut it = InlineTable::new();
-        for (from, to) in &map {
-            it.insert(from, to.clone().into());
+        match style {
+            ViewStyle::LocalFit => {
+                it.insert("mode", "localFit".into());
+            }
+            ViewStyle::Native { percent } => {
+                it.insert("mode", "native".into());
+                it.insert("percent", i64::from(percent).into());
+            }
         }
-        t["modifier_map"] = toml_edit::value(it);
-        // 退回到旧版本（只认这个开关）时也还是原来的行为
-        if map == swap_ctrl_command() {
-            t["swap_ctrl_command"] = toml_edit::value(true);
-        }
+        t["view_style"] = toml_edit::value(it);
+    }
+    if let Some(s) = d.virtual_display.filter(custom_display) {
+        let mut it = InlineTable::new();
+        it.insert("width", i64::from(s.width).into());
+        it.insert("height", i64::from(s.height).into());
+        it.insert("follow", s.follow.into());
+        it.insert("scale", i64::from(s.scale).into());
+        t["virtual_display"] = toml_edit::value(it);
     }
     if let Some(r) = &d.resume {
         t["resume"] = toml_edit::value(STANDARD.encode(r));
     }
     if let Some(k) = d.host_key.as_deref().and_then(host_key) {
         t["host_key"] = toml_edit::value(k);
-    }
-    // 功能开关：只在用户改过（`Some`）时写，没记过的留空让前端用默认值
-    for (key, v) in [
-        ("privacy", d.privacy),
-        ("clipboard", d.clipboard),
-        ("clipboard_at_start", d.clipboard_at_start),
-        ("audio", d.audio),
-        ("mic", d.mic),
-    ] {
-        if let Some(v) = v {
-            t[key] = toml_edit::value(v);
-        }
     }
     Some(t)
 }
@@ -440,6 +466,7 @@ mod tests {
 
     fn device(code: &str, last_used: i64) -> Device {
         Device {
+            server: "a:4433".into(),
             code: code.into(),
             alias: None,
             name: format!("PC-{code}"),
@@ -453,16 +480,32 @@ mod tests {
                 adaptive: true,
                 codec: Codec::H265,
                 draw_cursor: false,
+                video_paused: false,
             }),
             mouse: Some("game".into()),
-            modifier_map: swap_ctrl_command(),
+            swap_ctrl_command: true,
+            auto_privacy: true,
+            auto_host_mute: true,
+            view_style: Some(ViewStyle::Native { percent: 150 }),
+            virtual_display: Some(VirtualDisplaySettings {
+                width: 2560,
+                height: 1440,
+                follow: false,
+                scale: 125,
+            }),
             host_key: Some("ab".repeat(32)),
-            privacy: None,
-            clipboard: None,
-            clipboard_at_start: None,
-            audio: None,
-            mic: None,
         }
+    }
+
+    #[test]
+    fn same_code_on_two_servers_keeps_both_devices() {
+        let a = device("123456", 1);
+        let b = Device {
+            server: "b:4433".into(),
+            last_used: 2,
+            ..a.clone()
+        };
+        assert_eq!(normalize(vec![a.clone(), b.clone(), a.clone()]), vec![b, a]);
     }
 
     #[test]
@@ -494,15 +537,22 @@ mod tests {
             resume: None,
             quality: None,
             mouse: None,
-            modifier_map: BTreeMap::new(),
+            swap_ctrl_command: false,
+            auto_privacy: false,
+            auto_host_mute: false,
+            view_style: None,
+            virtual_display: None,
             last_used: 0,
             host_key: None,
             ..d.clone()
         };
         let bare_table = to_table(&bare).unwrap();
-        assert!(!bare_table.contains_key("modifier_map"));
         assert!(!bare_table.contains_key("swap_ctrl_command"));
+        assert!(!bare_table.contains_key("auto_privacy"));
+        assert!(!bare_table.contains_key("auto_host_mute"));
         assert_eq!(from_table(&bare_table), Some(bare));
+        assert_eq!(serde_json::to_value(&d).unwrap()["autoPrivacy"], true);
+        assert_eq!(serde_json::to_value(&d).unwrap()["autoHostMute"], true);
         assert!(t.to_string().contains("mouse = \"game\""));
         // 自动（默认）和不认识的鼠标模式不写进文件，读回来是自动
         for m in ["auto", "warp"] {
@@ -518,6 +568,45 @@ mod tests {
     }
 
     #[test]
+    fn display_preferences_roundtrip_and_ignore_bad_or_default_settings() {
+        let mut d = device("123456", 0);
+        d.view_style = Some(ViewStyle::LocalFit);
+        let follow = VirtualDisplaySettings {
+            width: 1440,
+            height: 2560,
+            follow: true,
+            scale: 1,
+        };
+        d.virtual_display = Some(follow);
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["viewStyle"]["mode"], "localFit");
+        assert_eq!(json["virtualDisplay"]["scale"], 1);
+        assert_eq!(serde_json::from_value::<Device>(json).unwrap(), d);
+        assert_eq!(from_table(&to_table(&d).unwrap()), Some(d.clone()));
+
+        // 只设置 Windows 缩放也要保留；两项都跟随主屏才是默认。
+        d.virtual_display = Some(VirtualDisplaySettings {
+            scale: 150,
+            ..Default::default()
+        });
+        assert_eq!(from_table(&to_table(&d).unwrap()), Some(d.clone()));
+        d.virtual_display = Some(VirtualDisplaySettings::default());
+        assert!(!to_table(&d).unwrap().contains_key("virtual_display"));
+
+        d.virtual_display = Some(VirtualDisplaySettings {
+            scale: 120,
+            ..follow
+        });
+        d.view_style = Some(ViewStyle::Native { percent: 999 });
+        let table = to_table(&d).unwrap();
+        assert!(!table.contains_key("view_style"));
+        assert!(!table.contains_key("virtual_display"));
+        let list = normalize(vec![d]);
+        assert_eq!(list[0].virtual_display, None);
+        assert_eq!(list[0].view_style, None);
+    }
+
+    #[test]
     fn hand_written_entries() {
         let doc: toml_edit::DocumentMut = r#"
 [[device]]
@@ -526,12 +615,18 @@ code = "123456"
 [[device]]
 code = "654321"
 name = "Mac"
+auto_privacy = "true"
+auto_host_mute = "true"
 last_used = 2026-01-02T03:04:05Z
 quality = { fps = 999, bitrate_kbps = 1, max_short = 0, adaptive = true, codec = "H264" }
+view_style = { mode = "native", percent = 125 }
+virtual_display = { width = 8192, height = 8192, follow = false, scale = 150 }
 
 [[device]]
 code = "777777"
 quality = { fps = 30, bitrate_kbps = 4000, max_short = 720, adaptive = false, codec = "H265" }
+view_style = { mode = "unknown" }
+virtual_display = { width = 0, height = 0, follow = true, scale = 0 }
 
 [[device]]
 name = "no code"
@@ -542,10 +637,16 @@ name = "no code"
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].code, "123456");
         assert_eq!(list[1].name, "Mac");
+        assert!(list.iter().all(|d| !d.auto_privacy));
+        assert!(list.iter().all(|d| !d.auto_host_mute));
         assert!(list[1].last_used > 0);
         // 帧率超出范围：画质整个不要，用控制台的默认
         assert_eq!(list[1].quality, None);
         assert_eq!(list[2].quality.map(|q| q.codec), Some(Codec::H265));
+        assert!(
+            list.iter()
+                .all(|d| d.view_style.is_none() && d.virtual_display.is_none())
+        );
         assert!(list.into_iter().all(|d| open(d).is_some()));
     }
 
@@ -579,82 +680,5 @@ name = "no code"
             ..device("482913", 1)
         };
         assert_eq!(open(broken), None);
-    }
-
-    #[test]
-    fn device_prefs_roundtrip_and_absent() {
-        // 没记过的开关不写进文件（前端用默认值）
-        let plain = device("482913", 1);
-        let t = to_table(&plain).unwrap();
-        for key in ["privacy", "clipboard", "clipboard_at_start", "audio", "mic"] {
-            assert!(
-                !t.contains_key(key),
-                "{key} shouldn't be written when unset"
-            );
-        }
-        let back = from_table(&t).unwrap();
-        assert_eq!(back.privacy, None);
-        assert_eq!(back.clipboard, None);
-
-        // 记过的开关（包括 false）都要能存、能读回来
-        let d = Device {
-            privacy: Some(true),
-            clipboard: Some(false),
-            clipboard_at_start: Some(true),
-            audio: Some(false),
-            mic: Some(false),
-            // last_used=0：datetime 往返会丢精度，用 0 避开（见 to_table/from_table）
-            ..device("482913", 0)
-        };
-        let t = to_table(&d).unwrap();
-        assert_eq!(t.get("privacy").and_then(Item::as_bool), Some(true));
-        assert_eq!(t.get("clipboard").and_then(Item::as_bool), Some(false));
-        assert_eq!(from_table(&t), Some(d));
-    }
-
-    #[test]
-    fn modifier_map_roundtrip_and_legacy() {
-        // 任意映射都能存进文件、读回来（按种类排序，写的是内联表）
-        let d = Device {
-            modifier_map: BTreeMap::from([
-                ("alt".to_string(), "meta".to_string()),
-                ("meta".to_string(), "alt".to_string()),
-            ]),
-            ..device("482913", 1)
-        };
-        let t = to_table(&d).unwrap();
-        let written: BTreeMap<String, String> = t
-            .get("modifier_map")
-            .and_then(Item::as_table_like)
-            .expect("modifier_map is an inline table")
-            .iter()
-            .filter_map(|(k, v)| Some((k.to_owned(), v.as_str()?.to_owned())))
-            .collect();
-        assert_eq!(written, d.modifier_map);
-        assert_eq!(from_table(&t), Some(d));
-
-        // 旧版本只有一个开关：读出来是"互换 Ctrl 和 ⌘"，同时仍然写给旧版本
-        let doc: toml_edit::DocumentMut = "[[device]]\ncode = \"123456\"\nswap_ctrl_command = true\n"
-            .parse()
-            .unwrap();
-        let old = entries(&doc).remove(0);
-        assert_eq!(old.modifier_map, swap_ctrl_command());
-        let rewritten = to_table(&old).unwrap();
-        assert!(rewritten.contains_key("modifier_map"));
-        assert_eq!(rewritten.get("swap_ctrl_command").and_then(Item::as_bool), Some(true));
-
-        // 不认识的种类、没变的（自己发给自己）都丢掉
-        let doc: toml_edit::DocumentMut =
-            "[[device]]\ncode = \"123456\"\nmodifier_map = { hyper = \"meta\", ctrl = \"ctrl\", alt = \"cmd\" }\n"
-                .parse()
-                .unwrap();
-        assert_eq!(entries(&doc)[0].modifier_map, BTreeMap::new());
-        // 控制台发来的（JSON）也一样收拾干净
-        assert!(normalize(vec![Device {
-            modifier_map: BTreeMap::from([("hyper".to_string(), "meta".to_string())]),
-            ..device("123456", 1)
-        }])[0]
-            .modifier_map
-            .is_empty());
     }
 }

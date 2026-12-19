@@ -37,7 +37,7 @@ use windows::core::{BOOL, HSTRING, Owned, PCWSTR};
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
-use super::Mode;
+use super::{Mode, gpu};
 
 /// 驱动的 INF 认的硬件 ID
 pub const HARDWARE_ID: &str = r"Root\MttVDD";
@@ -102,41 +102,6 @@ pub(super) fn devnode() -> Option<u32> {
 /// 能用虚拟显示器：Airhand 装的设备在，本进程有权限启用、停用它
 pub(super) fn usable() -> bool {
     recorded() && devnode().is_some() && (crate::winsvc::is_agent() || elevated())
-}
-
-/// 设备状态的文字说明，写进失败日志：把"能不能用"拆成具体原因。
-/// 上次真机排查发现 Airhand 的 VDD 是 `CM_PROB_DISABLED`（问题码 22）、桌面上是第三方虚拟屏撑着——
-/// 这种状态只看 `usable() == false` 看不出为什么，所以把每一项都记下来。
-pub(super) fn describe() -> String {
-    // 先取一次设备和权限，末尾的 `usable()` 复用它们，避免同一函数里重复读注册表 / 令牌 / 设备节点
-    let recorded = recorded();
-    let node = devnode();
-    let agent = crate::winsvc::is_agent();
-    let admin = elevated();
-    let usable = recorded && node.is_some() && (agent || admin);
-    let Some(node) = node else {
-        return format!(
-            "airhand vdd: recorded={recorded} devnode=absent agent={agent} elevated={admin} usable={usable}",
-        );
-    };
-    let (mut status, mut problem) = (CM_DEVNODE_STATUS_FLAGS(0), CM_PROB(0));
-    let r = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, node, 0) };
-    let detail = if r != CR_SUCCESS {
-        format!("status-query-failed({})", r.0)
-    } else {
-        format!(
-            "problem={}{}",
-            problem.0,
-            if problem == CM_PROB_DISABLED {
-                " (disabled)"
-            } else {
-                ""
-            }
-        )
-    };
-    format!(
-        "airhand vdd: recorded={recorded} devnode={node} {detail} agent={agent} elevated={admin} usable={usable}",
-    )
 }
 
 /// 设备启用着（不管启动成功没有）
@@ -234,26 +199,38 @@ const COMMON: [(u32, u32); 10] = [
     (3440, 1440),
 ];
 
-/// 设置文件的内容：`count` 个显示器，`mode` 排第一（首选），再加上几个常见的分辨率（都是 60 Hz）。
+/// 同时登记另一方向和主屏的原尺寸。物理屏幕隔离期间不能停用设备来加模式。
+pub(super) fn modes(mode: Mode, primary: Option<Mode>) -> impl Iterator<Item = (u32, u32)> {
+    [(mode.width, mode.height), (mode.height, mode.width)]
+        .into_iter()
+        .chain(primary.map(|p| (p.width, p.height)))
+        .chain(COMMON)
+        .chain(COMMON.map(|(w, h)| (h, w)))
+}
+
+/// 设置文件的内容：一个显示器，`mode` 排第一（首选），再加上几个常见的分辨率（都是 60 Hz）。
 /// 不写全局的刷新率：驱动会把它们和每个分辨率组合一遍，和单独写的重复
-pub(super) fn settings_xml(mode: Mode, count: u8) -> String {
-    let count = count.clamp(1, super::MAX_VIRTUAL);
+fn settings_xml(mode: Mode, gpu: &str, primary: Option<Mode>) -> String {
     let mut list: Vec<(u32, u32, Vec<u32>)> = Vec::new();
     let mut rates = vec![mode.hz.clamp(24, 240)];
     if rates[0] != 60 {
         rates.push(60);
     }
     list.push((mode.width, mode.height, rates));
-    for (w, h) in COMMON {
+    for (w, h) in modes(mode, primary) {
         if !list.iter().any(|(lw, lh, _)| (*lw, *lh) == (w, h)) {
             list.push((w, h, vec![60]));
         }
     }
+    let gpu = gpu
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     let mut out = format!(
         "<?xml version='1.0' encoding='utf-8'?>\n\
          <!-- Written by Airhand before it enables its virtual display: edits are overwritten. -->\n\
-         <vdd_settings>\n    <monitors>\n        <count>{count}</count>\n    </monitors>\n\
-         \x20   <gpu>\n        <friendlyname>default</friendlyname>\n    </gpu>\n    <resolutions>\n",
+         <vdd_settings>\n    <monitors>\n        <count>1</count>\n    </monitors>\n\
+         \x20   <gpu>\n        <friendlyname>{gpu}</friendlyname>\n    </gpu>\n    <resolutions>\n",
     );
     for (w, h, rates) in list {
         out.push_str(&format!(
@@ -309,10 +286,10 @@ fn make_settings_dir() -> Result<PathBuf> {
 }
 
 /// 重写设置文件（启用之前，见模块说明）
-pub(super) fn write_settings(mode: Mode, count: u8) -> Result<()> {
+pub(super) fn write_settings(mode: Mode, gpu: &str, primary: Option<Mode>) -> Result<()> {
     let dir = make_settings_dir()?;
     let path = dir.join("vdd_settings.xml");
-    std::fs::write(&path, settings_xml(mode, count))
+    std::fs::write(&path, settings_xml(mode, gpu, primary))
         .with_context(|| format!("writing {}", path.display()))
 }
 
@@ -471,7 +448,7 @@ pub fn install(inf: &Path) -> Result<Installed> {
         return Ok(Installed::Foreign);
     }
     // 设置文件先写好：设备第一次启动时就读到它
-    write_settings(Mode::default(), 1)?;
+    write_settings(Mode::default(), gpu::DEFAULT, None)?;
     let dir = settings_dir();
     RegKey::predef(HKEY_LOCAL_MACHINE)
         .create_subkey(DRIVER_KEY)
@@ -583,8 +560,10 @@ mod tests {
                 height: 1440,
                 hz: 144,
             },
-            1,
+            "GPU & <test>",
+            None,
         );
+        assert!(xml.contains("<friendlyname>GPU &amp; &lt;test&gt;</friendlyname>"));
         let first = xml.find("<width>").unwrap();
         assert!(xml[first..].starts_with("<width>2560</width>\n            <height>1440</height>\n            <refresh_rate>144</refresh_rate>\n            <refresh_rate>60</refresh_rate>"));
         assert_eq!(
@@ -592,16 +571,46 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(xml.matches("<width>").count(), COMMON.len());
+        assert_eq!(xml.matches("<width>").count(), COMMON.len() * 2);
         assert!(!xml.contains("g_refresh_rate"));
         assert!(xml.contains("<count>1</count>"));
         // XML 注释里不能有 --
         assert!(!xml.replace("<!--", "").replace("-->", "").contains("--"));
-        let plain = settings_xml(Mode::default(), 1);
-        assert!(settings_xml(Mode::default(), 3).contains("<count>3</count>"));
+        let plain = settings_xml(Mode::default(), gpu::DEFAULT, None);
+        assert!(plain.contains("<friendlyname>default</friendlyname>"));
         assert_eq!(
             plain.matches("<refresh_rate>60</refresh_rate>").count(),
-            COMMON.len()
+            COMMON.len() * 2
+        );
+        let rotated = settings_xml(
+            Mode {
+                width: 1080,
+                height: 2400,
+                hz: 60,
+            },
+            gpu::DEFAULT,
+            Some(Mode {
+                width: 3200,
+                height: 2000,
+                hz: 120,
+            }),
+        );
+        assert!(rotated.contains("<width>2400</width>\n            <height>1080</height>"));
+        assert!(rotated.contains("<width>3200</width>\n            <height>2000</height>"));
+        let portrait = settings_xml(
+            Mode {
+                width: 1080,
+                height: 1920,
+                hz: 60,
+            },
+            gpu::DEFAULT,
+            None,
+        );
+        assert_eq!(
+            portrait
+                .matches("<width>1920</width>\n            <height>1080</height>")
+                .count(),
+            1
         );
     }
 }

@@ -1,38 +1,49 @@
 // 设置：齿轮按钮打开，占满窗口（不是弹出层），左边是各部分，右边是内容。Esc 或"返回"回到原来的页面。
 //
-// * 通用：外观（跟随系统 / 浅色 / 深色）、语言、本机名称；
+// * 通用：外观、全屏悬浮条位置、连接时播放远程声音、语言、本机名称；
 // * 本机（桌面版）：被控端的选项（开机自动启动、结束远程后锁屏、允许远程终端……）、控制码和配对码的更换、忘掉配对过的设备。
 //   以前这些都在托盘菜单里；
 // * 服务器：连接状态、地址和证书指纹（桌面版可以改）；
 // * 更新（桌面版，有更新源的构建才有）；
 // * 关于：版本、配置文件、快捷键、卸载（macOS）、退出 Airhand。
-import { useEffect, useId, useState, type ReactNode } from "react";
-import { api, toProblem, type HostState, type Problem, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
-import { hostAction } from "../lib/actions";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { api, toProblem, type HostState, type PrivacyChange, type Problem, type Relay, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
+import { hostAction, trackAppearanceSave } from "../lib/actions";
 import { setLang, t, useLang, useT, type Lang, type MsgKey } from "../lib/i18n";
 import { problemText, updateProblemText } from "../lib/messages";
+import { localImage } from "../lib/local-image";
 import { OS } from "../lib/platform";
 import { normalizeFingerprint, validServer } from "../lib/server-config";
 import { serverStatus, store, useStore, type SettingsSection } from "../lib/store";
 import { THEMES, setThemePref, useResolvedTheme, useThemePref, type ThemePref } from "../lib/theme";
 import {
   IconArrowLeft,
+  IconBolt,
   IconCheck,
   IconContrast,
   IconCopy,
+  IconCpu,
   IconDownload,
+  IconImage,
   IconInfo,
   IconLogOut,
   IconMonitor,
   IconMoon,
+  IconPointer,
   IconRefresh,
   IconServer,
   IconSettings,
+  IconShieldOff,
   IconSun,
   IconTrash,
   IconWarn,
 } from "./Icons";
 import { Logo } from "./Logo";
+import { PairingCode } from "./PairingCode";
+import { ToolbarPositionPicker } from "./SessionToolbar";
+import { RoutePreference } from "./Route";
+import { WallpaperPicker } from "./Wallpaper";
+import { GlassSelect, LiquidChoices, useGlassNav } from "./LiquidGlass";
 
 const SECTIONS: { id: SettingsSection; label: MsgKey; icon: typeof IconSettings }[] = [
   { id: "general", label: "settings.general", icon: IconSettings },
@@ -52,13 +63,21 @@ export function SettingsView() {
   const shown = SECTIONS.filter((s) => (s.id === "host" ? hasHost : s.id === "updates" ? hasUpdates : true));
   // 这一部分没有了（例如网页版没有本机）：显示第一部分
   const section = shown.some((s) => s.id === current) ? current : "general";
+  const nav = useGlassNav(section);
+
+  useEffect(() => {
+    const active = nav.current?.querySelector<HTMLElement>(".active");
+    if (document.activeElement === document.body) active?.focus({ preventScroll: true });
+    active?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }, [section, nav]);
 
   // Esc 回到原来的页面（正在输入、弹出层或对话框开着时不算）
   useEffect(() => {
     const esc = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       const el = document.activeElement;
-      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return;
+      if (e.isComposing || e.keyCode === 229 || el instanceof HTMLTextAreaElement) return;
+      if (el instanceof HTMLInputElement && !["checkbox", "radio"].includes(el.type)) return;
       if (document.querySelector("dialog[open], .popover")) return;
       store.closeSettings();
     };
@@ -68,8 +87,8 @@ export function SettingsView() {
 
   return (
     <div className="settings">
-      <nav className="settings-nav" aria-label={t("settings.title")}>
-        <button className="settings-back" onClick={store.closeSettings}>
+      <nav className="settings-nav glass-panel" ref={nav} aria-label={t("settings.title")}>
+        <button className="settings-back" aria-label={t("settings.back")} onClick={store.closeSettings}>
           <IconArrowLeft size={16} />
           <span>{t("settings.back")}</span>
         </button>
@@ -81,14 +100,14 @@ export function SettingsView() {
             aria-current={section === s.id ? "page" : undefined}
             onClick={() => store.setSettingsSection(s.id)}
           >
-            <s.icon size={16} />
+            <s.icon size={19} />
             <span>{t(s.label)}</span>
             {s.id === "updates" && update?.state === "available" && <span className="nav-dot" />}
           </button>
         ))}
       </nav>
-      <div className="settings-body">
-        <div className="settings-page" key={section}>
+      <div className="settings-body" key={section}>
+        <div className="settings-page">
           {section === "general" && <GeneralPage />}
           {section === "host" && host && <HostPage host={host} />}
           {section === "server" && <ServerPage />}
@@ -127,11 +146,12 @@ function Row({ title, desc, children, stack }: { title: ReactNode; desc?: ReactN
 /**
  * 一个开关。改了之后先显示新的值，等 Rust 那边改好了（状态跟着变）再以它为准；一直没变（没改成）就过一会儿退回去
  */
-function ToggleRow({
+export function ToggleRow({
   title,
   desc,
   checked,
   disabled,
+  waitForHost = false,
   onChange,
   children,
 }: {
@@ -139,6 +159,8 @@ function ToggleRow({
   desc?: ReactNode;
   checked: boolean;
   disabled?: boolean;
+  /** 权限设置不能在被控服务确认前显示为已生效。 */
+  waitForHost?: boolean;
   onChange: (on: boolean) => void;
   children?: ReactNode;
 }) {
@@ -158,17 +180,19 @@ function ToggleRow({
         <label className="row-title" htmlFor={id}>
           {title}
         </label>
-        {desc && <div className="row-desc">{desc}</div>}
+        {desc && <div className="row-desc" id={`${id}-hint`}>{desc}</div>}
         {children}
       </div>
       <div className="row-control">
         <input
           id={id}
           type="checkbox"
+          {...{ switch: "" }}
           role="switch"
+          aria-describedby={desc ? `${id}-hint` : undefined}
           className="switch"
-          checked={pending ?? checked}
-          disabled={disabled}
+          checked={waitForHost ? checked : pending ?? checked}
+          disabled={disabled || (waitForHost && pending !== null)}
           onChange={(e) => {
             setPending(e.target.checked);
             onChange(e.target.checked);
@@ -209,6 +233,8 @@ function CopyButton({ text }: { text: string }) {
 function GeneralPage() {
   const t = useT();
   const app = useStore((s) => s.app);
+  const playRemoteSound = useStore((s) => s.playRemoteSound);
+  const soundSaveFailed = useStore((s) => s.soundSaveFailed);
   const web = api.kind === "web";
   return (
     <>
@@ -217,13 +243,21 @@ function GeneralPage() {
         <div className="row stack">
           <ThemePicker />
         </div>
+        <WallpaperPicker />
       </Group>
-      <Group title={t("settings.language")}>
+      <Group title={t("settings.preferences")}>
+        <Row title={t("toolbar.position")} desc={t("toolbar.hint")}>
+          <ToolbarPositionPicker />
+        </Row>
+        <ToggleRow
+          title={t("settings.playRemoteSound")}
+          desc={soundSaveFailed ? <span role="alert">{t("settings.soundSaveFailed")}</span> : t("settings.playRemoteSoundHint")}
+          checked={playRemoteSound}
+          onChange={store.setPlayRemoteSound}
+        />
         <Row title="Language / 语言">
           <LangSwitch />
         </Row>
-      </Group>
-      <Group>
         <Row title={t("settings.name")} desc={t(web ? "settings.nameHintWeb" : "settings.nameHint")}>
           <span className="row-value" title={app?.hostname}>
             {app?.hostname || t("common.thisComputer")}
@@ -241,9 +275,16 @@ function ThemePicker() {
   const t = useT();
   const pref = useThemePref();
   const resolved = useResolvedTheme();
-  const choose = (p: ThemePref) => {
-    setThemePref(p);
-    void api.setTheme(p);
+  const [failed, setFailed] = useState<ThemePref | null>(null);
+  const choose = (p: ThemePref, origin: HTMLElement) => {
+    // 保存不依赖下一帧的过渡动画：用户切换后可能马上关窗。
+    trackAppearanceSave(api.setTheme(p).then(() => setFailed(null), () => setFailed(p)));
+    const apply = () => setThemePref(p);
+    if (!document.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches) return apply();
+    const box = origin.getBoundingClientRect();
+    document.documentElement.style.setProperty("--theme-origin", `${box.x + box.width / 2}px ${box.y + box.height / 2}px`);
+    // 快速连续切换会跳过上一次动画，此时 ready 会被拒绝。
+    void document.startViewTransition(apply).ready.catch(() => {});
   };
   return (
     <div className="theme-picker">
@@ -251,13 +292,9 @@ function ThemePicker() {
         {THEMES.map((p) => {
           const Icon = THEME_ICONS[p];
           return (
-            <button
-              key={p}
-              role="radio"
-              aria-checked={pref === p}
-              className={`theme-option ${pref === p ? "active" : ""}`}
-              onClick={() => choose(p)}
-            >
+            <label key={p} className={`theme-option ${pref === p ? "active" : ""}`}>
+              <input type="radio" className="visually-hidden" name="theme" value={p} checked={pref === p}
+                onChange={(e) => choose(p, e.currentTarget.parentElement!)} />
               <span className={`theme-preview ${p}`} aria-hidden>
                 <span className="tp-bar" />
                 <span className="tp-card" />
@@ -267,11 +304,12 @@ function ThemePicker() {
                 <Icon size={15} />
                 {t(`theme.${p}`)}
               </span>
-            </button>
+            </label>
           );
         })}
       </div>
       {pref === "system" && <div className="row-desc">{t(`theme.systemNow.${resolved}`)}</div>}
+      {failed === pref && <div className="field-error" role="alert">{t("theme.saveFailed")}</div>}
     </div>
   );
 }
@@ -302,11 +340,35 @@ export function LangSwitch() {
 
 // ───────────────────────── 本机 ─────────────────────────
 
+/** 主页权限抽屉和设置页都必须等服务确认后才显示新权限。 */
+export function AccessToggle({ viewOnly }: { viewOnly: boolean }) {
+  const t = useT();
+  return (
+    <ToggleRow
+      title={t("host.viewOnly")}
+      desc={t("host.viewOnlyHint")}
+      checked={viewOnly}
+      waitForHost
+      onChange={(on) => hostAction({ cmd: "setViewOnly", on })}
+    />
+  );
+}
+
 function HostPage({ host }: { host: HostState }) {
   const t = useT();
   const awdl = host.pauseAwdl;
   const autostart = host.autostart;
+  const waylandHint = useId();
   const running = host.runtime === "running";
+  // macOS 的登录项也能在系统设置里改。只在进入本页、切回本页时查，不在后台轮询。
+  useEffect(() => {
+    if (OS !== "mac") return;
+    const refresh = () => hostAction({ cmd: "refreshAutostart" });
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, []);
+
   const autostartTitle = OS === "win" && !host.userInstall ? t("autostart.service") : t("autostart.user");
   const autostartHint =
     autostart?.note === "notInstalled"
@@ -338,8 +400,9 @@ function HostPage({ host }: { host: HostState }) {
         </Group>
       )}
 
-      {(host.lockOnEnd !== null || host.remoteTerminal !== null || host.preventSleep !== null || awdl) && (
+      {(host.viewOnly != null || host.lockOnEnd !== null || host.remoteTerminal !== null || host.waylandMode || host.usbKeyboardMouse != null || host.virtualDisplayGpu != null || host.preventSleep !== null || awdl) && (
         <Group title={t("settings.remote")}>
+          {host.viewOnly != null && <AccessToggle viewOnly={host.viewOnly} />}
           {host.lockOnEnd !== null && (
             <ToggleRow
               title={t("lockOnEnd.title")}
@@ -351,11 +414,39 @@ function HostPage({ host }: { host: HostState }) {
           {host.remoteTerminal !== null && (
             <ToggleRow
               title={t("remoteTerminal.title")}
-              desc={t("remoteTerminal.hint")}
-              checked={host.remoteTerminal}
+              desc={t(host.viewOnly ? "remoteTerminal.viewOnly" : "remoteTerminal.hint")}
+              checked={!host.viewOnly && host.remoteTerminal}
+              disabled={!!host.viewOnly}
               onChange={(on) => hostAction({ cmd: "setRemoteTerminal", on })}
             />
           )}
+          {host.waylandMode && (
+            <Row title={t("wayland.title")} desc={<span id={waylandHint}>{t("wayland.hint")}</span>} stack>
+              <div className="segmented wrap" role="group" aria-label={t("wayland.title")} aria-describedby={waylandHint}>
+                {(["portal", "remember", "wlr"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={host.waylandMode === mode ? "active" : ""}
+                    aria-pressed={host.waylandMode === mode}
+                    onClick={() => hostAction({ cmd: "setWaylandMode", mode })}
+                  >
+                    {t(`wayland.${mode}`)}
+                  </button>
+                ))}
+              </div>
+            </Row>
+          )}
+          {host.usbKeyboardMouse != null && (
+            <ToggleRow
+              title={t("usbKeyboardMouse.title")}
+              desc={t("usbKeyboardMouse.hint")}
+              checked={host.usbKeyboardMouse}
+              waitForHost
+              onChange={(on) => hostAction({ cmd: "setUsbKeyboardMouse", on })}
+            />
+          )}
+          {host.virtualDisplayGpu != null && <VirtualDisplayGpuRow value={host.virtualDisplayGpu} />}
           {host.preventSleep !== null && (
             <ToggleRow
               title={t("preventSleep.title")}
@@ -393,6 +484,14 @@ function HostPage({ host }: { host: HostState }) {
         </Group>
       )}
 
+      {host.privacySettings && (
+        <PrivacyGroup
+          value={host.privacySettings}
+          vdd={host.virtualDisplayGpu != null}
+          usbEnabled={host.usbKeyboardMouse !== false}
+        />
+      )}
+
       {running && (
         <Group title={t("settings.security")}>
           <Row title={t("host.code")} desc={t("security.codeHint")}>
@@ -403,9 +502,7 @@ function HostPage({ host }: { host: HostState }) {
             </button>
           </Row>
           <Row title={t("host.pairing")} desc={t("security.pairingHint")}>
-            {host.pairing && !host.pairingLocked && (
-              <span className="row-value mono">{`${host.pairing.slice(0, 3)} ${host.pairing.slice(3)}`}</span>
-            )}
+            {host.pairing && !host.pairingLocked && <PairingCode value={host.pairing} />}
             <button className="ghost-btn small" onClick={() => hostAction({ cmd: "newPairing" })}>
               <IconRefresh size={14} />
               {t("common.change")}
@@ -429,19 +526,276 @@ function HostPage({ host }: { host: HostState }) {
   );
 }
 
+/** WebView 在当前用户下解码、缩小并去掉元数据。只把 RGBA8 PNG 交给被控端，不传路径。 */
+async function privacyImage(file: File): Promise<string> {
+  const png = await localImage(file, "image/png");
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve((reader.result as string).split(",")[1]);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(png);
+  });
+}
+
+const PRIVACY_POLICIES = [
+  ["disabled", IconShieldOff], ["manual", IconPointer], ["automatic", IconBolt],
+] as const;
+
+function PrivacyGroup({ value, vdd, usbEnabled }: {
+  value: NonNullable<HostState["privacySettings"]>;
+  vdd: boolean;
+  usbEnabled: boolean;
+}) {
+  const t = useT();
+  const id = useId();
+  const picker = useRef<HTMLInputElement>(null);
+  const [pending, setPending] = useState<number | null>(null);
+  const [reading, setReading] = useState(false);
+  const [message, setMessage] = useState<MsgKey | null>(null);
+  const busy = reading || pending !== null;
+  const showMethod = value.saver != null && value.policy !== "disabled";
+  useEffect(() => {
+    if (pending === null) return;
+    if (value.revision !== pending) {
+      setPending(null);
+      setMessage(value.failed ? "privacySettings.saveFailed" : "privacySettings.saved");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setPending(null);
+      setMessage("privacySettings.saveFailed");
+    }, 15000);
+    return () => clearTimeout(timer);
+  }, [pending, value.revision, value.failed]);
+  const save = (change: PrivacyChange) => {
+    setMessage(null);
+    setPending(value.revision);
+    void api.host!.run({ cmd: "setPrivacySettings", change }).catch(() => {
+      setPending(null);
+      setMessage("privacySettings.saveFailed");
+    });
+  };
+  const choose = async (file: File) => {
+    setReading(true);
+    setMessage(null);
+    try {
+      save({ image: await privacyImage(file) });
+    } catch {
+      setMessage("privacySettings.invalid");
+    } finally {
+      setReading(false);
+    }
+  };
+  if (value.policy == null && !showMethod) return null;
+  const status = busy ? t("privacySettings.saving") : message ? t(message) : showMethod && t("privacySettings.next");
+  return (
+    <Group title={t("privacy.toggle")} foot={status && <span role="status">{status}</span>}>
+      {value.policy != null && (
+        <div className="row stack privacy-options">
+          <div className="row-desc" id={`${id}-policy-hint`}>{t("privacySettings.policyHint")}</div>
+          <LiquidChoices count={PRIVACY_POLICIES.length} index={PRIVACY_POLICIES.findIndex(([policy]) => value.policy === policy)}
+            aria-label={t("privacy.toggle")} aria-describedby={`${id}-policy-hint`} aria-busy={busy}>
+            {PRIVACY_POLICIES.map(([policy, Icon]) => (
+              <label key={policy} htmlFor={`${id}-${policy}`}>
+                <input
+                  id={`${id}-${policy}`} type="radio" name="privacy_policy" value={policy}
+                  checked={value.policy === policy} aria-disabled={busy}
+                  aria-describedby={policy === value.policy && policy !== "disabled" ? `${id}-policy-detail` : undefined}
+                  onChange={() => { if (!busy) save({ policy }); }}
+                />
+                <span><Icon size={17} />{t(`privacySettings.${policy}`)}</span>
+              </label>
+            ))}
+          </LiquidChoices>
+          {value.policy !== "disabled" && (
+            <div className="row-desc" id={`${id}-policy-detail`}>{t(`privacySettings.${value.policy}Hint`)}</div>
+          )}
+        </div>
+      )}
+      {showMethod && (
+        <div className="row stack privacy-options">
+          <div className="row-title" id={`${id}-method`}>{t("privacySettings.title")}</div>
+          <LiquidChoices count={2} index={value.saver ? 0 : 1} aria-labelledby={`${id}-method`}
+            aria-describedby={`${id}-hint`} aria-busy={busy}>
+            {[true, false].map((saver) => (
+              <label key={String(saver)} htmlFor={`${id}-${saver}`}>
+                <input
+                  id={`${id}-${saver}`} type="radio" name="privacy_saver" value={String(saver)} checked={value.saver === saver}
+                  aria-disabled={busy} onChange={() => { if (!busy) save({ saver }); }}
+                />
+                <span>
+                  {saver ? <IconImage size={17} /> : <IconMonitor size={17} />}
+                  {t(saver ? "privacySettings.saver" : "privacySettings.isolate")}
+                </span>
+              </label>
+            ))}
+          </LiquidChoices>
+          <div className="row-desc" id={`${id}-hint`}>
+            {t(value.saver ? "privacySettings.saverHint" : vdd ? "privacySettings.isolateHint" : "privacySettings.noDriver")}
+          </div>
+        </div>
+      )}
+      {showMethod && value.saver && value.saverUsb != null && (
+        <div className={`row ${usbEnabled ? "" : "disabled"}`}>
+          <div className="row-text">
+            <label className="row-title" htmlFor={`${id}-saver-usb`}>{t("privacySettings.saverUsb")}</label>
+            <div className="row-desc" id={`${id}-usb-hint`}>
+              {t(usbEnabled ? "privacySettings.saverUsbHint" : "privacySettings.saverUsbDisabled")}
+            </div>
+          </div>
+          <input
+            id={`${id}-saver-usb`} type="checkbox" name="privacy_saver_usb" className="switch" role="switch"
+            checked={value.saverUsb} aria-describedby={`${id}-usb-hint`}
+            disabled={!usbEnabled} aria-disabled={busy || !usbEnabled}
+            onChange={(e) => { if (!busy) save({ saverUsb: e.target.checked }); }}
+          />
+        </div>
+      )}
+      {showMethod && value.saver && (
+        <Row title={t(value.image ? "privacySettings.custom" : "privacySettings.black")}>
+          <input
+            ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void choose(file);
+            }}
+          />
+          <button type="button" className="ghost-btn small" disabled={busy} onClick={() => picker.current?.click()}>
+            <IconImage size={15} />{t("privacySettings.choose")}
+          </button>
+          {value.image && (
+            <button type="button" className="ghost-btn small" disabled={busy} onClick={() => save({ image: null })}>
+              {t("privacySettings.clear")}
+            </button>
+          )}
+        </Row>
+      )}
+    </Group>
+  );
+}
+
+/** 选项来自本机 DXGI，已保存的值以被控端回报的为准（为所有用户安装时由服务写配置）。 */
+function VirtualDisplayGpuRow({ value }: { value: string }) {
+  const t = useT();
+  const id = useId();
+  const [list, setList] = useState<string[] | "failed" | null>(null);
+  const [pending, setPending] = useState<string | null>(null);
+  const saving = useRef<string | null>(null);
+  const [saveFailed, setSaveFailed] = useState(false);
+  useEffect(() => {
+    if (list !== null) return;
+    let current = true;
+    void api.host!.virtualDisplayGpus().then(
+      (names) => {
+        if (current) setList(names);
+      },
+      () => {
+        if (current) setList("failed");
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [list]);
+
+  // 方向键连续选择时不禁用下拉框（会丢焦点）。上次保存确认后只发最后一次选择。
+  useEffect(() => {
+    if (pending === null) return;
+    if (saving.current === value) saving.current = null;
+    if (saving.current === null) {
+      if (pending === value) {
+        setPending(null);
+        return;
+      }
+      saving.current = pending;
+      hostAction({ cmd: "setVirtualDisplayGpu", gpu: pending });
+    }
+    const timer = window.setTimeout(() => {
+      saving.current = null;
+      setPending(null);
+      setSaveFailed(true);
+    }, 5000);
+    return () => clearTimeout(timer);
+  }, [pending, value]);
+
+  // 手写配置可能大小写不同；显卡拔掉时也保留原选择，不能误显示为“自动”。
+  const names = Array.isArray(list) ? list : [];
+  const selected = pending ?? value;
+  const key = selected.trim().toLowerCase();
+  const match = ["", "default", ...names].find((name) => name.trim().toLowerCase() === key);
+  let warning: MsgKey | null = null;
+  if (saveFailed) warning = "displayGpu.saveFailed";
+  else if (list === "failed") warning = "displayGpu.loadFailed";
+  else if (list && match === undefined) warning = "displayGpu.missing";
+  return (
+    <div className="row stack">
+      <div className="row-text">
+        <label className="row-title" htmlFor={id}>
+          {t("displayGpu.title")}
+        </label>
+        <div className="row-desc" id={`${id}-hint`}>
+          {t("displayGpu.hint")}
+        </div>
+        <div id={`${id}-status`} role="status">
+          {warning && (
+            <div className="row-status warn">
+              <IconWarn size={14} />
+              {t(warning)}
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="row-control">
+        <GlassSelect
+          icon={IconCpu}
+          id={id}
+          name="virtual_display_gpu"
+          aria-describedby={`${id}-hint ${id}-status`}
+          value={match ?? selected}
+          disabled={list === null}
+          aria-busy={pending !== null}
+          onChange={(e) => {
+            setSaveFailed(false);
+            setPending(e.target.value);
+          }}
+        >
+          <option value="">{t("displayGpu.auto")}</option>
+          <option value="default">{t("displayGpu.default")}</option>
+          {match === undefined && <option value={selected} disabled>{selected}</option>}
+          {names.map((name) => (
+            <option key={name} value={name}>{name}</option>
+          ))}
+        </GlassSelect>
+        <button
+          type="button"
+          className="icon-btn refresh-gpu"
+          aria-label={t("displayGpu.refresh")}
+          title={t("displayGpu.refresh")}
+          disabled={list === null || pending !== null}
+          onClick={() => {
+            setList(null);
+            setSaveFailed(false);
+          }}
+        >
+          {list === null || pending !== null ? <span className="spinner tiny" /> : <IconRefresh size={18} />}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // ───────────────────────── 服务器 ─────────────────────────
 
 function ServerPage() {
   const t = useT();
-  const status = useStore(serverStatus);
-  const server = useStore((s) => s.server);
-  const problem = useStore((s) => s.serverProblem);
-  const switching = useStore((s) => s.switchingServer);
+  const servers = useStore((s) => s.servers);
+  const selected = useStore((s) => s.selectedServer);
+  const sessions = useStore((s) => s.sessions);
+  const busy = useStore((s) => s.draft.busy || s.savingServers);
   const app = useStore((s) => s.app);
-  const [editing, setEditing] = useState(false);
-  // 刚换了服务器设置、和控制端服务断开的那一下也写"正在连接"
-  const state = switching && server.state === "disconnected" ? "connecting" : server.state;
-  const tone = status === "connected" ? "good" : status === "connecting" ? "warn" : "bad";
+  // null：列表；""：添加；其他：编辑该地址。
+  const [editing, setEditing] = useState<string | null>(null);
   return (
     <>
       <h1 className="page-title">{t("settings.server")}</h1>
@@ -450,100 +804,102 @@ function ServerPage() {
         foot={
           <>
             {t("server.hint")}
-            {api.kind === "web" && <span className="block">{t("server.webHint")}</span>}
+            <span className="block">{t(api.kind === "web" ? "server.webHint" : "server.multiHint")}</span>
           </>
         }
       >
-        <Row
-          title={t(`server.${state}`)}
-          desc={
-            problem && status !== "connected" ? (
-              <>
-                {problemText(problem)}
-                <span className="block">{t(server.state === "connecting" ? "server.retrying" : "server.retryLater")}</span>
-              </>
-            ) : undefined
-          }
-        >
-          <span className={`status-pill ${tone} ${server.state === "connecting" ? "trying" : ""}`}>
-            <span className="dot" />
-            {t(`server.short.${status}`)}
-          </span>
-        </Row>
-        {app &&
-          (editing && api.serverSettings ? (
-            <div className="row stack">
-              <ServerForm
-                onCancel={() => setEditing(false)}
-                onSaved={(cfg, changed) => {
-                  setEditing(false);
-                  if (changed) store.serverSwitched();
-                  store.setApp({ ...app, server: cfg.server, pinned: cfg.fingerprint !== "" });
-                }}
-              />
-            </div>
-          ) : (
-            <Row
-              title={t("server.address")}
-              desc={
-                <>
-                  <span className="mono">{app.server}</span>
-                  {!app.pinned && (
-                    <span className="badge warn" title={t("server.unpinnedHint")}>
-                      {t("server.unpinned")}
-                    </span>
-                  )}
-                </>
-              }
-            >
-              {api.serverSettings && (
-                <button className="ghost-btn small" onClick={() => setEditing(true)}>
-                  {t("server.edit")}
-                </button>
-              )}
+        {app && servers.map((r, index) => {
+          const status = serverStatus(r);
+          const tone = status === "connected" ? "good" : status === "connecting" ? "warn" : "bad";
+          const inUse = sessions.some((s) => s.server === r.server);
+          const pinned = index === 0 ? app.pinned : !!r.fingerprint;
+          return (
+            <Row key={r.server}
+              title={index === 0 && api.serverSettings ? t("server.primary") : r.name || t("server.address")}
+              desc={<>
+                <span className="mono">{r.server}</span>
+                {!pinned && <span className="badge warn" title={t("server.unpinnedHint")}>{t("server.unpinned")}</span>}
+                {r.problem && <span className="block field-error">{problemText(r.problem)} · {t(r.status.state === "connecting" ? "server.retrying" : "server.retryLater")}</span>}
+                {api.serverSettings && inUse && <span className="block">{t("server.inUse")}</span>}
+              </>}>
+              {r.link && <span className={`status-pill ${tone} ${r.status.state === "connecting" ? "trying" : ""}`}>
+                <span className="dot" />{t(`server.short.${status}`)}
+              </span>}
+              {servers.length > 1 && (r.server === selected
+                ? <span className="badge">{t("server.selected")}</span>
+                : <button className="ghost-btn small" disabled={busy || editing !== null}
+                    onClick={() => store.selectServer(r.server)}>{t("server.select")}</button>)}
+              {api.serverSettings && <button className="ghost-btn small" disabled={inUse || busy || editing !== null}
+                onClick={() => setEditing(r.server)}>{t("server.edit")}</button>}
             </Row>
-          ))}
+          );
+        })}
+        {app && api.serverSettings && (editing !== null ? (
+          <div className="row stack">
+            <ServerForm original={editing} onCancel={() => setEditing(null)} onSaved={(cfg, select) => {
+              store.configureServers(app, cfg, select);
+              setEditing(null);
+            }} />
+          </div>
+        ) : (
+          <div className="row">
+            <button className="ghost-btn small" disabled={busy || servers.length > 16}
+              onClick={() => setEditing("")}>{t("server.add")}</button>
+          </div>
+        ))}
+      </Group>
+      <Group foot={t("route.apply")}>
+        <RoutePreference />
       </Group>
     </>
   );
 }
 
-/**
- * 改服务器地址和证书指纹（桌面版）。规则和 Rust 的一样（见 server-config.ts），填得不对时就在输入框下面说明、不让保存。
- * 保存后 Rust 写进 config.toml，本机的被控端和主窗口马上换过去；`changed`：设置变了（和控制端服务的连接会断开一下）
- */
-function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg: ServerConfig, changed: boolean) => void }) {
+/** 主服务器和附加服务器共用校验与证书编辑。打开时重新读取首次信任的指纹。 */
+function ServerForm({ original, onCancel, onSaved }: {
+  original: string; onCancel: () => void; onSaved: (cfg: ServerConfig, select?: string) => void;
+}) {
   const t = useT();
   const settings = api.serverSettings!;
   const [cfg, setCfg] = useState<ServerConfig | null>(null);
+  const [name, setName] = useState("");
+  const [removing, setRemoving] = useState(false);
   const [address, setAddress] = useState("");
   const [fingerprint, setFingerprint] = useState("");
-  const [busy, setBusy] = useState(false);
+  const busy = useStore((s) => s.savingServers);
   const [error, setError] = useState<Problem | null>(null);
   const addressId = useId();
   const fpId = useId();
+  const nameId = useId();
 
   useEffect(() => {
     let live = true;
     settings.get().then(
       (c) => {
         if (!live) return;
+        const existing = c.relays.find((r) => r.server === original);
+        if (original && original !== c.server && !existing) {
+          setError({ kind: "failed", detail: t("server.notFound") });
+          return;
+        }
         setCfg(c);
-        setAddress(c.server);
-        setFingerprint(c.fingerprint);
+        setName(existing?.name ?? "");
+        setAddress(original);
+        setFingerprint(existing?.fingerprint ?? (original === c.server ? c.fingerprint : ""));
       },
       (e) => live && setError(toProblem(e)),
     );
     return () => {
       live = false;
     };
-  }, [settings]);
+  }, [settings, original, t]);
 
   if (!cfg) {
     return error ? (
       <div className="alert bad" role="alert">
         <IconWarn size={16} />
         <span className="alert-text">{problemText(error)}</span>
+        <button type="button" className="ghost-btn small" onClick={onCancel}>{t("confirm.cancel")}</button>
       </div>
     ) : (
       <div className="loading">
@@ -552,52 +908,78 @@ function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg
     );
   }
 
-  const addressOk = validServer(address);
+  const primary = original === cfg.server;
+  const previous = primary ? { ...cfg, name: "" } : cfg.relays.find((r) => r.server === original);
+  const server = address.trim();
+  const duplicate = [cfg, ...cfg.relays].some((r) => r.server !== original && r.server.toLowerCase() === server.toLowerCase());
+  const addressOk = validServer(address) && !duplicate;
   const fp = normalizeFingerprint(fingerprint);
-  const changed = address.trim() !== cfg.server || fp !== cfg.fingerprint;
-  const isDefault = address.trim() === cfg.defaultServer && fp === cfg.defaultFingerprint;
+  const changed = server !== original || fp !== previous?.fingerprint || name.trim() !== previous?.name;
+  const isDefault = server === cfg.defaultServer && fp === cfg.defaultFingerprint;
   // 没有固定指纹、还是这个服务器时，给看第一次连接时记住的证书（可以和服务器日志对一下，一键固定）
-  const remembered = !fp && address.trim() === cfg.server ? cfg.remembered : null;
+  const remembered = !fp && server === original ? previous?.remembered : null;
   const canSave = addressOk && fp !== null && changed && !busy;
 
-  const save = async () => {
-    if (!canSave || fp === null) return;
-    setBusy(true);
+  const save = async (remove = false) => {
+    if (store.get().savingServers || (!remove && !canSave)) return;
+    store.setSavingServers(true);
     setError(null);
     try {
-      const next = await settings.set(address.trim(), fp);
-      onSaved(next, next.server !== cfg.server || next.fingerprint !== cfg.fingerprint);
+      if (remove) {
+        onSaved(await settings.setRelays(cfg.relays.filter((r) => r.server !== original)));
+      } else if (fp !== null && primary) {
+        onSaved(await settings.set(server, fp));
+      } else if (fp !== null) {
+        const entry: Relay = { server, name: name.trim(), fingerprint: fp };
+        const list = original ? cfg.relays.map((r) => r.server === original ? entry : r) : [...cfg.relays, entry];
+        const select = !original || store.get().selectedServer === original;
+        onSaved(await settings.setRelays(list), select ? server : undefined);
+      }
     } catch (e) {
       setError(toProblem(e));
-      setBusy(false);
+    } finally {
+      store.setSavingServers(false);
     }
   };
 
   return (
     <form
       className="form"
+      method="post"
+      aria-label={t(original ? "server.edit" : "server.add")}
       onSubmit={(e) => {
         e.preventDefault();
-        void save();
+        if (!removing) void save();
       }}
     >
+      <h3 className="row-title">{t(primary ? "server.primary" : original ? "server.editExtra" : "server.add")}</h3>
+      {!primary && <div className="field">
+        <label className="field-label" htmlFor={nameId}>{t("server.name")}</label>
+        <input id={nameId} name="name" className="text-input" value={name} maxLength={60}
+          autoComplete="off" autoFocus disabled={busy} onChange={(e) => setName(e.target.value)} />
+      </div>}
       <div className="field">
         <label className="field-label" htmlFor={addressId}>
           {t("server.address")}
         </label>
         <input
           id={addressId}
+          name="server"
+          required
+          maxLength={512}
+          aria-invalid={!!address.trim() && !addressOk}
+          aria-describedby={address.trim() && !addressOk ? `${addressId}-error` : undefined}
           className={`text-input mono ${address.trim() && !addressOk ? "invalid" : ""}`}
           value={address}
           placeholder={cfg.defaultServer}
           spellCheck={false}
           autoComplete="off"
           autoCapitalize="off"
-          autoFocus
+          autoFocus={primary}
           disabled={busy}
           onChange={(e) => setAddress(e.target.value)}
         />
-        {address.trim() && !addressOk && <div className="field-error">{t("server.invalidAddress")}</div>}
+        {address.trim() && !addressOk && <div id={`${addressId}-error`} className="field-error">{t(duplicate ? "server.duplicate" : "server.invalidAddress")}</div>}
       </div>
 
       <div className="field">
@@ -608,6 +990,9 @@ function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg
         </label>
         <textarea
           id={fpId}
+          name="fingerprint"
+          aria-invalid={fp === null}
+          aria-describedby={`${fpId}-hint`}
           className={`text-input mono ${fp === null ? "invalid" : ""}`}
           rows={2}
           value={fingerprint}
@@ -619,16 +1004,16 @@ function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg
           onChange={(e) => setFingerprint(e.target.value)}
           // 指纹里没有换行：回车和地址栏一样是保存
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (!removing && e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
               e.preventDefault();
               void save();
             }
           }}
         />
         {fp === null ? (
-          <div className="field-error">{t("server.invalidFingerprint")}</div>
+          <div id={`${fpId}-hint`} className="field-error">{t("server.invalidFingerprint")}</div>
         ) : (
-          <div className="field-hint">{t(fp ? "server.pinnedHint" : "server.unpinnedEditHint")}</div>
+          <div id={`${fpId}-hint`} className="field-hint">{t(fp ? "server.pinnedHint" : "server.unpinnedEditHint")}</div>
         )}
         {remembered && (
           <div className="remembered">
@@ -643,7 +1028,8 @@ function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg
         )}
       </div>
 
-      <div className="field-hint">{t("server.applyHint")}</div>
+      {primary && <div className="field-hint">{t("server.applyHint")}</div>}
+      {removing && <div className="alert warn" role="alert">{t("server.removeHint", { server: original })}</div>}
 
       {error && (
         <div className="alert bad" role="alert">
@@ -653,7 +1039,7 @@ function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg
       )}
 
       <div className="form-actions">
-        {!isDefault && (
+        {primary && !isDefault && (
           <button
             type="button"
             className="text-btn"
@@ -667,14 +1053,17 @@ function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg
             {t("server.useDefault")}
           </button>
         )}
+        {!primary && original && !removing && <button type="button" className="danger-ghost" disabled={busy}
+          onClick={() => setRemoving(true)}>{t("server.remove")}</button>}
         <span className="spacer" />
-        <button type="button" className="ghost-btn" disabled={busy} onClick={onCancel}>
+        <button type="button" className="ghost-btn" disabled={busy} onClick={() => removing ? setRemoving(false) : onCancel()}>
           {t("confirm.cancel")}
         </button>
-        <button type="submit" className="primary-btn" disabled={!canSave}>
+        {removing ? <button type="button" className="danger-btn" disabled={busy}
+          onClick={() => void save(true)}>{t("server.remove")}</button> : <button type="submit" className="primary-btn" disabled={!canSave}>
           {busy && <span className="spinner tiny" />}
           {t("server.save")}
-        </button>
+        </button>}
       </div>
     </form>
   );
