@@ -6,6 +6,7 @@ import { api } from "./api";
 import { decoderSupport } from "./codec";
 import type { AppInfo, Codec, HostState, Problem, QualitySettings, Relay, RoutePolicy, SavedDevice, ServerConfig, ServerState, SessionLink, UpdateStatus } from "./api";
 import type { ExtensionChoice, ResolutionDraft } from "./connection-form";
+import { loadCustomCombos, saveCustomCombos, type CustomCombo } from "./custom-combos";
 import { fmtCode, sameDevice } from "./devices";
 import { ENHANCE_LEVELS, type EnhanceLevel } from "./enhance";
 import { SCROLL_STYLES, type ScrollStyle } from "./scroll-style";
@@ -127,6 +128,8 @@ interface State {
   softwareCursor: boolean;
   /** 原始大小显示、画面比窗口大时画面怎么跟着指针移动（所有会话通用，见 scroll-style.ts） */
   scrollStyle: ScrollStyle;
+  /** 自定义快捷键（本机偏好，见 custom-combos.ts）：发送快捷键面板里点一下就发给对方 */
+  customCombos: CustomCombo[];
 }
 
 const MAX_RECENT = 8;
@@ -253,6 +256,7 @@ let state: State = {
   localCursor: loadLocalCursor(),
   softwareCursor: loadToggle(SOFTWARE_CURSOR_KEY, injected.__AIRHAND_SOFTWARE_CURSOR__, false),
   scrollStyle: loadScrollStyle(),
+  customCombos: loadCustomCombos(),
 };
 
 const listeners = new Set<() => void>();
@@ -439,6 +443,11 @@ export const store = {
     if (scrollStyle === state.scrollStyle) return;
     saveLocal(SCROLL_STYLE_KEY, scrollStyle);
     set({ scrollStyle });
+  },
+  /** 自定义快捷键：整份记下（本机偏好，所有会话的面板共用） */
+  setCustomCombos: (customCombos: CustomCombo[]) => {
+    saveCustomCombos(customCombos);
+    set({ customCombos });
   },
 
   // ── 标签 ──

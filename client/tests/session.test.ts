@@ -14,6 +14,7 @@ import { hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
 import { RemoteInput } from "../src/lib/input.ts";
 import { LocalCursor } from "../src/lib/cursor.ts";
 import { deviceModifierMap, sameDevice } from "../src/lib/devices.ts";
+import { cleanCustomCombos, loadCustomCombos, saveCustomCombos } from "../src/lib/custom-combos.ts";
 import { defaultModifierMap, sameModifierMap, setModifierKind } from "../src/lib/modifier-map.ts";
 
 /** 沙箱里建的对象原型不同，按 JSON 比较 */
@@ -891,6 +892,12 @@ function loadStore(prefs: Map<string, string>, extra: object = {}) {
   return vm.runInNewContext(stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nstore", {
     decoderSupport,
     DEFAULT_PRESET: "balanced", TOOLBAR_EDGES: [], ENHANCE_LEVELS: [], SCROLL_STYLES: [],
+    // 自定义快捷键也走这份 harness 的 localStorage：直接读写 prefs，和其它本机偏好一致
+    loadCustomCombos: () => {
+      try { return cleanCustomCombos(JSON.parse(prefs.get("airhand.customCombos") ?? "null")); }
+      catch { return []; }
+    },
+    saveCustomCombos: (list: object) => prefs.set("airhand.customCombos", JSON.stringify(list)),
     localStorage: { getItem: (k: string) => prefs.get(k), setItem: (k: string, v: string) => prefs.set(k, v) },
     api: {}, ...extra,
   });
@@ -1008,6 +1015,19 @@ test("软件光标默认关闭，浏览器和桌面版分别保存，切换立�
   assert.equal(loadStore(prefs).get().softwareCursor, true);
   web.setSoftwareCursor(false);
   assert.equal(loadStore(prefs).get().softwareCursor, false);
+});
+
+test("自定义快捷键存进 localStorage：写入立即可读，重新加载能还原，脏数据被清洗", () => {
+  const prefs = new Map<string, string>();
+  const web = loadStore(prefs);
+  assert.deepEqual(web.get().customCombos, []);
+  const combos = [{ id: "a", name: "打开终端", keys: ["ControlLeft", "AltLeft", "KeyT"] }];
+  web.setCustomCombos(combos);
+  assert.deepEqual(web.get().customCombos, combos);
+  assert.ok(prefs.get("airhand.customCombos")?.includes("KeyT"));
+  assert.deepEqual(loadStore(prefs).get().customCombos, combos);
+  prefs.set("airhand.customCombos", JSON.stringify([{ id: "b", name: "x", keys: [] }, "junk"]));
+  assert.deepEqual(loadStore(prefs).get().customCombos, []);
 });
 
 test("系统快捷键默认仅全屏，窗口接管只属于当前连接，不能操作时也不占用本机快捷键", () => {
@@ -1329,6 +1349,7 @@ function storeHarness(api: object = {}) {
   return vm.runInNewContext(stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\n({store, observeServer, selectedRelay, visibleRelay})", {
     api, sameDevice, decoderSupport,
     DEFAULT_PRESET: "balanced", TOOLBAR_EDGES: [], ENHANCE_LEVELS: [], SCROLL_STYLES: [],
+    loadCustomCombos, saveCustomCombos,
   });
 }
 

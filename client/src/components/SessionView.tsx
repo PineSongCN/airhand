@@ -1,4 +1,5 @@
 import {
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   useCallback,
   useEffect,
@@ -59,9 +60,11 @@ import {
   IconWarn,
 } from "./Icons";
 import { Popover } from "./Popover";
+import { CustomShortcuts, KeyCaps } from "./CustomShortcuts";
+
 import { RouteIndicator } from "./Route";
 import { SessionOverlay } from "./SessionOverlay";
-import { ShortcutPicker, SystemShortcuts } from "./SystemShortcuts";
+import { canPickShortcutModes, ShortcutPicker, SystemShortcuts } from "./SystemShortcuts";
 import { FullscreenControls, SessionToolbar } from "./SessionToolbar";
 import { QualityPanel, fmtKbps } from "./QualityPanel";
 import { VirtualDisplayPanel } from "./VirtualDisplayPanel";
@@ -169,6 +172,18 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const multi = useStore((st) => st.sessions.length > 1);
   const title = useSessionTitle(s);
   const [menu, setMenu] = useState<Menu>(null);
+  // 键盘面板分两页：快捷键（发送动作）和设置（接管模式、修饰键映射）
+  const [keysTab, setKeysTab] = useState<"shortcuts" | "settings">("shortcuts");
+  // 标签条上左右方向键换页并移动焦点，Home / End 到首 / 末标签
+  const onKeysTabKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const next = e.key === "ArrowLeft" || e.key === "ArrowRight"
+      ? (keysTab === "shortcuts" ? "settings" : "shortcuts")
+      : e.key === "Home" ? "shortcuts" : e.key === "End" ? "settings" : null;
+    if (!next) return;
+    e.preventDefault();
+    setKeysTab(next);
+    document.getElementById(`keys-tab-${next}`)?.focus();
+  };
   useEffect(() => {
     if (!s.virtualDisplay && menu === "virtualDisplay") setMenu(null);
   }, [s.virtualDisplay, menu]);
@@ -432,71 +447,105 @@ export function SessionView({ s }: { s: RemoteSession }) {
               <Dropdown onClose={closeMenu} className="keys-menu">
                 {s.hostActions.length > 0
                   ? // 手机：系统操作（返回、主页……），对方列出了哪些就显示哪些
-                    s.hostActions.map((a) => (
-                      <button
-                        key={a}
-                        className="dd-item"
-                        onClick={() => {
-                          s.sendSystem(a);
-                          closeMenu();
-                          s.focus();
-                        }}
-                      >
-                        {t(`action.${a}` as const)}
-                      </button>
-                    ))
-                  : combosFor(s.hostPlatform, s.hostOs).map((c) => (
-                      <button
-                        key={c.label}
-                        className="dd-item"
-                        onClick={() => {
-                          s.sendCombo(c.keys);
-                          closeMenu();
-                          s.focus();
-                        }}
-                      >
-                        {t(c.label)}
-                      </button>
-                    ))}
-                <ShortcutPicker s={s} />
-                {/* 手机（Android / iOS）作被控端时没有这些修饰键，只显示上面的系统操作 */}
-                {s.hostActions.length === 0 && (
-                  <>
-                    <div className="dd-sep" />
-                    <div className="dd-title">{t("session.modifiers")}</div>
-                    <div className="dd-foot muted small">{t("session.modifierHint")}</div>
-                    {MODIFIER_KINDS.map((kind) => (
-                      <label key={kind} className="dd-item modifier">
-                        <span>{t(MODIFIER_LABEL[kind])}</span>
-                        <select
-                          className="dd-select"
-                          value={targetOf(s.modifierMap, kind)}
-                          onChange={(e) => s.setModifierKind(kind, e.target.value as ModifierKind)}
-                          // 方向键、Esc 不要传到画面上，也不要关掉菜单（选完接着选下一行）
-                          onKeyDown={(e) => e.stopPropagation()}
+                    <div className="keys-plain">
+                      {s.hostActions.map((a) => (
+                        <button
+                          key={a}
+                          className="dd-item"
+                          onClick={() => {
+                            s.sendSystem(a);
+                            closeMenu();
+                            s.focus();
+                          }}
                         >
-                          {MODIFIER_KINDS.map((target) => (
-                            <option key={target} value={target}>
-                              {t(MODIFIER_LABEL[target])}
+                          {t(`action.${a}` as const)}
+                        </button>
+                      ))}
+                      {canPickShortcutModes(s) && <div className="dd-sep" />}
+                      <ShortcutPicker s={s} />
+                    </div>
+                  : <>
+                      <div className="keys-tabs" role="tablist" aria-label={t("session.shortcuts")}
+                        onKeyDown={onKeysTabKeyDown}>
+                        <button
+                          id="keys-tab-shortcuts" role="tab" aria-controls="keys-pane-shortcuts"
+                          aria-selected={keysTab === "shortcuts"} tabIndex={keysTab === "shortcuts" ? 0 : -1}
+                          className={`keys-tab${keysTab === "shortcuts" ? " active" : ""}`}
+                          onClick={() => setKeysTab("shortcuts")}
+                        >
+                          <IconKeyboard size={15} />{t("keys.tabShortcuts")}
+                        </button>
+                        <button
+                          id="keys-tab-settings" role="tab" aria-controls="keys-pane-settings"
+                          aria-selected={keysTab === "settings"} tabIndex={keysTab === "settings" ? 0 : -1}
+                          className={`keys-tab${keysTab === "settings" ? " active" : ""}`}
+                          onClick={() => setKeysTab("settings")}
+                        >
+                          <IconSliders size={15} />{t("keys.tabSettings")}
+                        </button>
+                      </div>
+                      <div className="keys-scroll">
+                        {keysTab === "shortcuts" ? (
+                          <div key="shortcuts" className="keys-pane" role="tabpanel" id="keys-pane-shortcuts"
+                            aria-labelledby="keys-tab-shortcuts" tabIndex={0}>
+                            <div className="dd-title">{t("session.presets")}</div>
+                            {combosFor(s.hostPlatform, s.hostOs).map((c) => (
+                              <button
+                                key={c.label}
+                                className="dd-item combo"
+                                onClick={() => {
+                                  s.sendCombo(c.keys);
+                                  closeMenu();
+                                  s.focus();
+                                }}
+                              >
+                                <span>{t(c.label)}</span>
+                                <KeyCaps keys={c.keys} platform={s.hostPlatform} />
+                              </button>
+                            ))}
+                            <CustomShortcuts s={s} onSend={() => { closeMenu(); s.focus(); }} />
+                          </div>
+                        ) : (
+                          <div key="settings" className="keys-pane" role="tabpanel" id="keys-pane-settings"
+                            aria-labelledby="keys-tab-settings" tabIndex={0}>
+                            <ShortcutPicker s={s} />
+                            <div className="dd-sep" />
+                            <div className="dd-title">{t("session.modifiers")}</div>
+                            <div className="dd-foot muted small">{t("session.modifierHint")}</div>
+                            {MODIFIER_KINDS.map((kind) => (
+                              <label key={kind} className="dd-item modifier">
+                                <span>{t(MODIFIER_LABEL[kind])}</span>
+                                <select
+                                  className="dd-select"
+                                  value={targetOf(s.modifierMap, kind)}
+                                  onChange={(e) => s.setModifierKind(kind, e.target.value as ModifierKind)}
+                                  // 方向键、Esc 不要传到画面上，也不要关掉菜单（选完接着选下一行）
+                                  onKeyDown={(e) => e.stopPropagation()}
+                                >
+                                  {MODIFIER_KINDS.map((target) => (
+                                    <option key={target} value={target}>
+                                      {t(MODIFIER_LABEL[target])}
                             </option>
-                          ))}
-                        </select>
-                      </label>
-                    ))}
-                    {!isDefaultModifierMap(s.modifierMap) && (
-                      <button
-                        className="dd-item"
-                        onClick={() => {
-                          s.resetModifierMap();
-                          s.focus();
-                          closeMenu();
-                        }}
-                      >
-                        {t("session.modifierReset")}
-                      </button>
-                    )}
-                  </>
-                )}
+                                  ))}
+                                </select>
+                              </label>
+                            ))}
+                            {!isDefaultModifierMap(s.modifierMap) && (
+                              <button
+                                className="dd-item"
+                                onClick={() => {
+                                  s.resetModifierMap();
+                                  s.focus();
+                                  closeMenu();
+                                }}
+                              >
+                                {t("session.modifierReset")}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </>}
               </Dropdown>
             )}
           </div>}

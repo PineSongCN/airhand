@@ -1227,10 +1227,7 @@ kbd {
   margin: 0;
   padding: 0;
   min-inline-size: 0;
-  width: min(294px, calc(100vw - 32px));
-}
-.shortcut-modes legend {
-  padding: 6px 10px 4px;
+  width: auto;
 }
 .shortcut-modes label { position: relative; }
 .dd-sep {
@@ -1475,16 +1472,108 @@ kbd {
 .scale-menu .dd-title {
   padding: 6px 10px 4px;
 }
-/* 修饰键映射：一行一个本机的键，右边选发给对方的哪个键 */
+/* 快捷键面板：标签页分两页——快捷键（发送动作）/ 设置（接管模式、修饰键映射）。
+   标签条固定在顶部不跟着滚，内容区各自滚动，面板不再是一眼望到底的平铺长列。 */
 .keys-menu {
-  min-width: 300px;
+  width: 330px;
+  padding: 0;
+  overflow: hidden;
+}
+.keys-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px;
+  background: var(--sunken);
+  border-bottom: 1px solid var(--border);
+}
+.keys-tab {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.keys-tab:hover {
+  color: var(--text);
+}
+.keys-tab svg {
+  flex: none;
+  opacity: 0.75;
+}
+.keys-tab.active {
+  background: var(--seg-active);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.keys-tab.active svg {
+  opacity: 1;
+}
+.keys-tab:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+.keys-scroll {
+  display: flex;
+  flex-direction: column;
+  padding: 5px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* 标签条约 46px 高：可用高度里扣掉它，面板整体不超出 --pop-max-h */
+  max-height: calc(var(--pop-max-h, calc(100vh - 120px)) - 46px);
+}
+.keys-pane {
+  display: flex;
+  flex-direction: column;
+}
+.keys-pane:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+  border-radius: var(--r-sm);
+}
+/* 接管模式不渲染时（非 Windows 桌面版），分隔线成了 pane 首元素，直接藏掉 */
+.keys-pane > .dd-sep:first-child {
+  display: none;
+}
+/* 手机被控端没有标签页，内容直接平铺在面板里。
+   .keys-menu 是 overflow: hidden，这里不自己限高滚动的话，窗口矮时接管模式那段会被裁掉 */
+.keys-plain {
+  display: flex;
+  flex-direction: column;
+  padding: 5px;
+  max-height: var(--pop-max-h, calc(100vh - 120px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .keys-pane {
+    animation: keys-pane-in 0.16s var(--ease);
+  }
+}
+@keyframes keys-pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
 }
 .keys-menu .dd-title {
-  padding: 6px 11px 0;
+  padding: 10px 11px 3px;
   color: var(--text-2);
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
+}
+.keys-menu .dd-title:first-child {
+  padding-top: 5px;
 }
 .dd-item.modifier {
   padding-top: 4px;
@@ -1523,6 +1612,199 @@ kbd {
 .dd-select option {
   background: var(--surface);
   color: var(--text);
+}
+
+/* 键帽：一行快捷键右边显示这组键发出去是哪几个 */
+.kbd-row {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 21px;
+  height: 21px;
+  padding: 0 5px;
+  border: 1px solid var(--border-2);
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+/* 常用组合：左边作用、右边键帽 */
+.dd-item.combo > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 自定义快捷键：整行点一下发送，悬停 / 键盘焦点到行上才露出编辑、删除 */
+.combo-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--r);
+}
+.combo-row:hover {
+  background: var(--hover);
+}
+.combo-send {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 6px 8px 10px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: left;
+  border-radius: var(--r);
+}
+.combo-send:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.combo-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 编辑、删除一直占着位置（键帽对齐），平时淡淡的，指到行上才清楚。
+   0.7 是底线：再淡下去图标和背景的对比就不到 3:1 了 */
+.combo-actions {
+  display: flex;
+  gap: 2px;
+  padding-right: 4px;
+  opacity: 0.7;
+  transition: opacity 0.12s;
+}
+.combo-row:hover .combo-actions,
+.combo-row:focus-within .combo-actions {
+  opacity: 1;
+}
+.combo-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--text-3);
+}
+.combo-act:hover {
+  background: var(--press);
+  color: var(--text);
+}
+.combo-act.danger:hover {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+/* 删除已点过第一次：变红等着第二次确认 */
+.combo-act.armed,
+.combo-act.armed:hover {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+.combo-act:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+@media (pointer: coarse) {
+  .combo-actions {
+    opacity: 1;
+  }
+}
+.combo-add {
+  justify-content: flex-start;
+  gap: 7px;
+  color: var(--text-2);
+}
+.combo-add svg {
+  flex: none;
+  color: var(--text-3);
+}
+.combo-add:hover:not(:disabled) {
+  color: var(--text);
+}
+.combo-add:hover:not(:disabled) svg {
+  color: var(--text-2);
+}
+.combo-add:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+/* 录入框：正在录一组自定义快捷键。小圆点呼吸 = "正在听你按键" */
+.recorder {
+  margin: 4px 5px;
+  padding: 10px;
+  display: grid;
+  gap: 8px;
+  border-radius: var(--r-md);
+  background: var(--sunken);
+  box-shadow: inset 0 0 0 1px var(--border-2);
+}
+.recorder:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.recorder-keys {
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+}
+.rec-prompt {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.rec-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--primary);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .rec-dot {
+    animation: rec-pulse 1.5s var(--ease) infinite;
+  }
+}
+@keyframes rec-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.75); }
+}
+.recorder-error {
+  font-size: 12px;
+  color: var(--bad);
+}
+.recorder-name {
+  padding: 6px 9px;
+  font-size: 12.5px;
+}
+.recorder-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.recorder-actions .spacer {
+  flex: 1;
 }
 .dd-item.mode {
   justify-content: flex-start;
