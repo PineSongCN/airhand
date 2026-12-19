@@ -16,7 +16,7 @@
 //! 级别仍由 `AIRHAND_LOG` 控制；默认 `info,quinn=warn,quinn_proto=warn`，设 `debug` 能看到补屏的每轮状态。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -140,11 +140,13 @@ fn current_role() -> Option<Role> {
 }
 
 /// 带轮转的文件 writer。多条 tracing 事件可能并发写，内部用 Mutex 串行化。
+/// 直接写文件、不加缓冲：服务和被控端是常驻进程、随时可能被强杀，缓冲会让最近的日志
+/// 停在内存里、进程被杀就丢，量小时甚至一直不落盘（排查问题时恰恰最需要最后那几行）。
 struct RotatingFile(Arc<Mutex<Inner>>);
 
 struct Inner {
     path: PathBuf,
-    file: Option<BufWriter<File>>,
+    file: Option<File>,
     bytes: u64,
 }
 
@@ -163,7 +165,7 @@ impl RotatingFile {
         let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self(Arc::new(Mutex::new(Inner {
             path,
-            file: Some(BufWriter::new(file)),
+            file: Some(file),
             bytes,
         }))))
     }
@@ -171,11 +173,7 @@ impl RotatingFile {
     /// 达到上限就轮转：关掉当前文件，`.2`←`.1`←当前，再开一个新的。
     /// 轮转失败就继续往原文件写（日志多几行总比丢了强）。
     fn rotate(inner: &mut Inner) {
-        if let Some(mut f) = inner.file.take() {
-            // 轮转前把缓冲刷下去，避免日志停在缓冲区里没落盘
-            let _ = f.flush();
-            drop(f);
-        }
+        inner.file = None;
         let newest = inner.path.clone();
         for i in (1..=KEEP).rev() {
             let from = if i == 1 {
@@ -192,7 +190,7 @@ impl RotatingFile {
         match OpenOptions::new().create(true).append(true).open(&newest) {
             Ok(f) => {
                 inner.bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
-                inner.file = Some(BufWriter::new(f));
+                inner.file = Some(f);
             }
             Err(_) => inner.bytes = 0,
         }
@@ -393,5 +391,19 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.chars().all(|c| c == 'x') && !text.is_empty());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn written_lines_reach_disk_without_rotation() {
+        let dir = std::env::temp_dir().join(format!("airhand-log-test-disk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("airhand-app.log");
+        let mut f = RotatingFile::new(path.clone()).unwrap();
+        f.write_all(b"one line\n").unwrap();
+        // 不轮转、不显式 flush，直接读文件也必须看得到：
+        // 服务和被控端就是这么被排查的，进程随时可能被强杀
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "one line\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

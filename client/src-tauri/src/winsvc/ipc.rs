@@ -540,7 +540,8 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) -> Option<FromAgen
             let r =
                 tokio::task::spawn_blocking(move || crate::config::save_devices(&devices)).await;
             match r {
-                Ok(Ok(())) => debug!(n, "saved the devices"),
+                // info 不是 debug：默认级别就能看到保存记录，排查"设备历史不见了"时要用
+                Ok(Ok(())) => info!(n, "saved the devices"),
                 Ok(Err(e)) => warn!("can't save the devices: {e:#}"),
                 Err(e) => warn!("can't save the devices: {e}"),
             }
