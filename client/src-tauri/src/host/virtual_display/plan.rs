@@ -151,6 +151,9 @@ pub(super) struct Plan {
     enable_retry_at: Option<Instant>,
     /// 补屏设备启用着、桌面却一直是空的。从发现无屏开始算，而不是从上次启用算。
     missing_since: Option<Instant>,
+    /// 设备启用着、一块虚拟显示器都没认出来的时刻：给 Windows 挂载的时间（[`FILL_WAIT`]），
+    /// 过了还没有就停启一次（见 `step` 里的对应分支）
+    unseen_since: Option<Instant>,
     restart_at: Option<Instant>,
 }
 
@@ -219,7 +222,8 @@ impl Plan {
         self.enable_retry_at = Some(now + ENABLE_RETRY);
     }
 
-    fn enable_fill(&self, now: Instant) -> Step {
+    /// 启用虚拟显示器（刚试过但设备还没真的 enabled 的话先退避）：补屏和手动加屏共用
+    fn enable(&self, now: Instant) -> Step {
         if self.enable_retry_at.is_some_and(|t| now < t) {
             Step::Backoff
         } else {
@@ -268,7 +272,7 @@ impl Plan {
         self.extending = false;
         self.probing = None;
         self.pruned_at = None;
-        Some(self.enable_fill(now))
+        Some(self.enable(now))
     }
 
     pub fn step(&mut self, wants: Wants, f: &Facts, now: Instant) -> Step {
@@ -311,6 +315,12 @@ impl Plan {
             self.activating_at = None;
         }
         let desired = desired(wants, f);
+        // "启用着却没认出来"的计时（下面停启重试那一步用）：别的状态都清掉，重新计时
+        if !wants.privacy && desired > 0 && f.enabled && f.virtual_connected == 0 {
+            self.unseen_since.get_or_insert(now);
+        } else {
+            self.unseen_since = None;
+        }
         if wants.privacy {
             self.extending = false;
             self.headless = None;
@@ -373,7 +383,11 @@ impl Plan {
                 }
                 self.probing = None;
             }
-            if wants.sessions && !physical {
+            // 补屏要两边都说没屏才补：CCD 在热插拔 / 投影切换 / 驱动重置的瞬时窗口可能
+            // 报 0 条路径（[`super::topology::query`] 把它当"空桌面"的正面事实），会话侧
+            // DXGI 还看得见显示器时不能据此启用虚拟显示器。Capture::Empty 本身就是
+            // "连续多次成功枚举都为空"，没有拓扑的降级路径（[`Plan::without_topology`]）也是这个口径
+            if wants.sessions && !physical && wants.capture == Capture::Empty {
                 // 恢复过程中刚接上本机屏时，DXGI 的空列表可能比这次 CCD 查询旧。先等它追上。
                 if f.physical_active
                     && self
@@ -383,7 +397,13 @@ impl Plan {
                     return Step::Idle;
                 }
                 self.headless = Some(f.physical_connected.clone());
-                return self.enable_fill(now);
+                return self.enable(now);
+            }
+            // 控制端手动加的屏（extras）：用户明确要了才启用，不等 capture 的无屏证据，本机有屏也启用。
+            // Step::Enable 按 `desired` 写块数（驱动只在启用时读），设备出来后由下面的
+            // Reconfigure / Activate 管接上桌面的块数。只有 base 的补屏仍须上面的 Capture::Empty 证据。
+            if wants.sessions && wants.extras > 0 {
+                return self.enable(now);
             }
             self.headless = None;
             return Step::Idle;
@@ -392,6 +412,20 @@ impl Plan {
         // 块数不对就停启一次（驱动只在启用时读设置文件）；还没认出来（connected==0）就交给下面的补屏/等待
         if desired > 0 && f.virtual_connected > 0 && f.virtual_connected != desired {
             return self.reconfigure(now, desired);
+        }
+        // 启用着却一块都没认出来（本机有屏时手动加屏、或写进去的块数驱动没认）：不能一直
+        // 停在 Idle 干等——给 Windows 挂载的时间（[`FILL_WAIT`]，与补屏一致），过了还没有就
+        // 停启一次（[`Step::Reconfigure`] 按目标块数重写设置再启用）。失败由
+        // [`Plan::reconfigure_failed`] 节流；补屏的 missing 路径不走这里（它有自己的停用重启循环）
+        if desired > 0 && f.virtual_connected == 0 && !missing {
+            return if self
+                .unseen_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= FILL_WAIT)
+            {
+                self.reconfigure(now, desired)
+            } else {
+                Step::Wait
+            };
         }
         if desired == 0 {
             // 不要虚拟屏了：没会话就停用；本机屏在桌面上（capture 认的 `physical`）就等它稳定后停用（补屏结束）
@@ -407,8 +441,11 @@ impl Plan {
                 };
             }
         }
-        // 虚拟显示器认出来了却没全接到桌面上：主动接一次。单块补屏走下面的 [`Step::Attach`]，这里只管手动加的多块（[`desired`] > 1）
-        if desired > 1
+        // 虚拟显示器认出来了却没全接到桌面上：主动接一次。手动加的多块（[`desired`] > 1）、
+        // 以及有本机屏时只加了一块但还没上桌面（[`desired`] == 1）都走这里；
+        // 无本机屏的单块补屏不抢下面的 [`Step::Attach`] 恢复路径（missing 时 Activate 会一直空转，
+        // 停用重启用就再也不会发生）
+        if (desired > 1 || physical)
             && !f.physical_stale
             && f.virtual_connected > f.virtual_active
             && f.virtual_active < desired
@@ -570,7 +607,7 @@ mod tests {
         let t = Instant::now();
         let off = Facts::default();
         let on = facts(true, true, false);
-        assert_eq!(p.step(SESSION, &off, t), Step::Enable);
+        assert_eq!(p.step(EMPTY, &off, t), Step::Enable);
         assert_eq!(p.step(SESSION, &on, t), Step::Idle);
         assert_eq!(p.step(NOBODY, &on, t), Step::Disable);
         let t = t + Duration::from_secs(13 * 60);
@@ -676,7 +713,7 @@ mod tests {
             physical_connected: vec![MONITOR],
             ..facts(true, true, false)
         };
-        assert_eq!(p.step(SESSION, &Facts::default(), t), Step::Enable);
+        assert_eq!(p.step(EMPTY, &Facts::default(), t), Step::Enable);
         assert_eq!(p.step(SESSION, &plugged, t), Step::Idle);
         let t = t + SETTLE;
         assert_eq!(p.step(SESSION, &plugged, t), Step::Disable);
@@ -758,15 +795,15 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(p.step(SESSION, &facts(false, false, true), t0), Step::Idle);
         assert_eq!(
-            p.step(SESSION, &facts(false, false, false), t0),
+            p.step(EMPTY, &facts(false, false, false), t0),
             Step::Enable
         );
-        // 启用了，还没出来；出来了
+        // 启用了，还没出来：等 Windows 挂载（超过 FILL_WAIT 还没有就停启对账）；出来了
         let waiting = Facts {
             enabled: true,
             ..Facts::default()
         };
-        assert_eq!(p.step(SESSION, &waiting, t0), Step::Idle);
+        assert_eq!(p.step(SESSION, &waiting, t0), Step::Wait);
         assert_eq!(p.step(SESSION, &facts(true, true, false), t0), Step::Idle);
         // 显示器开回来了，Windows 把它放回了桌面
         assert_eq!(p.step(SESSION, &facts(true, true, true), t0), Step::Idle);
@@ -790,7 +827,7 @@ mod tests {
         let mut p = Plan::default();
         let t0 = Instant::now();
         assert_eq!(
-            p.step(SESSION, &facts(false, false, false), t0),
+            p.step(EMPTY, &facts(false, false, false), t0),
             Step::Enable
         );
         assert_eq!(p.step(SESSION, &facts(true, true, false), t0), Step::Idle);
@@ -807,7 +844,7 @@ mod tests {
             ..facts(false, false, false)
         };
         assert_eq!(p.step(SESSION, &disabled, t1), Step::Idle);
-        assert_eq!(p.step(SESSION, &disabled, t1 + PROBE), Step::Enable);
+        assert_eq!(p.step(EMPTY, &disabled, t1 + PROBE), Step::Enable);
         let enabled = Facts {
             physical_connected: vec![MONITOR],
             ..facts(true, true, false)
@@ -827,7 +864,7 @@ mod tests {
         let mut p = Plan::default();
         let t0 = Instant::now();
         assert_eq!(
-            p.step(SESSION, &facts(false, false, false), t0),
+            p.step(EMPTY, &facts(false, false, false), t0),
             Step::Enable
         );
         assert_eq!(p.step(SESSION, &facts(true, true, false), t0), Step::Idle);
@@ -906,14 +943,14 @@ mod tests {
         // 刚拔掉：先等一下，一直是拔掉的才补屏
         assert_eq!(p.step(SESSION, &unplugged(false, false), t0), Step::Idle);
         let t1 = t0 + STALE_SETTLE;
-        assert_eq!(p.step(SESSION, &unplugged(false, false), t1), Step::Enable);
-        // 启用了，还没出来：等
+        assert_eq!(p.step(EMPTY, &unplugged(false, false), t1), Step::Enable);
+        // 启用了，还没出来：等 Windows 挂载（超过 FILL_WAIT 还没有就停启对账）
         let waiting = Facts {
             enabled: true,
             physical_stale: true,
             ..Facts::default()
         };
-        assert_eq!(p.step(SESSION, &waiting, t1), Step::Idle);
+        assert_eq!(p.step(SESSION, &waiting, t1), Step::Wait);
         // 出来了（Windows 把它扩展到了拔掉的那个旁边）：撤下拔掉的
         assert_eq!(p.step(SESSION, &unplugged(true, true), t1), Step::Prune);
         // 没撤下来：过一会儿再试
@@ -951,7 +988,7 @@ mod tests {
         let mut p = Plan::default();
         let t0 = Instant::now();
         assert_eq!(
-            p.step(SESSION, &facts(false, false, false), t0),
+            p.step(EMPTY, &facts(false, false, false), t0),
             Step::Enable
         );
         assert_eq!(
@@ -971,8 +1008,98 @@ mod tests {
         );
         p.isolated = false;
         assert_eq!(
-            p.step(SESSION, &facts(false, false, false), t0),
+            p.step(EMPTY, &facts(false, false, false), t0),
             Step::Enable
+        );
+    }
+
+    /// 控制端手动加的屏（extras）：本机有屏也要启用并接上桌面。
+    /// 之前 `!f.enabled` 分支只管无本机屏的补屏，手动加屏在本机有屏时永远 Idle。
+    #[test]
+    fn manual_add_enables_and_attaches_with_a_local_display() {
+        let t0 = Instant::now();
+        let manual = Wants {
+            extras: 1,
+            ..SESSION
+        };
+        // 本机屏在桌面、设备未启用：手动加屏走 Enable（之前是 Idle）
+        let mut p = Plan::default();
+        assert_eq!(p.step(manual, &facts(false, false, true), t0), Step::Enable);
+        // 没有手动加屏时，本机有屏的行为不变：Idle
+        let mut p2 = Plan::default();
+        assert_eq!(
+            p2.step(SESSION, &facts(false, false, true), t0),
+            Step::Idle
+        );
+        // 设备认出来了（connected=1）还没上桌面（active=0）：本机有屏、desired==1 也走 Activate
+        let mut p3 = Plan::default();
+        assert_eq!(
+            p3.step(manual, &facts(true, false, true), t0),
+            Step::Activate
+        );
+        // 已经接上桌面：Idle
+        let mut p4 = Plan::default();
+        assert_eq!(p4.step(manual, &facts(true, true, true), t0), Step::Idle);
+    }
+
+    /// 手动加屏的块数与接入：块数不对停启一次对账；headless 多屏把没上桌面的那块接上；
+    /// headless 单块补屏（missing）不抢 Attach/停用重启的恢复路径。
+    #[test]
+    fn manual_add_reconfigures_count_and_headless_multi_attaches() {
+        let t0 = Instant::now();
+        // 本机屏在桌面 + 手动加两块：desired=2、connected=1 → 停启对账块数
+        let mut p = Plan::default();
+        let mut f = facts(true, true, true);
+        f.virtual_connected = 1;
+        assert_eq!(
+            p.step(Wants { extras: 2, ..SESSION }, &f, t0),
+            Step::Reconfigure(2)
+        );
+        // headless（base=1）+ 手动加一块：desired=2、connected=2、active=1 → Activate 接第二块
+        let mut p2 = Plan::default();
+        let mut f2 = facts(true, false, false);
+        f2.virtual_connected = 2;
+        f2.virtual_active = 1;
+        assert_eq!(
+            p2.step(Wants { extras: 1, ..SESSION }, &f2, t0),
+            Step::Activate
+        );
+        // headless 单块补屏、missing：不是 Activate（Activate 会一直空转，抢掉恢复路径）
+        let mut p3 = Plan::default();
+        assert_eq!(p3.step(EMPTY, &facts(true, false, false), t0), Step::Attach);
+    }
+
+    /// 启用着却一块都没认出来：先给 Windows 挂载的时间，超过 FILL_WAIT 还没有就停启一次对账；
+    /// 认出来了就转 Activate 接上桌面。没有 Capture::Empty 证据时不补屏（CCD 瞬时 0 不能触发启用）
+    #[test]
+    fn unseen_device_waits_then_reconfigures() {
+        let t0 = Instant::now();
+        // 没有 Empty 证据（capture=Other）、本机无屏：不启用不补屏，等证据
+        let mut no_evidence = Plan::default();
+        assert_eq!(
+            no_evidence.step(SESSION, &facts(false, false, false), t0),
+            Step::Idle
+        );
+        // 手动加屏 + 本机有屏 + 启用着但没认出来：先等
+        let manual = Wants {
+            extras: 1,
+            ..SESSION
+        };
+        let mut waiting = facts(true, false, true);
+        waiting.virtual_connected = 0;
+        let mut p = Plan::default();
+        assert_eq!(p.step(manual, &waiting, t0), Step::Wait);
+        // 宽限期内：继续等，不每轮停启
+        assert_eq!(p.step(manual, &waiting, t0 + FILL_WAIT / 2), Step::Wait);
+        // 超过 FILL_WAIT 还没认出来：停启一次对账（按 desired 重写块数再启用）
+        assert_eq!(
+            p.step(manual, &waiting, t0 + FILL_WAIT),
+            Step::Reconfigure(1)
+        );
+        // 认出来了还没上桌面：转 Activate 接上，不再停启
+        assert_eq!(
+            p.step(manual, &facts(true, false, true), t0 + FILL_WAIT),
+            Step::Activate
         );
     }
 }

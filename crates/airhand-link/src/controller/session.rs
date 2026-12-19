@@ -254,7 +254,8 @@ pub struct AvailableTerminal {
 pub enum SessionEvent {
     /// 会话开始了。`codecs` / `actions` 里只有本机认识的；本机不认识的平台（对方的版本更新）报成 `linux`。
     /// `current`：第 0 路画面是哪个显示器；`shown`：每一路画面是哪个显示器（见 [`SessionEvent::Displays`]）；
-    /// `max_streams`：对方最多能同时发几路画面（同时看几个显示器，至少 1）
+    /// `max_streams`：对方最多能同时发几路画面（同时看几个显示器，至少 1）；
+    /// `max_virtual_displays`：对方最多能加几块虚拟显示器（0 = 不能加，界面不显示新增按钮）
     Hello {
         hostname: String,
         os: String,
@@ -263,6 +264,7 @@ pub enum SessionEvent {
         current: u8,
         shown: Vec<u8>,
         max_streams: u8,
+        max_virtual_displays: u8,
         codecs: Vec<Codec>,
         platform: Platform,
         touch: bool,
@@ -837,6 +839,7 @@ pub(super) async fn run(
                         current: h.current_display,
                         shown,
                         max_streams,
+                        max_virtual_displays: h.max_virtual_displays,
                         codecs: h.codecs.into_iter().filter(|c| c.is_known()).collect(),
                         platform: h.platform.or_linux(),
                         touch: h.touch,
@@ -1607,6 +1610,7 @@ mod tests {
             current: 0,
             shown: vec![0],
             max_streams: 1,
+            max_virtual_displays: 4,
             codecs: vec![Codec::H265],
             platform: Platform::Android,
             touch: true,
@@ -1618,6 +1622,7 @@ mod tests {
         assert_eq!(v["actions"], json!(["back", "quickSettings"]));
         assert_eq!(v["codecs"], json!(["h265"]));
         assert_eq!((&v["shown"], &v["maxStreams"]), (&json!([0]), &json!(1)));
+        assert_eq!(v["maxVirtualDisplays"], json!(4));
         let d = SessionEvent::Displays {
             displays: vec![],
             current: 1,

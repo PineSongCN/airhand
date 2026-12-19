@@ -60,6 +60,14 @@ import { CameraCapture, type CameraError } from "./camera";
 import { ConnectionAttempt } from "./connection-attempt";
 import { extensionResolution, oriented, type ExtensionChoice, type Orientation } from "./connection-form";
 import { watchLocalScreen } from "./local-screen";
+import { deviceModifierMap } from "./devices";
+import {
+  defaultModifierMap,
+  sameModifierMap,
+  setModifierKind,
+  type ModifierKind,
+  type ModifierMap,
+} from "./modifier-map";
 import { RemoteInput } from "./input";
 import { t } from "./i18n";
 import type { Cursor, CursorShape } from "./cursor";
@@ -294,8 +302,8 @@ export class RemoteSession implements GamepadTarget {
   onConnected: ((s: RemoteSession) => void) | null = null;
   /** 画质设置变了：记进我的设备，下次用同样的画质连 */
   onSettingsChange: ((s: RemoteSession) => void) | null = null;
-  /** 按设备记住的偏好，只在对方报告 mac 平台时用于输入 */
-  swapCtrlCommand = false;
+  /** 按设备记住的偏好：本机修饰键发成对方的哪个键（见 modifier-map.ts） */
+  modifierMap: ModifierMap = {};
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
   onDisplaySettingsChange: ((patch: Pick<SavedDevice, "viewStyle" | "virtualDisplay">) => void) | null = null;
   /** 系统快捷键只对本次连接生效（包括它的独立窗口），不影响其它电脑。 */
@@ -477,7 +485,8 @@ export class RemoteSession implements GamepadTarget {
       },
     });
     this.input = this.newInput(this.screen, (x, y) => this.locate(x, y));
-    this.swapCtrlCommand = saved?.swapCtrlCommand ?? false;
+    // 这台电脑上次用的修饰键映射（见 modifier-map.ts）。旧配置里只有"互换 Ctrl 和 ⌘"这一个开关
+    this.modifierMap = deviceModifierMap(saved ?? {});
     // 这台电脑上次用的鼠标模式（不算换：不用告诉谁）。之后用户换了（菜单、快捷键）：告诉对方画不画光标、记下来
     this.input.setMode(mode === "desktop" ? saved?.mouse ?? "auto" : "desktop", false);
     this.audio.onClock = (hostUs, localMs, appliedMs) => this.view.audioClock(hostUs, localMs, appliedMs);
@@ -514,7 +523,8 @@ export class RemoteSession implements GamepadTarget {
       this.applyCursor();
       this.emit();
     };
-    input.shouldSwapCtrlCommand = () => this.hostPlatform === "mac" && this.swapCtrlCommand;
+    input.modifierMap = () => this.modifierMap;
+    input.shouldSyncCapsLock = () => this.hostPlatform === "windows" && !this.application;
     // 让对方"释放所有按键"时它也把手柄放回了原位：之后重新发一遍手柄现在的样子（按着不动的也得告诉它）
     input.onReleaseAll = () => {
       if (this.gamepadClaimed) gamepads.resync(this);
@@ -809,8 +819,7 @@ export class RemoteSession implements GamepadTarget {
     this.input.dispose();
     this.view.dispose();
     clearTimeout(this.viewTimer);
-    clearTimeout(this.virtualTimer);
-    clearTimeout(this.virtualRemoveTimer);
+    this.resetVirtualDisplay();
     if (this.sid !== null) this.command({ cmd: "disconnect", sid: this.sid });
     this.sid = null;
     this.state = "closed";
@@ -847,6 +856,9 @@ export class RemoteSession implements GamepadTarget {
         this.hostVersion = ev.version;
         this.maxStreams = Math.max(1, ev.maxStreams ?? 1);
         this.maxVirtualDisplays = ev.maxVirtualDisplays ?? 0;
+        // 新握手：清掉上一次连接遗留的"等对方回话"状态。旧定时器会在 20 秒后弹出
+        // 覆盖本次连接的提示，旧标志会让加屏/关屏按钮一直不响应
+        this.resetVirtualDisplay();
         if (!this.application) this.setShown(ev.displays, ev.current, ev.shown);
         this.hostCodecs = ev.codecs;
         this.fitCodec();
@@ -878,9 +890,14 @@ export class RemoteSession implements GamepadTarget {
           }
         }
         this.setShown(ev.displays, ev.current, ev.shown);
-        // 运行中显示器全没了：对方能补就直接补，不先报错（对方自己也会补，这里再叫一次）。
-        // 放在 setShown 之后：按新的列表算数量，别拿改块数前的旧列表误判上限
-        if (ev.displays.length === 0) this.addVirtualDisplay();
+        // 运行中显示器全没了：能加的被控端（能力 > 0）没本机屏时会自己自动补一块，补不出来
+        // 会发 VirtualDisplayFailed。这里不再发加屏命令——它会给 extras +1，跟自动补屏
+        // 叠成两块；改块数中途的短暂空列表也会被反复累加到上限。能力为 0（补不了）才报
+        // "没有显示器"。放在 setShown 之后：按新的列表判断。
+        if (ev.displays.length === 0 && this.maxVirtualDisplays === 0
+          && this.notice?.kind !== "noDisplays") {
+          this.notice = { kind: "noDisplays" };
+        }
         this.layout();
         // 同时看所有显示器时：对方插上了新的显示器也要看
         this.updateView();
@@ -1029,8 +1046,8 @@ export class RemoteSession implements GamepadTarget {
           this.virtualRequestAt = 0;
           this.notice = n;
         } else if (n.kind === "noDisplays" && this.maxVirtualDisplays > 0) {
-          // 对方能补虚拟显示器：直接加，不要报"没有显示器"
-          this.addVirtualDisplay();
+          // 对方能加：没本机屏时它自己会补一块，补不出来会发 VirtualDisplayFailed。
+          // 不先报"没有显示器"，也不发加屏命令（会给 extras +1，跟自动补屏叠成两块）
         } else {
           this.notice = n;
         }
@@ -1042,6 +1059,8 @@ export class RemoteSession implements GamepadTarget {
         this.annotationGeneration = 0;
         this.annotating = false;
         this.syncVirtualDisplay(null);
+        // 断了就作废"等对方回话"的状态：重连后的旧定时器不该再弹提示、旧标志不该锁住按钮
+        this.resetVirtualDisplay();
         this.attempt.invalidate();
         clearTimeout(this.retryTimer);
         for (const input of this.inputs) input.reset();
@@ -2083,17 +2102,28 @@ export class RemoteSession implements GamepadTarget {
     return this.displays.filter((d) => d.virtual).length;
   }
 
-  /**
-   * 对方最多能加几块虚拟显示器。旧版本被控端没有能力字段，按已知上限试一次
-   * （对方不认识命令就什么也不会发生）。
-   */
+  /** 对方最多能加几块虚拟显示器：0 = 不能加（界面不显示加号按钮，自动补屏只靠被控端） */
   get virtualDisplayLimit(): number {
-    return this.maxVirtualDisplays > 0 ? this.maxVirtualDisplays : 4;
+    return this.maxVirtualDisplays;
   }
 
   /**
-   * 请对方加一块虚拟显示器。没有可采集的显示器时也自动走这里：对方能补就直接补，不再报"没有显示器"。
-   * 已经到上限、或者正在加时不发。旧版本被控端没有能力字段，按 Windows 上 Known 的上限试一次。
+   * 重连 / 新握手 / 销毁：清掉虚拟显示器的"等对方回话"状态。
+   * 旧定时器会在 20 秒后弹出、覆盖新连接的提示；旧标志会让加屏/关屏按钮一直不响应
+   */
+  private resetVirtualDisplay() {
+    clearTimeout(this.virtualTimer);
+    clearTimeout(this.virtualRemoveTimer);
+    this.addingVirtualDisplay = false;
+    this.removingVirtualDisplay = false;
+    this.virtualExpected = 0;
+    this.virtualRequestAt = 0;
+  }
+
+  /**
+   * 请对方加一块虚拟显示器（只有用户点"+"才走这里：没有可采集的显示器时被控端
+   * 自己会补一块，控制端再发命令会给 extras +1，跟自动补屏叠成两块）。
+   * 已经到上限、或者正在加时不发。
    */
   addVirtualDisplay() {
     if (this.state !== "live" || this.sid === null) return;
@@ -2531,9 +2561,22 @@ export class RemoteSession implements GamepadTarget {
     this.input.sendText(text);
   }
 
-  setSwapCtrlCommand(enabled: boolean) {
-    if (this.hostPlatform !== "mac" || this.swapCtrlCommand === enabled) return;
-    this.swapCtrlCommand = enabled;
+  /**
+   * 改一个修饰键：按本机的 `kind` 时，发给对方的是 `target`（见 modifier-map.ts）。
+   * 撞上另一行时两行交换，始终保持一一对应；按设备记住（下次连这台电脑自动恢复）
+   */
+  setModifierKind(kind: ModifierKind, target: ModifierKind) {
+    const next = setModifierKind(this.modifierMap, kind, target);
+    if (sameModifierMap(next, this.modifierMap)) return;
+    this.modifierMap = next;
+    this.onInputSettingsChange?.(this);
+    this.emit();
+  }
+
+  /** 恢复默认：每个修饰键都发成它自己 */
+  resetModifierMap() {
+    if (sameModifierMap(this.modifierMap, defaultModifierMap())) return;
+    this.modifierMap = defaultModifierMap();
     this.onInputSettingsChange?.(this);
     this.emit();
   }

@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use airhand_proto::session::{CursorShape, DisplayInfo};
 use anyhow::{Context, Result, anyhow, bail};
+use crate::host::virtual_display;
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
@@ -421,26 +422,71 @@ fn is_primary(desc: &DXGI_OUTPUT_DESC) -> bool {
     r.left == 0 && r.top == 0
 }
 
-pub fn displays() -> Result<Vec<DisplayInfo>> {
-    Ok(outputs()?
-        .iter()
-        .enumerate()
-        .map(|(i, o)| {
-            let r = o.desc.DesktopCoordinates;
+/// 一个 DXGI 输出，加上它在控制端列表里的身份（设备名、虚拟显示器的加入顺序）
+struct Tagged {
+    output: Output,
+    name: String,
+    virtual_order: Option<usize>,
+}
+
+/// 列表排序键：本机显示器在前（主显示器先，再按桌面坐标），虚拟显示器在后（按第一次
+/// 出现的顺序，不分主屏）。纯函数，便于单测
+fn sort_key(
+    left: i32,
+    top: i32,
+    primary: bool,
+    virtual_order: Option<usize>,
+) -> (bool, u8, usize, i32, i32) {
+    match virtual_order {
+        Some(order) => (true, 0, order, left, top),
+        None => (false, u8::from(!primary), 0, left, top),
+    }
+}
+
+/// 枚举并排序后的全部显示器。`displays()` 的编号和 `open(index)` 的取用必须出自这一个
+/// 顺序：新加的虚拟屏常被 Windows 放到 (0,0) 甚至当成主显示器，两处各排各的就会
+/// 采错显示器。CCD 活动路径查询瞬时失败时 ordered_virtual_names 给空列表：这一轮
+/// 枚举会把虚拟屏暂时当物理屏排（退回按坐标），下一轮就恢复——瞬时状态，不做缓存兜底
+fn sorted_outputs() -> Result<Vec<Tagged>> {
+    let order = virtual_display::ordered_virtual_names();
+    let mut list: Vec<Tagged> = outputs()?
+        .into_iter()
+        .map(|o| {
             let raw = String::from_utf16_lossy(&o.desc.DeviceName);
             let name = raw
                 .trim_end_matches('\0')
                 .trim_start_matches(r"\\.\")
                 .to_string();
+            let virtual_order = order.iter().position(|n| n == &name);
+            Tagged {
+                output: o,
+                name,
+                virtual_order,
+            }
+        })
+        .collect();
+    list.sort_by_key(|t| {
+        let r = t.output.desc.DesktopCoordinates;
+        sort_key(r.left, r.top, is_primary(&t.output.desc), t.virtual_order)
+    });
+    Ok(list)
+}
+
+pub fn displays() -> Result<Vec<DisplayInfo>> {
+    Ok(sorted_outputs()?
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let r = t.output.desc.DesktopCoordinates;
             DisplayInfo {
                 index: i as u8,
-                name,
+                name: t.name,
                 x: r.left,
                 y: r.top,
                 width: (r.right - r.left) as u32,
                 height: (r.bottom - r.top) as u32,
-                primary: is_primary(&o.desc),
-                virtual_display: false,
+                primary: is_primary(&t.output.desc),
+                virtual_display: t.virtual_order.is_some(),
             }
         })
         .collect())
@@ -513,10 +559,12 @@ impl DxgiCapturer {
     pub fn open(index: u8) -> Result<Self> {
         // 没有权限打开安全桌面时（不是以 SYSTEM 运行）留在原来的桌面上，DuplicateOutput 会报 E_ACCESSDENIED
         crate::host::desktop::follow();
-        let outs = outputs()?;
-        let o = outs
+        // index 是 displays() 编的号：必须按同一个顺序取（见 sorted_outputs）
+        let outs = sorted_outputs()?;
+        let o = &outs
             .get(index as usize)
-            .ok_or_else(|| anyhow!("display {index} doesn't exist"))?;
+            .ok_or_else(|| anyhow!("display {index} doesn't exist"))?
+            .output;
         let (device, ctx, video) = create_device(&o.adapter)?;
         let gpu = if video {
             match D3dSource::new(device.clone(), ctx.clone()) {
@@ -1139,6 +1187,46 @@ fn outline_inverted(rgba: &mut [u8], invert: &[bool], w: usize, h: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 列表顺序：本机屏在前（主屏先，再按坐标），虚拟屏在后按加入顺序。
+    /// `displays()` 的编号和 `open(index)` 的取用共用这一个顺序，脱节就会采错显示器
+    #[test]
+    fn sort_key_puts_physical_first_and_virtual_by_appearance() {
+        let phys_primary = sort_key(0, 0, true, None);
+        let phys_left = sort_key(-1920, 0, false, None);
+        let phys_right = sort_key(1920, 0, false, None);
+        // 主屏在前，哪怕另一块在更左边
+        assert!(phys_primary < phys_left);
+        assert!(phys_left < phys_right);
+        // 虚拟屏一律在本机屏后面，按加入顺序，与坐标、主屏无关
+        let virt_first = sort_key(0, 0, false, Some(0));
+        let virt_second = sort_key(1920, 0, false, Some(1));
+        assert!(phys_right < virt_first);
+        assert!(virt_first < virt_second);
+        // 被当成主屏、放到更左边也不按坐标插队：加入顺序说了算（新加的虚拟屏常这样）
+        let virt_second_primary = sort_key(-9999, 0, true, Some(1));
+        assert!(virt_first < virt_second_primary);
+        let mut keys = [virt_second, phys_left, virt_first, phys_primary, phys_right];
+        keys.sort();
+        assert_eq!(
+            keys,
+            [phys_primary, phys_left, phys_right, virt_first, virt_second]
+        );
+    }
+
+    /// 真机核对：displays() 的编号、名字必须与 open(index) 取用的顺序一一对应
+    #[test]
+    #[ignore]
+    fn displays_numbering_matches_open_order() {
+        let ds = displays().unwrap();
+        let outs = sorted_outputs().unwrap();
+        assert_eq!(ds.len(), outs.len());
+        for (i, (d, t)) in ds.iter().zip(&outs).enumerate() {
+            assert_eq!(d.index as usize, i);
+            assert_eq!(d.name, t.name);
+            assert_eq!(d.virtual_display, t.virtual_order.is_some());
+        }
+    }
 
     /// `w`×`h` 的测试画面：每个像素记着自己的坐标，每行末尾有 `pad` 字节填充（模拟 RowPitch）
     fn image(w: usize, h: usize, pad: usize) -> (Vec<u8>, usize) {

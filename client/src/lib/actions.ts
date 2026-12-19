@@ -222,7 +222,7 @@ export function rememberSession(s: RemoteSession) {
     quality: s.settings,
     hostKey: s.hostKey,
     mouse: s.mode === "desktop" ? s.mouseMode : undefined,
-    swapCtrlCommand: s.swapCtrlCommand,
+    modifierMap: s.modifierMap,
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
 }
@@ -248,7 +248,7 @@ function rememberQuality(s: RemoteSession) {
 
 /** 输入偏好按设备记住（只更新已经记下的） */
 function rememberInputSettings(s: RemoteSession) {
-  setDevices(devices.patchDevice(store.get().devices, s, { mouse: s.mouseMode, swapCtrlCommand: s.swapCtrlCommand }));
+  setDevices(devices.patchDevice(store.get().devices, s, { mouse: s.mouseMode, modifierMap: s.modifierMap }));
 }
 
 export const renameDevice = (id: devices.DeviceId, name: string) =>

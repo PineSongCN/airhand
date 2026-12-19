@@ -64,13 +64,15 @@ test("鼠标模式按设备记住：连上时记下、换了就更新，这次�
   assert.equal(patchDevice(list, seen("111111"), { mouse: "game" }), list);
 });
 
-test("Ctrl / Command 互换只记在选中的设备，重连保留，也能关掉", () => {
+test("修饰键映射只记在选中的设备，重连保留；只有旧开关时换成互换", () => {
   let list = remember([], seen("482913"), 1);
   list = remember(list, seen("731205"), 2);
-  list = patchDevice(list, seen("482913"), { swapCtrlCommand: true });
+  list = patchDevice(list, seen("482913"), { modifierMap: { ctrl: "meta" } });
   list = remember(list, seen("482913"), 3);
-  assert.deepEqual(list.map(d => [d.code, d.swapCtrlCommand]), [["482913", true], ["731205", false]]);
-  assert.equal(remember(list, { ...seen("482913"), swapCtrlCommand: false }, 4)[0].swapCtrlCommand, false);
+  assert.deepEqual(list.map(d => [d.code, d.modifierMap]), [["482913", { ctrl: "meta" }], ["731205", null]]);
+  // 旧配置只有 swapCtrlCommand：读出来换成"互换 Ctrl 和 ⌘"
+  const legacy = remember(list, { ...seen("731205"), swapCtrlCommand: true }, 4);
+  assert.deepEqual(legacy.find(d => d.code === "731205")!.modifierMap, { ctrl: "meta", meta: "ctrl" });
 });
 
 test("自动防窥按中转和设备保存，桌面和终端连接不覆盖，移除设备后清除", () => {

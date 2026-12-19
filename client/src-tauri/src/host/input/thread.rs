@@ -366,6 +366,7 @@ mod tests {
         InputEvent::Key {
             code: code.into(),
             down,
+            caps_lock: None,
         }
     }
 

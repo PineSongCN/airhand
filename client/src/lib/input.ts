@@ -48,15 +48,12 @@ import { LocalCursor } from "./cursor.ts";
 import { isPasteKey } from "./files.ts";
 import { pageFullscreen } from "./keyboard-lock.ts";
 import { LocalIme } from "./local-ime.ts";
+import { cleanModifierMap, mapModifierCode, type ModifierMap } from "./modifier-map.ts";
 
 /** 指针在网页里的位置 */
 type Point = Pick<MouseEvent, "clientX" | "clientY">;
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac/.test(navigator.platform || navigator.userAgent);
-const CTRL_COMMAND_SWAP = new Map([
-  ["ControlLeft", "MetaLeft"], ["MetaLeft", "ControlLeft"],
-  ["ControlRight", "MetaRight"], ["MetaRight", "ControlRight"],
-]);
 const META_KEYS = new Set(["MetaLeft", "MetaRight"]);
 const MODIFIERS = new Set(["ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight", "CapsLock", "Fn"]);
 /** PointerEvent.buttons 的位 → 鼠标键 */
@@ -123,11 +120,13 @@ export class RemoteInput {
   /** 上一次发绝对坐标时指针的位置（网页坐标），见 repoint */
   private lastPointer: Point | null = null;
   private pressed = new Set<string>();
-  shouldSwapCtrlCommand: (() => boolean) | null = null;
-  /** 一组按键全部松开前沿用按下时的映射，避免切换开关后松开了另一个键 */
-  private swapForChord = false;
+  /** 本机的修饰键发成对方的哪个修饰键（见 modifier-map.ts） */
+  modifierMap: (() => ModifierMap) | null = null;
+  shouldSyncCapsLock: (() => boolean) | null = null;
+  /** 一组按键全部松开前沿用按下时的映射，避免中途改了映射后松开了另一个键 */
+  private mapForChord: ModifierMap = {};
   private outgoingCode(code: string) {
-    return this.swapForChord ? CTRL_COMMAND_SWAP.get(code) ?? code : code;
+    return mapModifierCode(code, this.mapForChord);
   }
   /** 按着的鼠标键（PointerEvent.buttons 的位） */
   private buttons = 0;
@@ -695,10 +694,13 @@ export class RemoteInput {
       const code = physicalCode(e);
       if (!code) return;
       if (!e.repeat) this.swallowed.delete(code);
-      if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
+      if (!this.pressed.size) this.mapForChord = cleanModifierMap(this.modifierMap?.());
       if (paste) {
         this.pressed.add(code);
-        setTimeout(() => this.enqueue([{ type: "key", code, down: true }], true), 0);
+        const gen = this.generation;
+        // 走到这里的只有 KeyV / Insert（isPasteKey），不是修饰键；和弦里的修饰键在它们自己的 keydown/keyup 里照常映射
+        const key = this.keyEvent(e, this.outgoingCode(code), true);
+        setTimeout(() => { if (gen === this.generation) this.enqueue([key], true); }, 0);
         return;
       }
       if (this.allowGame && isLockShortcut(e)) {
@@ -711,10 +713,10 @@ export class RemoteInput {
         if (e.repeat) return;
         this.holdEsc();
       }
-      if (IS_MAC && code === "CapsLock") return this.tapCaps();
+      if (IS_MAC && code === "CapsLock") return this.tapCaps(e);
       if (e.repeat && !this.pressed.has(code)) return;
       this.pressed.add(code);
-      this.enqueue([{ type: "key", code: this.outgoingCode(code), down: true }], true);
+      this.enqueue([this.keyEvent(e, this.outgoingCode(code), true)], true);
     });
     on("keyup", e => {
       if (!this._interactive) {
@@ -729,8 +731,10 @@ export class RemoteInput {
       if (!code) return;
       if (this.swallowed.delete(code)) return;
       if (code === "Escape") this.cancelEscHold();
-      if (IS_MAC && code === "CapsLock") return this.tapCaps();
-      this.pressed.delete(code);
+      if (IS_MAC && code === "CapsLock") return this.tapCaps(e);
+      // 失焦或换了会话之后才收到的松开不能改变新会话的锁定状态。
+      const wasPressed = this.pressed.delete(code);
+      if (code === "CapsLock" && !wasPressed) return;
       const events: InputEvent[] = [];
       if (IS_MAC && META_KEYS.has(code)) {
         for (const held of this.pressed) {
@@ -739,7 +743,7 @@ export class RemoteInput {
           events.push({ type: "key", code: held, down: false });
         }
       }
-      events.push({ type: "key", code: this.outgoingCode(code), down: false });
+      events.push(this.keyEvent(e, this.outgoingCode(code), false));
       this.enqueue(events, true);
     });
     on("blur", e => {
@@ -748,7 +752,18 @@ export class RemoteInput {
     }, { capture: true });
   }
 
-  private tapCaps() {
-    this.enqueue([{ type: "key", code: "CapsLock", down: true }, { type: "key", code: "CapsLock", down: false }], true);
+  // 每个按下都带本机状态（不从字母大小写猜，Shift 和输入法不会影响它）。
+  // CapsLock 自身的 keydown 可能还是切换前的值，两个边沿都标记，让被控端以 keyup 为准。
+  private keyEvent(e: KeyboardEvent, code: string, down: boolean): InputEvent {
+    const key: InputEvent = { type: "key", code, down };
+    if ((down || code === "CapsLock") && this.shouldSyncCapsLock?.() && typeof e.getModifierState === "function") {
+      key.capsLock = e.getModifierState("CapsLock");
+    }
+    return key;
+  }
+
+  private tapCaps(e: KeyboardEvent) {
+    // macOS 开启和关闭时各只来一个事件，给旧被控端补全另一半。
+    this.enqueue([this.keyEvent(e, "CapsLock", true), this.keyEvent(e, "CapsLock", false)], true);
   }
 }

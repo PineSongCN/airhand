@@ -18,7 +18,10 @@
 //! ```
 //!
 //! `mouse` 是上次用的鼠标模式（控制台的"桌面" / "游戏"，没有就是"自动"）。
-//! `swap_ctrl_command = true`：操作这台 Mac 时互换 Ctrl 和 Command；默认关闭。
+//! `modifier_map` 是按这台电脑记住的修饰键映射：本机的修饰键（`ctrl` / `alt` / `meta` / `shift`）→
+//! 发给对方的修饰键，没列出的原样发送（见控制台的 `lib/modifier-map.ts`）。旧版本只有一个
+//! `swap_ctrl_command = true`（操作 Mac 时互换 Ctrl 和 Command）：读到它时换成 `{ ctrl = "meta", meta = "ctrl" }`，
+//! 而写的时候两种都写，退回到旧版本也还能用。
 //!
 //! `host_key` 是那台电脑的端到端加密公钥（第一次连上时记下，见 `airhand_link::controller` 的"端到端加密"）：
 //! 之后只认它，对不上就警告。是公钥，不用加密。
@@ -36,6 +39,7 @@ use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use toml_edit::{Datetime, InlineTable, Item, Table, Value};
 use tracing::warn;
 
@@ -79,8 +83,9 @@ pub struct Device {
     /// 上次用的鼠标模式："desktop" / "game"，`None` 是自动（不认识的也当自动，见 [`mouse_mode`]）
     #[serde(default)]
     pub mouse: Option<String>,
+    /// 修饰键映射：本机的修饰键 → 发给对方的（没写的就是原样发送）
     #[serde(default)]
-    pub swap_ctrl_command: bool,
+    pub modifier_map: BTreeMap<String, String>,
     /// 新建远程桌面时请求防窥，不保存会话中临时切换的状态。
     #[serde(default)]
     pub auto_privacy: bool,
@@ -117,6 +122,25 @@ fn custom_display(settings: &VirtualDisplaySettings) -> bool {
     settings.valid() && *settings != VirtualDisplaySettings::default()
 }
 
+/// 旧的"互换 Ctrl 和 ⌘ Command"
+fn swap_ctrl_command() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("ctrl".to_string(), "meta".to_string()),
+        ("meta".to_string(), "ctrl".to_string()),
+    ])
+}
+
+fn is_modifier_kind(k: &str) -> bool {
+    matches!(k, "ctrl" | "alt" | "meta" | "shift")
+}
+
+/// 去掉不认识的、没变的，只留下真的映射
+fn clean_modifier_map(map: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    map.into_iter()
+        .filter(|(from, to)| is_modifier_kind(from) && is_modifier_kind(to) && from != to)
+        .collect()
+}
+
 /// 认识的鼠标模式（自动是默认，不记）
 fn mouse_mode(s: &str) -> Option<&'static str> {
     match s.trim() {
@@ -148,6 +172,7 @@ pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
         d.alias = d.alias.as_deref().map(clip).filter(|a| !a.is_empty());
         d.host_key = d.host_key.as_deref().and_then(host_key);
         d.mouse = d.mouse.as_deref().and_then(mouse_mode).map(Into::into);
+        d.modifier_map = clean_modifier_map(std::mem::take(&mut d.modifier_map));
         d.view_style = d.view_style.filter(ViewStyle::valid);
         d.virtual_display = d.virtual_display.filter(custom_display);
     }
@@ -171,7 +196,19 @@ pub fn load() -> Vec<Device> {
         warn!("config.toml isn't valid TOML, can't read the saved devices");
         return Vec::new();
     };
-    let mut list: Vec<_> = entries(&doc).into_iter().filter_map(open).collect();
+    let mut list = Vec::new();
+    for d in entries(&doc) {
+        match open(d.clone()) {
+            Some(dev) => list.push(dev),
+            // 别的账户保存的（解不开）或者坏了：不显示，保存时原样留在文件里（见 for_file）。
+            // 记下是哪台：排查"历史不见了"时要分清"从来没记过"和"记过但这个账户解不开"
+            None => warn!(
+                server = %d.server,
+                name = %d.name,
+                "a saved device can't be opened: its code isn't for this account, or the entry is corrupted"
+            ),
+        }
+    }
     let primary = crate::config::configured_server(&doc);
     for d in &mut list {
         if d.server.is_empty() {
@@ -229,13 +266,29 @@ fn from_table(t: &Table) -> Option<Device> {
             .and_then(Item::as_str)
             .and_then(mouse_mode)
             .map(Into::into),
-        swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
+        modifier_map: modifier_map_from(t),
         auto_privacy: t.get("auto_privacy").and_then(Item::as_bool) == Some(true),
         auto_host_mute: t.get("auto_host_mute").and_then(Item::as_bool) == Some(true),
         view_style: t.get("view_style").and_then(view_style_from),
         virtual_display: t.get("virtual_display").and_then(virtual_display_from),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
     })
+}
+
+/// 文件里的修饰键映射。新版本写 `modifier_map = { alt = "meta" }`；只有旧版本写的
+/// `swap_ctrl_command = true` 时，换成"互换 Ctrl 和 ⌘"
+fn modifier_map_from(t: &Table) -> BTreeMap<String, String> {
+    if let Some(it) = t.get("modifier_map").and_then(Item::as_table_like) {
+        return clean_modifier_map(
+            it.iter()
+                .filter_map(|(k, v)| Some((k.to_owned(), v.as_str()?.to_owned())))
+                .collect(),
+        );
+    }
+    if t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true) {
+        return swap_ctrl_command();
+    }
+    BTreeMap::new()
 }
 
 fn view_style_from(item: &Item) -> Option<ViewStyle> {
@@ -306,13 +359,21 @@ pub fn for_file(mine: Vec<Device>) -> Result<Vec<Device>> {
     if let Some(doc) =
         crate::config::read_text().and_then(|t| t.parse::<toml_edit::DocumentMut>().ok())
     {
-        out.extend(
-            entries(&doc)
-                .into_iter()
-                .filter(|e| open(e.clone()).is_none()),
-        );
+        let kept: Vec<_> = entries(&doc)
+            .into_iter()
+            .filter(|e| open(e.clone()).is_none())
+            .collect();
+        if !kept.is_empty() {
+            // 这些项控制台里看不到（解不开），但留在文件里；记个数，排查时对得上账
+            tracing::info!(kept = kept.len(), "keeping device entries this account can't open");
+        }
+        out.extend(kept);
     }
+    let before = out.len();
     out.truncate(MAX_IN_FILE);
+    if before > out.len() {
+        warn!(before, limit = MAX_IN_FILE, "too many device entries, the list was cut short");
+    }
     Ok(out)
 }
 
@@ -357,8 +418,17 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(m) = d.mouse.as_deref().and_then(mouse_mode) {
         t["mouse"] = toml_edit::value(m);
     }
-    if d.swap_ctrl_command {
-        t["swap_ctrl_command"] = toml_edit::value(true);
+    let map = clean_modifier_map(d.modifier_map.clone());
+    if !map.is_empty() {
+        let mut it = InlineTable::new();
+        for (from, to) in &map {
+            it.insert(from, to.clone().into());
+        }
+        t["modifier_map"] = toml_edit::value(it);
+        // 退回到旧版本（只认这个开关）时也还是原来的行为
+        if map == swap_ctrl_command() {
+            t["swap_ctrl_command"] = toml_edit::value(true);
+        }
     }
     if d.auto_privacy {
         t["auto_privacy"] = toml_edit::value(true);
@@ -483,7 +553,7 @@ mod tests {
                 video_paused: false,
             }),
             mouse: Some("game".into()),
-            swap_ctrl_command: true,
+            modifier_map: swap_ctrl_command(),
             auto_privacy: true,
             auto_host_mute: true,
             view_style: Some(ViewStyle::Native { percent: 150 }),
@@ -537,7 +607,7 @@ mod tests {
             resume: None,
             quality: None,
             mouse: None,
-            swap_ctrl_command: false,
+            modifier_map: Default::default(),
             auto_privacy: false,
             auto_host_mute: false,
             view_style: None,
@@ -547,6 +617,7 @@ mod tests {
             ..d.clone()
         };
         let bare_table = to_table(&bare).unwrap();
+        assert!(!bare_table.contains_key("modifier_map"));
         assert!(!bare_table.contains_key("swap_ctrl_command"));
         assert!(!bare_table.contains_key("auto_privacy"));
         assert!(!bare_table.contains_key("auto_host_mute"));
@@ -554,6 +625,8 @@ mod tests {
         assert_eq!(serde_json::to_value(&d).unwrap()["autoPrivacy"], true);
         assert_eq!(serde_json::to_value(&d).unwrap()["autoHostMute"], true);
         assert!(t.to_string().contains("mouse = \"game\""));
+        // 完整的互换映射写文件时也带上旧开关：退回到旧版本也还是原来的行为
+        assert!(t.to_string().contains("swap_ctrl_command = true"));
         // 自动（默认）和不认识的鼠标模式不写进文件，读回来是自动
         for m in ["auto", "warp"] {
             let other = Device {

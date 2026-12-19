@@ -110,11 +110,86 @@ fn report_topology_failure(e: &anyhow::Error, facts: &Facts, step: Step, diag: &
     report_change_failure(e, facts, step, VirtualDisplayAction::Add, false, diag);
 }
 
+/// “缺屏”：非防窥、有显示需求（[`desired`] > 0）、桌面上却一块虚拟屏都没有——
+/// 设备没启用、Windows 没认出来、或者认出来了还没接上桌面。查不到拓扑（`f` 为 None）
+/// 不算缺屏：计时保不保持由 [`AbsentWatch::update`] 决定。
+fn is_absent(wants: &Wants, f: Option<&Facts>) -> bool {
+    !wants.privacy
+        && f.is_some_and(|f| {
+            desired(*wants, f) > 0
+                && (!f.enabled || f.virtual_connected == 0 || f.virtual_active == 0)
+        })
+}
+
+/// 虚拟显示器接够目标块数了：还没着落的加 / 关屏请求都兑现了，可以清队（见
+/// `Wanted::reconcile_pending`）。`latest_extras` 必须是**锁内现读的最新值**：
+/// 一轮中途新排的加屏请求会让回合开头的快照低估 desired，按旧值清队会把它误清掉。
+fn count_reached(wants: &Wants, latest_extras: u8, f: &Facts) -> bool {
+    f.virtual_connected >= desired(Wants { extras: latest_extras, ..*wants }, f)
+}
+
+/// “缺屏” episode 的计时与上报标记。episode = 非防窥、有显示需求、桌面上却没有虚拟屏。
+/// 两条容易做错的规则：
+/// - 只有**正面证据**才结束 episode（屏接上了 / 需求没了 / 进防窥）。拓扑瞬时查不到
+///   （facts 未知，比如拔 HDMI 时的 ERROR_GEN_FAILURE）不算：保持计时才是“还卡着”，
+///   清掉等于把瞬时状态当成“屏回来了”，正常运行中的短暂抖动就会让超时白等。
+/// - 新的加屏请求来了是新一轮：reported 标记重置，还在卡住也要再报（上一轮退还弹掉过
+///   一条，队列又有货就是新 episode 的信号）。
+struct AbsentWatch {
+    since: Option<Instant>,
+    reported: bool,
+}
+
+impl AbsentWatch {
+    fn new() -> Self {
+        Self {
+            since: None,
+            reported: false,
+        }
+    }
+
+    /// 每轮更新，返回这一轮是否该报缺屏超时。`facts_known`：本轮拓扑查没查得到，
+    /// false 时计时与 reported 都保持（瞬时状态不是正面证据）；`absent`：现在是否缺屏
+    /// （见 [`is_absent`]）；`new_request`：有没有还没着落的加屏请求（新一轮信号，
+    /// 重置 reported）。
+    fn update(&mut self, facts_known: bool, absent: bool, new_request: bool, now: Instant) -> bool {
+        if facts_known {
+            if absent {
+                self.since.get_or_insert(now);
+            } else {
+                // episode 结束（屏接上了 / 需求没了 / 进防窥）：下次卡住是新一轮，可以再报
+                self.since = None;
+                self.reported = false;
+            }
+        }
+        if new_request {
+            self.reported = false;
+        }
+        absent
+            && !self.reported
+            && self.since.is_some_and(|at| now.duration_since(at) > APPEAR)
+    }
+
+    /// 这个 episode 已经报过了：启用失败（写设置 / 启用设备 / 改加屏块数）与缺屏超时
+    /// 共用这一个标记，一轮 episode 只报一遍。
+    fn mark_reported(&mut self) {
+        self.reported = true;
+    }
+}
+
 fn run() {
     info!("virtual display manager started");
     let mut plan = Plan::new(device::was_isolated());
     let mut blocker: Option<Blocker> = None;
+    // 上次启用成功的时刻，只给防窥等待的失败判定用（见 Step::Wait）：不要拿它给加屏失败计时——
+    // 重试退避每隔几秒就把它重新 arm，陈旧值还会跨 episode 留着
     let mut enabled_at: Option<Instant> = None;
+    // “缺屏”episode 的计时与上报标记（见 [`AbsentWatch`]）：只有正面证据结束 episode，
+    // 拓扑瞬时查不到时计时保持
+    let mut absent_watch = AbsentWatch::new();
+    // 最近一次已通知的关屏失败的目标块数：驱动一直失败时退避重试每轮都撞同一处，
+    // 同一块数只通知一遍；改块数成功或 step 换了就清掉（见 Step::Reconfigure）
+    let mut remove_reported: Option<u8> = None;
     let mut failures = 0u32;
     // 连着几次查不到显示设置了
     let mut look_failures = 0u32;
@@ -345,26 +420,49 @@ fn run() {
                 }
             }
         }
-        // 非防窥下，启用指令返回成功、但设备一直没真正启用（例如 VDD 停留在问题码 22），
-        // 原来只会每 500ms 再启用一次，既不成功也不报错，控制端只能等 20 秒本地超时。
-        // 这里明确回传失败，控制端就能把真实原因（带拓扑诊断的日志）显示出来。
-        if !wants.privacy
-            && enabled_at.is_some_and(|at| now.duration_since(at) > APPEAR)
-            && facts.as_ref().is_some_and(|f| !f.enabled || f.virtual_connected == 0)
-        {
+        // “缺屏”episode 计时（见 [`AbsentWatch`]）：非防窥、有显示需求、桌面上却一块虚拟屏
+        // 都没有。超过 APPEAR 还没报过就明确回传失败，控制端不至于只等 20 秒本地超时。
+        // 拓扑瞬时查不到时计时保持——不能把查不到当成“屏回来了”
+        let absent = is_absent(&wants, facts.as_ref());
+        let new_request = !HUB.wants.lock().unwrap().pending_add.is_empty();
+        if absent_watch.update(facts.is_some(), absent, new_request, now) {
             report_add_failure(
                 &anyhow::anyhow!("the virtual display didn't appear after enabling"),
                 facts.as_ref().unwrap(),
                 step,
                 &mut diag,
             );
-            enabled_at = None;
+            absent_watch.mark_reported();
+        }
+        // 虚拟显示器已接够目标块数、且这一轮管理线程无事要做（Idle）：还没着落的加 / 关屏
+        // 请求都兑现了，把队列清掉，免得之后一次毫不相干的失败退还已经接上的计数
+        // （见 `Wanted::reconcile_pending`）。停用、改块数、接桌面等动作途中块数还不稳，
+        // 别清，否则会误清别的会话在途的请求。desired 要在锁内用最新的 extras 重算：
+        // 这一轮中途新加的屏请求已经排进队了，按旧值清会把它误清掉
+        if let Some(f) = facts.as_ref()
+            && step == Step::Idle
+            && !wants.privacy
+            && f.enabled
+        {
+            let mut w = HUB.wants.lock().unwrap();
+            if !(w.pending_add.is_empty() && w.pending_remove.is_empty()) {
+                let extras = w
+                    .extras
+                    .values()
+                    .fold(0u8, |a, b| a.saturating_add(*b))
+                    .min(super::MAX_VIRTUAL);
+                if count_reached(&wants, extras, f) {
+                    w.reconcile_pending();
+                }
+            }
         }
         let mut busy = true;
         match step {
             Step::Idle => {
                 busy = false;
                 failures = 0;
+                // 无事可做：清掉启用时刻，别让陈旧值留着误触发防窥等待的失败判定
+                enabled_at = None;
             }
             Step::Wait => {
                 // 不是这里启用的（进程启动之前就启用着）：从现在算起
@@ -391,29 +489,35 @@ fn run() {
                 // 一次启用就要够块数：补屏 / 扩展 / 手动加的多块都按 `desired` 写进设置（驱动只在启用时读）
                 let count = desired(wants, f).max(1);
                 info!(?target, count, gpu, capture = ?wants.capture, ?facts, "enabling the virtual display");
-                if let Err(e) = device::write_settings(target, &gpu, Some(mode), count) {
-                    report_add_failure(&e, f, step, &mut diag);
-                }
-                let result = device::set_enabled(true);
+                // 写设置失败就别启用：驱动读的还是旧块数，启用了也是白启。写失败也记退避
+                // （fill_attempted 在分支外）：下一次 Enable 等 3 秒，不是每轮 BUSY 重试
+                let write = device::write_settings(target, &gpu, Some(mode), count);
                 if !wants.privacy && !wants.extend {
                     plan.fill_attempted(Instant::now());
                 }
-                match result {
-                    Ok(()) => {
-                        plan.enable_succeeded();
-                        enabled_at = Some(Instant::now());
-                        configured = Some(target);
-                        mode_set = false;
-                        bump();
-                    }
-                    Err(e) => {
+                if let Err(e) = write {
+                    // 与缺屏超时共用 episode 标记：同轮几步接连失败只报第一处，
+                    // 否则之后的广播（队列已空、sid=None）会覆盖给发起会话的定向通知
+                    if !absent_watch.reported {
                         report_add_failure(&e, f, step, &mut diag);
-                        if wants.privacy {
-                            fail(crate::host::capture::wire_detail(&e));
-                        } else if wants.extend {
-                            super::fail_extension();
-                        }
+                        absent_watch.mark_reported();
                     }
+                } else if let Err(e) = device::set_enabled(true) {
+                    if !absent_watch.reported {
+                        report_add_failure(&e, f, step, &mut diag);
+                        absent_watch.mark_reported();
+                    }
+                    if wants.privacy {
+                        fail(crate::host::capture::wire_detail(&e));
+                    } else if wants.extend {
+                        super::fail_extension();
+                    }
+                } else {
+                    plan.enable_succeeded();
+                    enabled_at = Some(Instant::now());
+                    configured = Some(target);
+                    mode_set = false;
+                    bump();
                 }
             }
             Step::Disable => {
@@ -522,9 +626,16 @@ fn run() {
                 let adding = count > f.virtual_connected;
                 let mut report = |e: &anyhow::Error| {
                     if adding {
-                        report_add_failure(e, f, step, &mut diag);
-                    } else {
+                        // 与缺屏超时 / 启用失败共用 episode 标记：一轮里几步接连失败也只报一遍
+                        if !absent_watch.reported {
+                            report_add_failure(e, f, step, &mut diag);
+                            absent_watch.mark_reported();
+                        }
+                    } else if remove_reported != Some(count) {
+                        // 关屏失败：通知定向到最近发起那次请求的会话（见 `report_failure`），
+                        // 且同一目标块数只报一遍——驱动一直失败时退避重试，不能每轮广播
                         report_remove_failure(e, f, step, &mut diag);
+                        remove_reported = Some(count);
                     }
                 };
                 info!(count, "changing the number of virtual displays");
@@ -540,6 +651,8 @@ fn run() {
                     ok = false;
                 } else {
                     plan.enable_succeeded();
+                    // 已经停用了：清掉启用时刻，陈旧值会误触发防窥等待的失败判定
+                    enabled_at = None;
                 }
                 if ok && let Err(e) = device::write_settings(target, &gpu, Some(mode), count) {
                     report(&e);
@@ -569,13 +682,20 @@ fn run() {
                     } else if wants.extend {
                         super::fail_extension();
                     }
+                } else {
+                    // 这次改块数完成了：清掉关屏的去重标记，下次再关同一块数失败可以再通知
+                    remove_reported = None;
                 }
             }
             Step::Activate => {
                 info!("the virtual display is connected but not on the desktop, attaching it");
-                // 桌面上还有本机显示器（包括第三方虚拟屏）时不能 isolate：那会把它们撤下来，
-                // 等于悄悄开了防窥。只把新认出来的虚拟屏扩展进去。
-                let r = if facts.as_ref().is_some_and(|f| f.physical_active) {
+                // 桌面上已经有显示器（本机屏、或第一块虚拟屏）时不能 isolate：那会把它们撤下来，
+                // 等于悄悄开了防窥。只把新认出来的虚拟屏扩展进去。桌面上一条活动路径都没有
+                // （纯虚拟多屏的第一块、补屏）才走 attach()：有活动路径时它是空操作。
+                let r = if facts
+                    .as_ref()
+                    .is_some_and(|f| f.physical_active || f.virtual_active > 0)
+                {
                     topology::attach_virtual()
                 } else {
                     topology::attach()
@@ -594,6 +714,11 @@ fn run() {
                     }
                 }
             }
+        }
+        // 关屏失败的通知去重只在改块数序列（含退避）里有效：step 换了（改成了、或换去
+        // 做别的动作），下次再关同一块数要能再通知
+        if !matches!(step, Step::Reconfigure(_) | Step::Backoff) {
+            remove_reported = None;
         }
         // 只留着虚拟显示器、本机的显示器都撤下了，才算开着
         {
@@ -713,5 +838,161 @@ pub(super) fn recover() {
             warn!("{e:#}");
         }
         device::set_isolated(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 拓扑瞬时查不到不清计时：那一刻“看不见屏”不是“屏回来了”的正面证据，
+    /// 查询恢复后还卡着就照报超时
+    #[test]
+    fn a_transient_topology_failure_keeps_the_episode_timing() {
+        let t0 = Instant::now();
+        let mut watch = AbsentWatch::new();
+        assert!(!watch.update(true, true, false, t0));
+        assert_eq!(watch.since, Some(t0));
+        // 查询失败：计时保持（since 不清、reported 不重置）
+        assert!(!watch.update(false, false, false, t0 + Duration::from_secs(1)));
+        assert_eq!(watch.since, Some(t0));
+        // 查询恢复还卡着：距 t0 已超过 APPEAR，该报了
+        assert!(watch.update(
+            true,
+            true,
+            false,
+            t0 + APPEAR + Duration::from_secs(1)
+        ));
+        watch.mark_reported();
+        // 报过了：同一 episode 不再报
+        assert!(!watch.update(
+            true,
+            true,
+            false,
+            t0 + APPEAR + Duration::from_secs(2)
+        ));
+    }
+
+    /// 只有正面证据才结束 episode：屏接上之后再卡住是新一轮，计时从头开始，
+    /// 上一轮等的时长不算数
+    #[test]
+    fn only_positive_evidence_ends_the_episode() {
+        let t0 = Instant::now();
+        let mut watch = AbsentWatch::new();
+        assert!(!watch.update(true, true, false, t0));
+        // 屏回来了（正面证据）：计时清掉
+        assert!(!watch.update(true, false, false, t0 + Duration::from_secs(5)));
+        assert_eq!(watch.since, None);
+        // 又卡住了：新一轮，计时从现在起算
+        let t1 = t0 + Duration::from_secs(5);
+        assert!(!watch.update(true, true, false, t1));
+        assert_eq!(watch.since, Some(t1));
+        assert!(!watch.update(true, true, false, t1 + APPEAR));
+        assert!(watch.update(
+            true,
+            true,
+            false,
+            t1 + APPEAR + Duration::from_millis(1)
+        ));
+    }
+
+    /// 新的加屏请求来了是新一轮：上一轮报过了，队列又有货也要再报
+    #[test]
+    fn a_new_request_starts_a_new_report_round() {
+        let t0 = Instant::now();
+        let mut watch = AbsentWatch::new();
+        assert!(!watch.update(true, true, false, t0));
+        assert!(watch.update(
+            true,
+            true,
+            false,
+            t0 + APPEAR + Duration::from_secs(1)
+        ));
+        watch.mark_reported();
+        // 同一 episode、没有新请求：不再报
+        assert!(!watch.update(
+            true,
+            true,
+            false,
+            t0 + APPEAR + Duration::from_secs(2)
+        ));
+        // 又有加屏请求排队：新一轮，再报
+        assert!(watch.update(
+            true,
+            true,
+            true,
+            t0 + APPEAR + Duration::from_secs(3)
+        ));
+    }
+
+    /// 一轮中途新排的加屏请求：desired 按锁内最新的 extras 重算，不能按回合开头的
+    /// 快照清队，否则刚落队的请求会被误清（之后一次不相干的失败会退还它）
+    #[test]
+    fn a_request_queued_mid_round_survives_reconcile() {
+        // 本机屏在桌面上：base = 0，块数全由手动加屏决定
+        let wants = Wants {
+            sessions: true,
+            ..Wants::default()
+        };
+        let f0 = Facts {
+            enabled: true,
+            physical_active: true,
+            ..Facts::default()
+        };
+        // 回合开头的快照 extras=0：desired=0、0 块接上，"够数"——但那是过期信息
+        assert!(count_reached(&wants, 0, &f0));
+        // 中途真排进了一个请求（最新 extras=1）：desired=1、0 块接上，不清队
+        assert!(!count_reached(&wants, 1, &f0));
+        // 1 块接上了：够数，可以兑现清队
+        let f1 = Facts {
+            enabled: true,
+            physical_active: true,
+            virtual_connected: 1,
+            ..Facts::default()
+        };
+        assert!(count_reached(&wants, 1, &f1));
+    }
+
+    /// “缺屏”的判据：没启用、没认出来、认出来没接上桌面都算缺；接上了不缺；
+    /// 没有显示需求、防窥、查不到拓扑都不算
+    #[test]
+    fn absence_covers_enabled_not_connected_and_not_on_desktop() {
+        let wants = Wants {
+            sessions: true,
+            ..Wants::default()
+        };
+        // 设备没启用
+        assert!(is_absent(&wants, Some(&Facts::default())));
+        // 启用了但没认出来
+        let enabled = Facts {
+            enabled: true,
+            ..Facts::default()
+        };
+        assert!(is_absent(&wants, Some(&enabled)));
+        // 认出来了但没接上桌面
+        let connected = Facts {
+            enabled: true,
+            virtual_connected: 1,
+            ..Facts::default()
+        };
+        assert!(is_absent(&wants, Some(&connected)));
+        // 接上桌面了：不缺
+        let on_desktop = Facts {
+            virtual_active: 1,
+            ..connected
+        };
+        assert!(!is_absent(&wants, Some(&on_desktop)));
+        // 没有显示需求（本机屏在桌面、没会话没手动加屏）：不缺
+        let idle = Wants::default();
+        assert!(!is_absent(&idle, Some(&Facts::default())));
+        // 防窥不算缺屏（防窥有自己的失败判定）
+        let private = Wants {
+            sessions: true,
+            privacy: true,
+            ..Wants::default()
+        };
+        assert!(!is_absent(&private, Some(&Facts::default())));
+        // 查不到拓扑：不算缺屏（计时保不保持由 [`AbsentWatch::update`] 决定）
+        assert!(!is_absent(&wants, None));
     }
 }

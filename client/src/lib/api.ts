@@ -16,6 +16,7 @@ import { webBackend } from "./backend/web";
 import type { MediaView, ViewOutput } from "./console";
 import type { LocalFiles } from "./files";
 import type { Lang } from "./i18n";
+import type { ModifierMap } from "./modifier-map";
 import type { ThemePref } from "./theme";
 import type { VisibilityWindow } from "./visibility";
 import type { Wallpaper } from "./wallpaper";
@@ -395,7 +396,15 @@ export interface SavedDevice {
   quality: QualitySettings | null;
   /** 上次用的鼠标模式；没有（自动、之前的版本、网页版刚记下的）就是自动 */
   mouse?: MouseMode | null;
-  /** 操作这台 Mac 时互换物理 Ctrl 和 Command 键，默认关闭 */
+  /**
+   * 操作这台电脑时本机修饰键的映射（Ctrl / Alt / ⌘ / Shift，见 lib/modifier-map.ts）；
+   * 没有就是默认（每个键都发成它自己）。旧配置里的 `swapCtrlCommand` 由 Rust 端读出来时换成了这里
+   */
+  modifierMap?: ModifierMap | null;
+  /**
+   * 旧版本的"互换 Ctrl 和 ⌘ Command"：只有读旧配置时才会出现（见 devices.ts 的 deviceModifierMap），
+   * 新保存的一律写 modifierMap
+   */
   swapCtrlCommand?: boolean;
   /** 新建远程桌面时请求防窥。实际状态、是否允许和防窥方式仍由对方决定。 */
   autoPrivacy?: boolean;
@@ -672,7 +681,8 @@ export type InputEvent =
   | { type: "mouseDelta"; dx: number; dy: number }
   | { type: "mouseButton"; button: MouseButton; down: boolean }
   | { type: "wheel"; dx: number; dy: number }
-  | { type: "key"; code: string; down: boolean }
+  /** capsLock：控制端在按键时读到的锁定状态，省略时只转发物理键 */
+  | { type: "key"; code: string; down: boolean; capsLock?: boolean }
   | { type: "text"; text: string }
   /** 触摸点（只发给能接收触摸的被控端；控制台用鼠标，不发） */
   | { type: "touch"; id: number; phase: TouchPhase; x: number; y: number }

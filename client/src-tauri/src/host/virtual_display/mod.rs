@@ -136,8 +136,11 @@ struct Hub {
     privacy: watch::Sender<Privacy>,
     /// 改过显示设置、启用停用过虚拟显示器就加一：会话据此马上重新列出显示器
     displays: watch::Sender<u64>,
-    /// 异步加 / 关虚拟显示器失败的原因：同步校验失败由会话直接回传，异步的走这里告诉控制端
-    failure: watch::Sender<Option<(VirtualDisplayAction, String)>>,
+    /// 异步加 / 关虚拟显示器失败的原因：同步校验失败由会话直接回传，异步的走这里告诉控制端。
+    /// 带发起会话的 id（能定位到具体那次加 / 关屏请求时），只转给那个会话；拓扑维护失败或
+    /// 队列里没有对应请求时为 None，广播给所有可交互会话。
+    /// 只留最近一条：两次失败挨得太近时前一条会被覆盖掉送不到（前端有本地超时兜底）
+    failure: watch::Sender<Option<(Option<u64>, VirtualDisplayAction, String)>>,
 }
 
 /// 各会话枚举的是同一个桌面，只保留最近的报告。报告者退出、停止报告或看到本机屏就不再干预补屏。
@@ -161,9 +164,14 @@ struct Wanted {
     extensions: HashMap<u64, Extension>,
     /// 控制端手动要的虚拟显示器（每个会话几块；会话结束就还回去）。与 extend 真叠加：独立桌面里也能有这几块
     extras: HashMap<u64, u8>,
-    /// 还没得到结果的加屏请求（按发出顺序）：补屏失败时把最早的一次还回去（见 [`Wanted::rollback_add`]）。
-    /// 用队列而不是一个槽：控制端可能连着点两次，失败时两次都得还，不能只还最后一次。
+    /// 还没得到结果的加屏请求（按发出顺序）：补屏失败时把最近一次还回去（见 [`Wanted::rollback_add`]），
+    /// 接够块数就整队作废（见 [`Wanted::reconcile_pending`]）。
+    /// 用队列而不是一个槽：控制端可能连着点两次，失败时两次都得还，不能只还一次。
     pending_add: VecDeque<u64>,
+    /// 还没得到结果的关屏请求（按发出顺序）：关屏失败的通知只转给最近发起的那次会话
+    /// （见 [`report_failure`]），接够块数就整队作废（见 [`Wanted::reconcile_pending`]）。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pending_remove: VecDeque<u64>,
     /// 第一个使用者决定尺寸，独占时可以交换宽高。旧控制端没有指定尺寸。
     extension_size: Option<ExtensionResolution>,
     /// 本机的连接策略，与当前是否正在防窥分开。
@@ -514,22 +522,38 @@ impl Wanted {
         HUB.wake.notify_all();
     }
 
-    /// 一次加屏失败：把最早那次请求还回去，别让 `extras` 空涨到上限。
+    /// 一次加屏失败：把最近那次没着落的请求还回去，别让 `extras` 空涨到上限。
+    /// 返回还掉的会话 id（队列空为 None）：失败通知只转给那个会话。
     ///
-    /// 只回滚队首一次：manager 每 500ms 都会重试、每次都报失败，不能每次都减，
-    /// 否则会把控制端后来成功加的也减掉。多个还没出结果的请求各占队列一项，
-    /// 各回滚一次；控制端若继续自动补，会再走一次 add、重新入队。
+    /// 只回滚一次：manager 每 500ms 都会重试、每次都报失败，不能每次都减，
+    /// 否则会把控制端后来成功加的也减掉。还最近一次而不是最早一次：正在重试的
+    /// 就是最新那个请求。多个还没出结果的请求各占队列一项，各回滚一次；
+    /// 控制端若继续自动补，会再走一次 add、重新入队。
     #[cfg_attr(not(windows), allow(dead_code))]
-    fn rollback_add(&mut self) {
-        let Some(sid) = self.pending_add.pop_front() else {
-            return;
-        };
+    fn rollback_add(&mut self) -> Option<u64> {
+        let sid = self.pending_add.pop_back()?;
         if let Some(n) = self.extras.get_mut(&sid) {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 self.extras.remove(&sid);
             }
         }
+        Some(sid)
+    }
+
+    /// 桌面上的虚拟显示器已接够目标块数：还没着落的加 / 关屏请求其实都兑现了，整队作废。
+    /// 不清的话，陈旧的请求会在之后一次毫不相干的失败时被退还——把已经接上的
+    /// `extras` 误减掉，还会把失败通知转给早已不需要它的会话。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn reconcile_pending(&mut self) {
+        self.pending_add.clear();
+        self.pending_remove.clear();
+    }
+
+    /// 这次关屏失败该转给哪个会话：最近发起的那次（队列空为 None，维持广播）
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn take_pending_remove(&mut self) -> Option<u64> {
+        self.pending_remove.pop_back()
     }
 
     /// 这个会话取消了一次还没出结果的加屏（例如控制端又点了关闭）：
@@ -559,6 +583,49 @@ static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
     displays: watch::Sender::new(0),
     failure: watch::Sender::new(None),
 });
+
+/// 虚拟显示器第一次出现在桌面上的顺序（控制端标签按这个顺序排在最后）。
+/// MttVDD 改块数会停用/启用整组设备，名字会短暂消失；这里不删旧名字，新名字追加到末尾，
+/// 保证新加的那块排在已有虚拟显示器后面。消失的名字会积累（Windows 重装驱动后可能改名），
+/// 所以只保留最近 [`ORDER_KEEP`] 个不在桌面上的历史名字，更早的丢掉——它们已经没有排序意义。
+#[cfg(windows)]
+static VIRTUAL_ORDER: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// 历史名字里最多留几个"已经不在桌面上"的：桌面上同时最多 [`MAX_VIRTUAL`] 块，
+/// 给短暂消失的名字留出等量的余量就够排序用了
+#[cfg(windows)]
+const ORDER_KEEP: usize = MAX_VIRTUAL as usize * 2;
+
+/// 把当前桌面上的虚拟显示器名字合进历史顺序：新名字追加，消失的名字留着（重配时会短暂消失，
+/// 攒得太多就丢最早的），返回值只含现在还在的，按第一次出现的先后排。
+#[cfg(windows)]
+fn merge_virtual_order(order: &mut Vec<String>, current: &[String]) -> Vec<String> {
+    for name in current {
+        if !order.contains(name) {
+            order.push(name.clone());
+        }
+    }
+    let stale = order.iter().filter(|name| !current.contains(name)).count();
+    if stale > ORDER_KEEP {
+        // 丢最早的消失名字；还在桌面上的一个都不动
+        let mut drop = stale - ORDER_KEEP;
+        order.retain(|name| {
+            if current.contains(name) {
+                true
+            } else if drop > 0 {
+                drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    order
+        .iter()
+        .filter(|name| current.contains(*name))
+        .cloned()
+        .collect()
+}
 
 fn privacy_status(w: &Wanted, now: Instant) -> Privacy {
     let (state, detail) = if w.policy == PrivacyPolicy::Disabled {
@@ -631,15 +698,20 @@ fn failed(w: &mut Wanted, detail: String) {
 /// `rollback` 只在“这次失败确实对应一次加屏请求”时为 true。自动补屏里的撤下旧显示器、
 /// 接上虚拟显示器等维护动作也会失败，那些失败不该把控制端刚发的加屏请求还回去——
 /// MSI 那台机器上就是这类连带失败把第一次点击的计数抹掉了。
+///
+/// 通知只转给发起那次请求的会话（加屏：被回滚的请求；关屏：[`Wanted::pending_remove`]
+/// 里最近的一次）；定位不到具体请求（拓扑维护失败、队列已空）才广播给所有可交互会话。
 #[cfg(windows)]
 pub(super) fn report_failure(action: VirtualDisplayAction, detail: String, rollback: bool) {
     tracing::warn!("virtual display {action:?} failed: {detail}");
     // 调用方没持有 wants 锁（manager 在循环开头就释放了），这里可以安全加锁。
+    // 失败的那次请求属于哪个会话：失败通知只转给它，别打扰其它会话
+    let mut sid = None;
+    let mut w = HUB.wants.lock().unwrap();
     if rollback && action == VirtualDisplayAction::Add {
-        let mut w = HUB.wants.lock().unwrap();
-        let before = w.extras.values().copied().sum::<u8>();
-        w.rollback_add();
-        let after = w.extras.values().copied().sum::<u8>();
+        let before = w.extras.values().copied().fold(0u8, |n, x| n.saturating_add(x));
+        sid = w.rollback_add();
+        let after = w.extras.values().copied().fold(0u8, |n, x| n.saturating_add(x));
         if before != after {
             tracing::warn!(
                 before,
@@ -649,9 +721,11 @@ pub(super) fn report_failure(action: VirtualDisplayAction, detail: String, rollb
             publish(&w);
             w.poke();
         }
+    } else if action == VirtualDisplayAction::Remove {
+        sid = w.take_pending_remove();
     }
     // send_modify 每次都通知（send 遇到相同值会静默）；重复失败也要让控制端知道
-    let _ = HUB.failure.send_modify(|v| *v = Some((action, detail)));
+    let _ = HUB.failure.send_modify(|v| *v = Some((sid, action, detail)));
 }
 
 /// 一个会话对虚拟显示器的需要（见模块说明）。丢掉时离开
@@ -682,6 +756,32 @@ pub fn max_virtual_displays() -> u8 {
     #[cfg(not(windows))]
     {
         0
+    }
+}
+
+/// 桌面上现在的虚拟显示器，按桌面位置从左到右排。
+#[cfg(windows)]
+fn current_virtual_names() -> Vec<String> {
+    topology::virtual_names_in_order()
+}
+#[cfg(not(windows))]
+fn current_virtual_names() -> Vec<String> {
+    Vec::new()
+}
+
+/// 桌面上的虚拟显示器，按第一次出现的顺序排（控制端标签把新加的放在已有显示器后面）。
+/// 只给显示列表排序用，不改变 Windows 里的实际桌面位置。
+pub fn ordered_virtual_names() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        // CCD 查询慢：先在锁外拿到当前名字，别拿着 VIRTUAL_ORDER 的锁去查
+        let current = current_virtual_names();
+        let mut order = VIRTUAL_ORDER.lock().unwrap();
+        merge_virtual_order(&mut order, &current)
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
 }
 
@@ -809,8 +909,9 @@ impl Lease {
         HUB.displays.subscribe()
     }
 
-    /// 异步加 / 关虚拟显示器失败的原因变了（失败时给控制端发 `VirtualDisplayFailed`）
-    pub fn failures(&self) -> watch::Receiver<Option<(VirtualDisplayAction, String)>> {
+    /// 异步加 / 关虚拟显示器失败的原因变了（失败时给控制端发 `VirtualDisplayFailed`）。
+    /// 值里的会话 id：能定位到具体那次加屏请求时带上，只转给那个会话；None 为广播
+    pub fn failures(&self) -> watch::Receiver<Option<(Option<u64>, VirtualDisplayAction, String)>> {
         HUB.failure.subscribe()
     }
 
@@ -885,6 +986,8 @@ impl Lease {
         };
         // 这次加屏如果还没出结果，用户已经改主意关掉了：失败时不能再把它当加屏请求回滚
         w.forget_pending_add(self.session_id);
+        // 记下这次关屏：管理线程停启失败时，通知只转给发起的会话（见 `report_failure`）
+        w.pending_remove.push_back(self.session_id);
         tracing::info!(
             session_id = self.session_id,
             index,
@@ -930,6 +1033,7 @@ impl Drop for Lease {
         // 这个会话加的多屏还回去（管理线程按新的块数重来），待回滚队列里也去掉它
         w.extras.remove(&self.session_id);
         w.pending_add.retain(|&s| s != self.session_id);
+        w.pending_remove.retain(|&s| s != self.session_id);
         if extended && w.extending() {
             displays_changed();
         }
@@ -1162,6 +1266,77 @@ mod tests {
         assert_eq!(w.capture(t), Capture::Other);
         assert!(w.sessions(t));
         assert!(!w.sessions(t + SESSION_LINGER));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_add_refunds_the_latest_request_until_reconciled() {
+        let mut w = Wanted::default();
+        // 会话 1、2 各要了一块，都还没出结果
+        w.pending_add.push_back(1);
+        w.pending_add.push_back(2);
+        w.extras.insert(1, 1);
+        w.extras.insert(2, 1);
+        // 失败退还最近一次（正在重试的就是它），不是最早一次
+        assert_eq!(w.rollback_add(), Some(2));
+        assert_eq!(w.extras.get(&2), None);
+        assert_eq!(w.extras.get(&1), Some(&1));
+        // 驱动一直失败：第二次退还另一次，不能碰已经接上的
+        assert_eq!(w.rollback_add(), Some(1));
+        assert_eq!(w.extras.get(&1), None);
+        assert_eq!(w.rollback_add(), None, "队列空了就不再退");
+
+        // 接够块数后整队作废：之后一次不相干的失败不能减掉已接上的 extras
+        let mut w = Wanted::default();
+        w.pending_add.push_back(1);
+        w.extras.insert(1, 2);
+        w.reconcile_pending();
+        assert!(w.pending_add.is_empty());
+        assert_eq!(w.rollback_add(), None);
+        assert_eq!(w.extras.get(&1), Some(&2));
+
+        // 关屏失败的通知定向到最近发起的那次请求，接够块数后两个队列一起作废
+        let mut w = Wanted::default();
+        w.pending_remove.push_back(1);
+        w.pending_remove.push_back(2);
+        w.pending_remove.push_back(3);
+        assert_eq!(w.take_pending_remove(), Some(3));
+        assert_eq!(w.take_pending_remove(), Some(2));
+        w.pending_remove.push_back(4);
+        w.pending_add.push_back(5);
+        w.reconcile_pending();
+        assert!(w.pending_remove.is_empty());
+        assert!(w.pending_add.is_empty());
+        assert_eq!(w.take_pending_remove(), None);
+    }
+
+    /// 历史顺序里消失的名字攒太多就丢最早的，还在桌面上的一个都不动
+    #[cfg(windows)]
+    #[test]
+    fn stale_names_in_the_virtual_order_are_dropped_oldest_first() {
+        let mut order = Vec::new();
+        let cur = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // 桌面上 2 块，历史里堆了 ORDER_KEEP + 3 个消失的名字：丢最早的 3 个
+        order = (0..ORDER_KEEP + 3).map(|i| format!("gone{i}")).collect();
+        order.push("on".into());
+        order.push("mid".into());
+        let kept = merge_virtual_order(&mut order, &cur(&["on", "mid"]));
+        assert_eq!(kept, vec!["on".to_string(), "mid".to_string()]);
+        // 消失的名字最多留 ORDER_KEEP 个，还是按第一次出现的顺序
+        let stale: Vec<String> = order
+            .iter()
+            .filter(|n| n.starts_with("gone"))
+            .cloned()
+            .collect();
+        assert_eq!(stale.len(), ORDER_KEEP);
+        assert_eq!(stale.first().unwrap(), "gone3");
+        assert_eq!(order.last().unwrap(), "mid", "还在桌面上的名字永远保留");
+
+        // 新出现的名字追加到末尾，不影响排序
+        let kept = merge_virtual_order(&mut order, &cur(&["on", "mid", "new"]));
+        assert_eq!(kept, vec!["on".to_string(), "mid".to_string(), "new".to_string()]);
+        assert_eq!(order.last().unwrap(), "new");
     }
 
     #[cfg(any(windows, target_os = "macos"))]

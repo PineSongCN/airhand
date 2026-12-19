@@ -34,10 +34,23 @@
 - `1637f3c` fix(host): activate connected virtual display on lid-closed laptops
 
 **需要评估**：
-- [ ] 检查 sync-v2 是否已有类似的编译修复
+- [x] 检查 sync-v2 是否已有类似的编译修复
 - [ ] 评估补屏失败诊断开销是否需要优化
-- [ ] 评估合盖笔记本场景是否需要支持
-- [ ] 决定是否移植这些修复
+- [ ] 评估合盖笔记本场景是否需要支持（`1637f3c`，尚未核实）
+
+**核实结论（黑屏修复重做）**：`fill_in` 那条链路已被上游 `Capture` 枚举取代，不再移植——
+
+| fork 原改动 | 处置 |
+| --- | --- |
+| `Lease::ensure_fill_in()` | 不做：`session.rs` 的 `report_displays(listed, fill_in)` 已覆盖 |
+| `Wanted.fill_in` / `plan::Wants.fill_in` | 不做：`Wants.capture`（`Capture::Empty` / `VirtualOnly`）已覆盖，且带抖动抑制与过期守卫 |
+| `desired()` 里加 `\|\| wants.fill_in` | 不做：会污染块数计算，和 `enable_fill` 状态机打架 |
+| manager 里 `set_enabled(true)` 兜底 | 不做：`plan::without_topology()` 已覆盖，手写会绕开 `probing` / `enable_retry_at` 节流 |
+
+仍缺失且必要的只有 `topology::query()` 的加固，已重做：`QDC_ALL_PATHS` 报 `0x80070057` 时降级到
+`QDC_ONLY_ACTIVE_PATHS`、空路径集当成"桌面没有显示器"这个正面事实而非 API 失败、逐档累积原始错误码。
+`QDC_VIRTUAL_MODE_AWARE` 不进阶梯——它会换掉 `sourceInfo` 联合体布局，而 `source_mode_idx()` 读的是
+`modeInfoIdx`，只有不带该 flag 时才成立（fork 当年的 VMA 分支本就是死代码，无调用点）。
 
 **影响**：性能优化和特定硬件场景支持，非核心功能。
 

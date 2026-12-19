@@ -351,7 +351,7 @@ struct Desktop {
     privacy_changes: watch::Receiver<Privacy>,
     display_changes: watch::Receiver<u64>,
     /// 异步补屏失败的原因（管理线程报上来的，同步校验失败在请求处理处直接回）
-    virtual_failures: watch::Receiver<Option<(VirtualDisplayAction, String)>>,
+    virtual_failures: watch::Receiver<Option<(Option<u64>, VirtualDisplayAction, String)>>,
     /// 告诉过控制端的防窥状态（一样的不再发）
     privacy_sent: Option<Privacy>,
     extension_sent: Option<(ExtensionState, Option<bool>, bool)>,
@@ -1135,8 +1135,16 @@ impl Platform for Desktop {
             if let Some(injector) = &mut self.injector {
                 injector.handle(
                     vec![
-                        InputEvent::Key { code: "NumLock".into(), down: true },
-                        InputEvent::Key { code: "NumLock".into(), down: false },
+                        InputEvent::Key {
+                            code: "NumLock".into(),
+                            down: true,
+                            caps_lock: None,
+                        },
+                        InputEvent::Key {
+                            code: "NumLock".into(),
+                            down: false,
+                            caps_lock: None,
+                        },
                     ],
                     &displays,
                 );
@@ -1310,8 +1318,8 @@ impl Platform for Desktop {
                 }
             }
             Request::AddVirtualDisplay => {
-                // 没有可采集的显示器时控制端也会自动发这个：能补就补，补不了就告诉控制端为什么
-                // （否则控制端只会转圈，然后什么也没发生）
+                // 控制端在 tab 上点“+”时才会发这个（无屏时由被控端自动补屏，不再靠控制端发命令）：
+                // 同步加不上就把原因回给发起的会话，别让它白等超时
                 if let Err(detail) = self.screens.add_virtual_display() {
                     self.out.send(&notice(Notice::VirtualDisplayFailed {
                         detail,
@@ -1366,8 +1374,9 @@ impl Platform for Desktop {
             _ = self.mic.owner.changed(), if !self.view_only && self.mic.waiting() => Tick::MicCheck,
             _ = self.mic.tick.tick(), if self.mic.missing() => Tick::MicCheck,
             _ = self.privacy_changes.changed(), if self.identity.is_none() && !self.view_only && self.extension.is_none() => Tick::Privacy,
-            // 异步补屏失败：把被控端的具体原因回给控制端，别让它只等超时
-            _ = self.virtual_failures.changed() => Tick::VirtualDisplayFailed,
+            // 异步补屏失败：把被控端的具体原因回给控制端，别让它只等超时。
+            // 只看不给操作的会话（view_only）不加屏也不需要知道补屏失败
+            _ = self.virtual_failures.changed(), if !self.view_only => Tick::VirtualDisplayFailed,
             // 虚拟显示器改了显示设置：马上重新列出显示器，不等定时检查
             _ = self.display_changes.changed() => Tick::Displays,
             () = awdl_due(&mut self.awdl_tick) => Tick::Awdl,
@@ -1491,7 +1500,11 @@ impl Platform for Desktop {
                 self.sync_annotations(false)?;
             }
             Tick::VirtualDisplayFailed => {
-                if let Some((action, detail)) = self.virtual_failures.borrow_and_update().clone() {
+                // 失败可能属于别的会话的加屏请求：只转给发起的那个会话；
+                // 拓扑维护失败没有具体请求（sid 为 None），广播
+                if let Some((sid, action, detail)) = self.virtual_failures.borrow_and_update().clone()
+                    && sid.is_none_or(|s| s == self.session_id)
+                {
                     self.out
                         .send(&notice(Notice::VirtualDisplayFailed { detail, action }))?;
                 }

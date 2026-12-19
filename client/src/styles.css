@@ -138,6 +138,16 @@ body,
 body {
   font-size: var(--type-body);
 }
+/* WebView2 冷启动时先画出不依赖图片和玻璃滤镜的首帧。React 挂载后自动让位。 */
+.os-win #root:empty::before {
+  content: "Airhand";
+  display: grid;
+  place-content: center;
+  height: 100%;
+  color: var(--primary);
+  font-size: var(--type-title);
+  font-weight: 600;
+}
 button {
   font: inherit;
   color: inherit;
@@ -1464,6 +1474,55 @@ kbd {
 .mouse-menu .dd-title,
 .scale-menu .dd-title {
   padding: 6px 10px 4px;
+}
+/* 修饰键映射：一行一个本机的键，右边选发给对方的哪个键 */
+.keys-menu {
+  min-width: 300px;
+}
+.keys-menu .dd-title {
+  padding: 6px 11px 0;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.dd-item.modifier {
+  padding-top: 4px;
+  padding-bottom: 4px;
+  cursor: default;
+}
+.dd-select {
+  flex: none;
+  max-width: 170px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-2);
+  background: var(--sunken);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-2) 50%),
+    linear-gradient(135deg, var(--text-2) 50%, transparent 50%);
+  background-position:
+    calc(100% - 14px) calc(50% + 1px),
+    calc(100% - 9px) calc(50% + 1px);
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  padding-right: 26px;
+}
+.dd-select:hover {
+  border-color: var(--text-3);
+}
+.dd-select:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.dd-select option {
+  background: var(--surface);
+  color: var(--text);
 }
 .dd-item.mode {
   justify-content: flex-start;

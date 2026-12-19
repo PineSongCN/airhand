@@ -13,7 +13,8 @@ import * as media from "../src/lib/media.ts";
 import { hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
 import { RemoteInput } from "../src/lib/input.ts";
 import { LocalCursor } from "../src/lib/cursor.ts";
-import { sameDevice } from "../src/lib/devices.ts";
+import { deviceModifierMap, sameDevice } from "../src/lib/devices.ts";
+import { defaultModifierMap, sameModifierMap, setModifierKind } from "../src/lib/modifier-map.ts";
 
 /** 沙箱里建的对象原型不同，按 JSON 比较 */
 const plain = (v: unknown) => JSON.parse(JSON.stringify(v));
@@ -79,6 +80,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
       rumble: (_s: any, pad: number, large: number, small: number) => calls.push(["rumble", pad, large, small]),
     },
     toProblem: (e: any) => e,
+    deviceModifierMap, defaultModifierMap, sameModifierMap, setModifierKind,
     api: {
       kind: "desktop",
       connect: (c: any, o: any, _view: any, onEvent: any, clipboard: boolean) => {
@@ -495,6 +497,7 @@ test("弹出窗口：一个显示器放到单独的窗口里，主窗口拼剩�
   const p = fakePopout(1920, 1080);
   s.attachPopout("B", p);
   assert.equal(s.isPopped(1), true);
+  assert.equal(s.popouts.get("B").input.shouldSyncCapsLock(), true, "握手之后打开的窗口也同步 Caps Lock");
   assert.equal(s.canPopOut(0), false, "主窗口里只剩 A 了");
   // B 的那一路换了一个在弹出窗口里的 canvas 交给 Worker
   assert.deepEqual(added.at(-1), [1, p]);
@@ -2364,4 +2367,62 @@ test("对方电脑被标记成 Windows To Go 的提示：不盖住别的提示�
   other.onEvent({ type: "notice", notice: { kind: "noDisplays" } });
   other.onEvent({ type: "notice", notice: { kind: "windowsToGo" } });
   assert.equal(other.notice?.kind, "noDisplays");
+});
+
+const virtHello = (s: any, max: number) => s.onEvent({
+  type: "hello", hostname: "PC", os: "Windows", platform: "windows", displays: [], current: 0,
+  shown: [], maxStreams: 1, actions: [], codecs: ["h264"], maxVirtualDisplays: max,
+});
+
+test("没有显示器时：能加的由对方自动补屏，控制端不重复发命令；不能加的才报\"没有显示器\"", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  Object.assign(s, { sid: 7, state: "live", notice: null });
+  const added = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "addVirtualDisplay");
+
+  // 对方能加（能力 > 0）：空列表不触发加屏命令——对方没本机屏时会自己自动补一块，
+  // 再发命令就给 extras +1 叠成两块；改块数中途的短暂空列表也会被反复累加到上限
+  virtHello(s, 4);
+  s.onEvent({ type: "displays", displays: [], current: 0, shown: [] });
+  assert.deepEqual(added(), []);
+  assert.equal(s.notice, null);
+  // 对方开局报"没有显示器"：能补就咽下（补不出来对方会发 VirtualDisplayFailed）
+  s.onEvent({ type: "notice", notice: { kind: "noDisplays" } });
+  assert.equal(s.notice, null);
+  assert.deepEqual(added(), []);
+
+  // 对方不能加（能力 0：手机 / macOS / 没装驱动）：报"没有显示器"，也不发命令
+  virtHello(s, 0);
+  s.onEvent({ type: "displays", displays: [], current: 0, shown: [] });
+  assert.equal(s.notice?.kind, "noDisplays");
+  assert.deepEqual(added(), []);
+});
+
+test("虚拟屏等待状态：上限以对方声明的能力为准，断开和新握手都作废等待，到上限不再发命令", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  Object.assign(s, { sid: 7, state: "live" });
+  const added = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "addVirtualDisplay");
+  virtHello(s, 4);
+  assert.equal(s.virtualDisplayLimit, 4);
+
+  // 点了"+"在等回话
+  s.addVirtualDisplay();
+  assert.equal(s.addingVirtualDisplay, true);
+  assert.equal(added().length, 1);
+  // 断开：作废等待状态（旧代码不清，重连后按钮一直锁着、旧定时器还会弹提示）
+  s.onEvent({ type: "closed", reason: { kind: "serverLost" }, retry: true });
+  assert.equal(s.addingVirtualDisplay, false);
+  // 重连握手：还是干净的，马上能再点
+  Object.assign(s, { sid: 7, state: "live" });
+  virtHello(s, 4);
+  s.addVirtualDisplay();
+  assert.equal(added().length, 2);
+
+  // 屏出来了：结束等待；到上限后再点：不发命令（界面此时给 toast）
+  const virt = (i: number) => ({ index: i, name: `V${i}`, width: 1920, height: 1080, primary: false, virtual: true });
+  s.onEvent({ type: "displays", displays: [virt(0), virt(1), virt(2), virt(3)], current: 0, shown: [0, 1, 2, 3] });
+  assert.equal(s.addingVirtualDisplay, false);
+  s.addVirtualDisplay();
+  assert.equal(added().length, 2, "到上限不该再发命令");
 });

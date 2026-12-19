@@ -120,6 +120,7 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
             width: m.width as u32,
             height: m.height as u32,
             primary: m.primary,
+            virtual_display: false,
         })
         .collect())
 }

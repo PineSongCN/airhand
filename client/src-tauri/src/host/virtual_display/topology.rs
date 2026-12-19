@@ -19,7 +19,9 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_NO_SUCH_DEVNODE, CR_SUCCESS,
 };
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID, POINTL};
+use windows::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, LUID, POINTL,
+};
 use windows::Win32::Graphics::Gdi::{
     CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
     DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID, DM_DISPLAYFREQUENCY,
@@ -36,34 +38,96 @@ struct Config {
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
 }
 
+/// CCD 查询的降级顺序：先按调用方要的 flags 查，`QDC_ALL_PATHS` 查不动时退到只查活动路径。
+///
+/// 停在 `CM_PROB_DISABLED` 的虚拟显示器、卸载残留、RDP 的幽灵适配器，会让
+/// `QueryDisplayConfig` 稳定报 `ERROR_INVALID_PARAMETER (0x80070057)`：CCD 凑不出完整的
+/// source→target 路径时，把"没有可查的路径"复用成了参数错误。这不是传参错了，原地重试
+/// 同一个调用没有意义，只能换一档。幽灵和禁用设备的路径多是非活动的，所以
+/// `QDC_ONLY_ACTIVE_PATHS` 这一档通常能成功；代价是拿不到"已认出但没上桌面"的路径，
+/// `Step::Activate` 那次会跳过，`virtual_connected` / `physical_connected` 也会少数。
+///
+/// 只有这一个错误码才降级，见 [`query`]：插拔时的瞬时错误必须照旧冒泡。
+///
+/// 不要把 `QDC_VIRTUAL_MODE_AWARE` 也列进来：它会换掉 `sourceInfo` 联合体的布局，
+/// 而 [`source_mode_idx`] 读的是 `modeInfoIdx`，只有不带这个 flag 时才成立。
+fn query_attempts(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Vec<QUERY_DISPLAY_CONFIG_FLAGS> {
+    let mut attempts = vec![flags];
+    if flags.contains(QDC_ALL_PATHS) {
+        attempts.push(QDC_ONLY_ACTIVE_PATHS);
+    }
+    attempts
+}
+
 fn query(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Config> {
-    // 两次调用之间显示器可能变了。一直不稳定时把错误交回管理线程，别卡在这里错过补屏或退出。
-    for _ in 0..3 {
+    let mut errors: Vec<String> = Vec::new();
+    for attempt in query_attempts(flags) {
         let (mut np, mut nm) = (0u32, 0u32);
-        unsafe { GetDisplayConfigBufferSizes(flags, &mut np, &mut nm) }
-            .ok()
-            .context("GetDisplayConfigBufferSizes")?;
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-        let r = unsafe {
-            QueryDisplayConfig(
-                flags,
-                &mut np,
-                paths.as_mut_ptr(),
-                &mut nm,
-                modes.as_mut_ptr(),
-                None,
-            )
-        };
-        if r == ERROR_INSUFFICIENT_BUFFER {
+        let sizes = unsafe { GetDisplayConfigBufferSizes(attempt, &mut np, &mut nm) };
+        if let Err(e) = sizes.ok() {
+            // 插拔时查询会瞬时失败（拔掉 HDMI 时见过 ERROR_GEN_FAILURE），管理线程为此留着
+            // look_failures 节流和 without_topology 那条保守路径。只有 0x57 是幽灵设备那种
+            // 持久错误、换一档才有用；别的错误照旧冒泡，别拿半份拓扑替掉那套节流。
+            if sizes != ERROR_INVALID_PARAMETER {
+                return Err(anyhow::anyhow!("GetDisplayConfigBufferSizes({attempt:?}): {e}"));
+            }
+            errors.push(format!("sizes({attempt:?}): {e}"));
             continue;
         }
-        r.ok().context("QueryDisplayConfig")?;
-        paths.truncate(np as usize);
-        modes.truncate(nm as usize);
-        return Ok(Config { paths, modes });
+        // 一条路径都没有是"桌面上没有显示器"这个正面事实，不是 API 失败：把空缓冲交给
+        // QueryDisplayConfig 反而会得到 0x80070057。让它冒泡出去，管理线程就会整轮丢掉拓扑、
+        // 退到 without_topology 的降级路径，丢掉隔离、扩展和补屏的能力。
+        // 只看 np：有路径就没有 mode 是不合法的状态，真出现了应当报错而不是当成空桌面。
+        if np == 0 {
+            return Ok(Config {
+                paths: Vec::new(),
+                modes: Vec::new(),
+            });
+        }
+        // 两次调用之间显示器可能变了。一直不稳定时把错误交回管理线程，别卡在这里错过补屏或退出。
+        let mut unstable = true;
+        for _ in 0..3 {
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+            let r = unsafe {
+                QueryDisplayConfig(
+                    attempt,
+                    &mut np,
+                    paths.as_mut_ptr(),
+                    &mut nm,
+                    modes.as_mut_ptr(),
+                    None,
+                )
+            };
+            if r == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            unstable = false;
+            match r.ok() {
+                Ok(()) => {
+                    paths.truncate(np as usize);
+                    modes.truncate(nm as usize);
+                    return Ok(Config { paths, modes });
+                }
+                Err(e) if r != ERROR_INVALID_PARAMETER => {
+                    // 同上：瞬时错误不降级，交回管理线程的节流
+                    return Err(anyhow::anyhow!("QueryDisplayConfig({attempt:?}): {e}"));
+                }
+                // 这一档不行，记下原始错误码再试下一档
+                Err(e) => {
+                    errors.push(format!("query({attempt:?}): {e}"));
+                    break;
+                }
+            }
+        }
+        if unstable {
+            errors.push(format!(
+                "query({attempt:?}): repeatedly returned ERROR_INSUFFICIENT_BUFFER"
+            ));
+        }
     }
-    anyhow::bail!("QueryDisplayConfig repeatedly returned ERROR_INSUFFICIENT_BUFFER")
+    // 全档都失败才报错，错误链里带上每一档的原始错误码，便于现场定位。
+    Err(anyhow::anyhow!(errors.join(" | ")))
 }
 
 fn luid_key(l: LUID) -> i64 {
@@ -702,6 +766,36 @@ pub(super) fn virtual_name() -> Option<String> {
     virtual_source().map(|(name, ..)| name.trim_start_matches(r"\\.\").to_string())
 }
 
+/// 当前在桌面上的虚拟显示器，按桌面 x 坐标从左到右排。
+///
+/// 改块数时两块虚拟屏常常是同时出现的，用 HashSet 的遍历顺序会把新加的那块排到旧的前面；
+/// 这里按实际位置给它们定序，再由上层把名字追加到“第一次出现顺序”里。
+pub(super) fn virtual_names_in_order() -> Vec<String> {
+    let cfg = match query(QDC_ONLY_ACTIVE_PATHS) {
+        Ok(cfg) => cfg,
+        Err(_) => return Vec::new(),
+    };
+    let mut displays = Displays::new();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in &cfg.paths {
+        if !active(p) || !displays.is_virtual(p) {
+            continue;
+        }
+        let Some(name) = source_name(p.sourceInfo.adapterId, p.sourceInfo.id) else {
+            continue;
+        };
+        let name = name.trim_start_matches(r"\\.\").to_string();
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let x = source_mode(&cfg, p).map(|m| m.position.x).unwrap_or(0);
+        out.push((x, name));
+    }
+    out.sort_by_key(|(x, _)| *x);
+    out.into_iter().map(|(_, name)| name).collect()
+}
+
 /// 每次写入前重新识别 Airhand 的活动源。不能按“第一个显示器”或缓存的
 /// DISPLAY 编号设置；拓扑变化时它可能已经属于本机，镜像源也不能改。
 fn independent_source() -> Result<(DISPLAYCONFIG_PATH_SOURCE_INFO, DISPLAYCONFIG_SOURCE_MODE)> {
@@ -897,6 +991,19 @@ mod tests {
         assert!(!displays.is_virtual(&panel));
         assert!(displays.is_virtual(&vdd));
         assert!(!displays.is_virtual(&panel));
+    }
+
+    /// CCD 查不动时的降级顺序：`QDC_ALL_PATHS` 退一档，调用方本来就要活动路径时不再降
+    #[test]
+    fn query_degrades_to_active_paths_when_all_paths_is_rejected() {
+        assert_eq!(
+            query_attempts(QDC_ALL_PATHS),
+            vec![QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS]
+        );
+        assert_eq!(
+            query_attempts(QDC_ONLY_ACTIVE_PATHS),
+            vec![QDC_ONLY_ACTIVE_PATHS]
+        );
     }
 
     /// 只读：列出现在的显示器、哪些是虚拟的（`cargo test --lib list_displays -- --ignored --nocapture`）

@@ -127,7 +127,7 @@ impl X11Injector {
                         self.wheel.0 -= WHEEL_STEP * self.wheel.0.signum();
                     }
                 }
-                InputEvent::Key { code, down } => {
+                InputEvent::Key { code, down, .. } => {
                     let Some(kc) = evdev::lookup(code).and_then(|k| u8::try_from(k + 8).ok())
                     else {
                         continue;
@@ -458,6 +458,7 @@ mod tests {
             width: 1280,
             height: 1024,
             primary: false,
+            virtual_display: false,
         };
         assert_eq!(to_root(&d, 0.0, 0.0), (1920, 0));
         assert_eq!(to_root(&d, 1.0, 1.0), (3199, 1023));

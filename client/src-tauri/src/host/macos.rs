@@ -292,6 +292,7 @@ pub fn display_infos() -> Vec<DisplayInfo> {
             width: d.width,
             height: d.height,
             primary: d.primary,
+            virtual_display: false,
         })
         .collect()
 }

@@ -1164,11 +1164,14 @@ pub enum ControllerMsg {
         action: Annotation,
     },
     /// 请被控端加一块虚拟显示器：没接显示器（或显示器关了电源）时补屏，也可以手动多开一块。
-    /// 被控端不支持、或者已经到上限时什么也不做（能加几块在握手的 `max_virtual_displays` 里说了）
+    /// 被控端不支持、或者已经到上限时不会加，并以 `VirtualDisplayFailed` 回原因
+    /// （能加几块在握手的 `max_virtual_displays` 里说了）
     #[n(23)]
     AddVirtualDisplay,
-    /// 关掉被控端加出来的第 `index` 块虚拟显示器（按控制端看到的显示器序号）。
-    /// 被控端不支持、或者那块不是虚拟显示器时什么也不做
+    /// 请被控端把这个会话加的虚拟显示器还回去一块。`index` 是控制端看到的显示器序号，
+    /// 只用于日志对账：被控端只记“这个会话加了几块”、不记具体是哪几块（虚拟显示器的
+    /// 名字会被 Windows 重排），实际还的是该会话自己的一次加屏。会话已结束、或这个
+    /// 会话没有可还的加屏时，以 `VirtualDisplayFailed` 回原因
     #[n(24)]
     RemoveVirtualDisplay {
         #[n(0)]
@@ -1448,6 +1451,12 @@ pub enum InputEvent {
         code: String,
         #[n(1)]
         down: bool,
+        /// 控制端在这个事件上读到的 Caps Lock 状态。普通键在按下前对齐；CapsLock 自身
+        /// 两个边沿都带，支持同步的被控端只按松开时的状态对齐，不再另外翻转一次。
+        /// 跟着按键走，丢弃过时输入后下一键也能校正。旧版本忽略这个字段，仍收到完整的按键。
+        #[n(2)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caps_lock: Option<bool>,
     },
     /// 直接输入一段 Unicode 文本
     #[n(5)]
@@ -1574,6 +1583,45 @@ impl InputEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_caps_lock_is_optional_in_both_directions() {
+        // v10 原来的按键：旧被控端仍须收到 CapsLock 的按下和松开。
+        #[derive(Encode, Decode, Debug, PartialEq)]
+        enum OldInput {
+            #[n(4)]
+            Key {
+                #[n(0)]
+                code: String,
+                #[n(1)]
+                down: bool,
+            },
+        }
+        for down in [true, false] {
+            let old = OldInput::Key {
+                code: "CapsLock".into(),
+                down,
+            };
+            let key = |caps_lock| InputEvent::Key {
+                code: "CapsLock".into(),
+                down,
+                caps_lock,
+            };
+            let bytes = minicbor::to_vec(&old).unwrap();
+            assert_eq!(minicbor::decode::<InputEvent>(&bytes).unwrap(), key(None));
+            assert_eq!(minicbor::to_vec(key(None)).unwrap(), bytes);
+            let mut json = serde_json::json!({"type":"key", "code":"CapsLock", "down":down});
+            assert_eq!(serde_json::to_value(key(None)).unwrap(), json);
+            for on in [true, false] {
+                json["capsLock"] = on.into();
+                let event: InputEvent = serde_json::from_value(json.clone()).unwrap();
+                assert_eq!(event, key(Some(on)));
+                let bytes = minicbor::to_vec(&event).unwrap();
+                assert_eq!(minicbor::decode::<InputEvent>(&bytes).unwrap(), event);
+                assert_eq!(minicbor::decode::<OldInput>(&bytes).unwrap(), old);
+            }
+        }
+    }
 
     #[test]
     fn coalesce_keeps_order_and_sums_deltas() {

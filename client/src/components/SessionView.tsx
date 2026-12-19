@@ -19,6 +19,12 @@ import { OS } from "../lib/platform";
 import { errorText, gamepadHint, noticeText, sessionStateText } from "../lib/messages";
 import { CODEC_LABEL } from "../lib/presets";
 import { SCROLL_STYLES } from "../lib/scroll-style";
+import {
+  isDefaultModifierMap,
+  MODIFIER_KINDS,
+  targetOf,
+  type ModifierKind,
+} from "../lib/modifier-map";
 import { SCALE_MODES, ZOOM_LEVELS, type RemoteSession, type ScaleMode } from "../lib/session";
 import { store, useSession, useSessionTitle, useStore, type Session } from "../lib/store";
 import {
@@ -84,12 +90,21 @@ export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: 
 
 type Combo = { label: MsgKey; keys: string[] };
 
+/** 修饰键映射面板里的名字（本机的和对方的都用这一套：Ctrl / Alt / ⌘ / Shift） */
+const MODIFIER_LABEL: Record<ModifierKind, MsgKey> = {
+  ctrl: "modifier.ctrl",
+  alt: "modifier.alt",
+  meta: "modifier.meta",
+  shift: "modifier.shift",
+};
+
 const WINDOWS_COMBOS: Combo[] = [
   { label: "combo.winStart", keys: ["MetaLeft"] },
   { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
   { label: "combo.winD", keys: ["MetaLeft", "KeyD"] },
   { label: "combo.winE", keys: ["MetaLeft", "KeyE"] },
   { label: "combo.winR", keys: ["MetaLeft", "KeyR"] },
+  { label: "combo.winL", keys: ["MetaLeft", "KeyL"] },
   { label: "combo.taskManager", keys: ["ControlLeft", "ShiftLeft", "Escape"] },
   { label: "combo.altF4", keys: ["AltLeft", "F4"] },
   { label: "combo.printScreen", keys: ["PrintScreen"] },
@@ -278,17 +293,23 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </span>
           {/* 显示器标签在控制码右边常显：点哪个看哪个（放到单独窗口里的点它切过去） */}
           <DisplayTabs s={s} onToast={setToast} />
-          {/* 新增虚拟显示器：显示器标签右边的加号按钮，常显 */}
-          <button
-            className={`display-add ${s.addingVirtualDisplay ? "busy" : ""}`}
-            type="button"
-            title={t("session.addVirtualDisplay")}
-            aria-label={t("session.addVirtualDisplay")}
-            disabled={s.addingVirtualDisplay}
-            onClick={() => s.addVirtualDisplay()}
-          >
-            <IconPlus size={16} />
-          </button>
+          {/* 新增虚拟显示器：显示器标签右边的加号按钮。对方能力为 0（补不了：手机 / macOS /
+              没装驱动的旧版本）就不显示，免得点了白等 20 秒或直接报错；到上限时给提示 */}
+          {s.maxVirtualDisplays > 0 && (
+            <button
+              className={`display-add ${s.addingVirtualDisplay ? "busy" : ""}`}
+              type="button"
+              title={t("session.addVirtualDisplay")}
+              aria-label={t("session.addVirtualDisplayShort")}
+              disabled={s.addingVirtualDisplay}
+              onClick={() => {
+                if (s.virtualDisplayCount >= s.virtualDisplayLimit) setToast(t("session.virtualDisplayLimit"));
+                else s.addVirtualDisplay();
+              }}
+            >
+              <IconPlus size={16} />
+            </button>
+          )}
 
           <div className="addr-stats">
             {live && s.application && !s.appWindow ? null : live ? (
@@ -408,7 +429,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               <IconKeyboard size={17} />
             </button>
             {menu === "keys" && (
-              <Dropdown onClose={closeMenu}>
+              <Dropdown onClose={closeMenu} className="keys-menu">
                 {s.hostActions.length > 0
                   ? // 手机：系统操作（返回、主页……），对方列出了哪些就显示哪些
                     s.hostActions.map((a) => (
@@ -438,22 +459,42 @@ export function SessionView({ s }: { s: RemoteSession }) {
                       </button>
                     ))}
                 <ShortcutPicker s={s} />
-                {s.hostPlatform === "mac" && (
+                {/* 手机（Android / iOS）作被控端时没有这些修饰键，只显示上面的系统操作 */}
+                {s.hostActions.length === 0 && (
                   <>
                     <div className="dd-sep" />
-                    <label className="dd-item toggle">
-                      <span>{t("session.swapCtrlCommand")}</span>
-                      <input
-                        type="checkbox"
-                        className="switch"
-                        checked={s.swapCtrlCommand}
-                        onChange={(e) => {
-                          s.setSwapCtrlCommand(e.target.checked);
-                          closeMenu();
+                    <div className="dd-title">{t("session.modifiers")}</div>
+                    <div className="dd-foot muted small">{t("session.modifierHint")}</div>
+                    {MODIFIER_KINDS.map((kind) => (
+                      <label key={kind} className="dd-item modifier">
+                        <span>{t(MODIFIER_LABEL[kind])}</span>
+                        <select
+                          className="dd-select"
+                          value={targetOf(s.modifierMap, kind)}
+                          onChange={(e) => s.setModifierKind(kind, e.target.value as ModifierKind)}
+                          // 方向键、Esc 不要传到画面上，也不要关掉菜单（选完接着选下一行）
+                          onKeyDown={(e) => e.stopPropagation()}
+                        >
+                          {MODIFIER_KINDS.map((target) => (
+                            <option key={target} value={target}>
+                              {t(MODIFIER_LABEL[target])}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ))}
+                    {!isDefaultModifierMap(s.modifierMap) && (
+                      <button
+                        className="dd-item"
+                        onClick={() => {
+                          s.resetModifierMap();
                           s.focus();
+                          closeMenu();
                         }}
-                      />
-                    </label>
+                      >
+                        {t("session.modifierReset")}
+                      </button>
+                    )}
                   </>
                 )}
               </Dropdown>
@@ -1102,6 +1143,10 @@ function Dropdown({ children, onClose, className = "" }: { children: ReactNode; 
  * 标签是虚线的，点标签切到那个窗口，按钮变成"放回主窗口"。
  */
 function DisplayTabs({ s, onToast }: { s: RemoteSession; onToast: (msg: string) => void }) {
+  // 被控端按"这个会话加了几块"记数、不按屏名记：本机没有物理屏、虚拟屏又只有这一块时，
+  // 它是被控端自动补的屏（不是本会话加的），关不掉，就不画关闭按钮（点了必报错）
+  const virtualCount = s.displays.filter((d) => d.virtual).length;
+  const canCloseVirtual = s.displays.some((d) => !d.virtual) || virtualCount > 1;
   return (
     <div className="display-tabs" role="tablist" aria-label={t("session.switchDisplay")}>
       {s.displays.map((d) => {
@@ -1136,7 +1181,7 @@ function DisplayTabs({ s, onToast }: { s: RemoteSession; onToast: (msg: string) 
               <span className="dtab-num">{d.index + 1}</span>
               {d.primary && <span className="dtab-primary" aria-hidden="true" />}
             </button>
-            {d.virtual && (
+            {d.virtual && canCloseVirtual && (
               <button
                 className="dtab-act dtab-close"
                 title={t("session.removeVirtualDisplay")}

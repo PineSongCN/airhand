@@ -1,6 +1,7 @@
 // "我的设备"的列表操作（纯函数）。保存在 config.toml 的 [[device]] 里（见 Rust 端 devices.rs），
 // 每次变化都把整个列表交给 api.saveDevices（见 actions.ts）。
 import type { MouseMode, Platform, QualitySettings, ResumeToken, SavedDevice } from "./api";
+import { cleanModifierMap, swapCtrlCommandMap, type ModifierMap } from "./modifier-map.ts";
 
 /** 最多保存多少台（与 Rust 端 devices::MAX 相同） */
 export const MAX_DEVICES = 50;
@@ -37,6 +38,8 @@ export function remember(
     quality: QualitySettings | null;
     hostKey?: string | null;
     mouse?: MouseMode | null;
+    modifierMap?: ModifierMap | null;
+    /** 旧的单选项：只有它、没有 modifierMap 时按"互换 Ctrl 和 ⌘"处理 */
     swapCtrlCommand?: boolean;
   },
   now: number,
@@ -52,7 +55,7 @@ export function remember(
     lastUsed: now,
     quality: seen.quality ?? old?.quality ?? null,
     mouse: seen.mouse ?? old?.mouse ?? null,
-    swapCtrlCommand: seen.swapCtrlCommand ?? old?.swapCtrlCommand ?? false,
+    modifierMap: seen.modifierMap ?? old?.modifierMap ?? (seen.swapCtrlCommand ? swapCtrlCommandMap() : null),
     // 只在用户更改时更新，连接和重连（包括终端、扩展屏）不覆盖。
     autoPrivacy: old?.autoPrivacy ?? false,
     autoHostMute: old?.autoHostMute ?? false,
@@ -69,11 +72,23 @@ export function patchDevice(
   list: SavedDevice[],
   id: DeviceId,
   patch: Partial<Pick<SavedDevice,
-    "alias" | "quality" | "mouse" | "swapCtrlCommand" | "autoPrivacy" | "autoHostMute" | "viewStyle" | "virtualDisplay"
+    "alias" | "quality" | "mouse" | "modifierMap" | "autoPrivacy" | "autoHostMute" | "viewStyle" | "virtualDisplay"
   >>,
 ) {
   if (!list.some((d) => sameDevice(d, id))) return list;
   return list.map((d) => (sameDevice(d, id) ? { ...d, ...patch } : d));
+}
+
+/**
+ * 这台电脑的修饰键映射（默认是老配置里的"互换 Ctrl 和 ⌘"，再没有就是默认映射）。
+ * 读到旧数据（只有 swapCtrlCommand）时也认
+ */
+export function deviceModifierMap(d: {
+  modifierMap?: ModifierMap | null;
+  swapCtrlCommand?: boolean;
+}): ModifierMap {
+  if (d.modifierMap) return cleanModifierMap(d.modifierMap);
+  return d.swapCtrlCommand ? swapCtrlCommandMap() : {};
 }
 
 /** 重命名：和对方的设备名一样、或者清空，就是不另起名字 */

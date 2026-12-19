@@ -196,6 +196,8 @@ impl Platform for Phone {
                 // 只有一块屏幕：一路画面
                 shown: vec![0],
                 streams: 1,
+                // 手机被控端不能加虚拟显示器（0 = 不能加，控制端不显示新增按钮）
+                max_virtual_displays: 0,
             }))?;
             // iOS 本来就只能看（系统不允许注入触摸），不是缺了什么权限
             if !self.view_only
@@ -281,11 +283,13 @@ impl Platform for Phone {
             Request::Audio(false) => sh.audio.unsubscribe(self.id),
             // 手机不接控制端的麦克风：没有 Platform::mic，也不发 HostMsg::Mic，控制端不会显示麦克风
             Request::Mic(_) | Request::Camera(_) | Request::CameraFrame { .. } => {}
-            // 手机被控端没有防窥模式和扩展屏：不发状态，控制端不会显示开关
+            // 手机被控端没有防窥模式和扩展屏，也不能加/关虚拟显示器：不发状态，控制端不会显示开关
             Request::Privacy(_)
             | Request::Extend(_)
             | Request::OrientExtension(_)
             | Request::VirtualDisplay(_)
+            | Request::AddVirtualDisplay
+            | Request::RemoveVirtualDisplay(_)
             | Request::HostMute(_)
             | Request::Annotate { .. } => {}
             // 手机开不了终端（Gate::terminal 默认不提供，终端会话进不来；终端的请求也不会到平台）

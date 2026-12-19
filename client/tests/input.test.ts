@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { RemoteInput, isLockShortcut, physicalCode } from "../src/lib/input.ts";
+import type { ModifierMap } from "../src/lib/modifier-map.ts";
 import { ApplicationWindow } from "../src/lib/application-window.ts";
 
 /** 记下注册的事件处理函数，测试里直接调用 */
@@ -252,19 +253,19 @@ test("按住左键再点击右键：右键的按下和松开都通过 pointermov
   input.dispose();
 });
 
-test("Ctrl / Command 按左右互换，开关不改变按住的组合或菜单发出的按键", async () => {
+test("修饰键映射按按下时的状态生效，中途改映射不改变按住的组合，菜单发出的按键不再映射", async () => {
   const { canvas, fire } = fakeCanvas();
   const sent: string[] = [];
   const input = new RemoteInput(canvas, () => true, events => {
     for (const e of events) if (e.type === "key") sent.push(`${e.code}${e.down ? "+" : "-"}`);
   });
   input.interactive = true;
-  let swap = false;
-  input.shouldSwapCtrlCommand = () => swap;
+  let map: ModifierMap = {};
+  input.modifierMap = () => map;
   const down = (code: string, repeat = false) => fire("keydown", { code, repeat });
   const up = (code: string) => fire("keyup", { code });
   down("ControlLeft");
-  swap = true;
+  map = { ctrl: "meta", meta: "ctrl" };
   down("ControlLeft", true); down("MetaLeft"); up("MetaLeft"); up("ControlLeft");
   await Promise.resolve();
   assert.deepEqual(sent.splice(0), ["ControlLeft+", "ControlLeft+", "MetaLeft+", "MetaLeft-", "ControlLeft-"]);
@@ -282,6 +283,107 @@ test("Ctrl / Command 按左右互换，开关不改变按住的组合或菜单�
   input.dispose();
 });
 
+test("Ctrl+V 粘贴键：和弦里的修饰键照常映射，KeyV 本身原样发送", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const sent: string[] = [];
+  const input = new RemoteInput(canvas, () => true, events => {
+    for (const e of events) if (e.type === "key") sent.push(`${e.code}${e.down ? "+" : "-"}`);
+  });
+  input.interactive = true;
+  input.onPaste = () => {};
+  input.modifierMap = () => ({ ctrl: "meta" });
+  fire("keydown", { code: "ControlLeft", ctrlKey: true });
+  fire("keydown", { code: "KeyV", ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 0)); // 粘贴键等 paste 事件处理完再发
+  fire("keyup", { code: "KeyV", ctrlKey: true });
+  fire("keyup", { code: "ControlLeft" });
+  await Promise.resolve();
+  assert.deepEqual(sent, ["MetaLeft+", "KeyV+", "KeyV-", "MetaLeft-"]);
+  input.dispose();
+});
+
+test("Caps Lock：状态跟着物理键走，首键、重连、失焦回来都不依赖上一次发送", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const sent: any[] = [];
+  const input = new RemoteInput(canvas, () => true, events => sent.push(...events));
+  input.interactive = true;
+  input.shouldSyncCapsLock = () => true;
+  const key = (code: string, caps: boolean) => ({
+    code, getModifierState: (name: string) => name === "CapsLock" && caps,
+  });
+  // 即使按着 Shift 输出的是小写，也要带 Caps Lock 开着，而不是根据字符反推。
+  fire("keydown", { ...key("KeyA", true), shiftKey: true, key: "a" });
+  fire("keyup", key("KeyA", true));
+  fire("keydown", key("KeyB", true));
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), [
+    { type: "key", code: "KeyA", down: true, capsLock: true },
+    { type: "key", code: "KeyA", down: false },
+    { type: "key", code: "KeyB", down: true, capsLock: true },
+  ]);
+  fire("keydown", key("CapsLock", true)); // 按下仍报告旧值
+  fire("keyup", key("CapsLock", false));
+  fire("keydown", key("KeyC", false));
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), [
+    { type: "key", code: "CapsLock", down: true, capsLock: true },
+    { type: "key", code: "CapsLock", down: false, capsLock: false },
+    { type: "key", code: "KeyC", down: true, capsLock: false },
+  ]);
+  fire("keydown", key("CapsLock", true));
+  input.reset();
+  fire("keyup", key("CapsLock", true)); // 前一个会话迟到的松开
+  fire("keydown", key("KeyA", false));
+  fire("blur", {});
+  fire("keydown", key("KeyA", true));
+  await Promise.resolve();
+  assert.deepEqual(sent, [
+    { type: "key", code: "KeyA", down: true, capsLock: false },
+    { type: "releaseAll" },
+    { type: "key", code: "KeyA", down: true, capsLock: true },
+  ]);
+  input.dispose();
+});
+
+test("Caps Lock：不参与同步或取不到状态时保留原按键，不猜测为关", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const sent: unknown[] = [];
+  const input = new RemoteInput(canvas, () => true, events => sent.push(...events));
+  input.interactive = true;
+  for (const sync of [false, true]) {
+    input.shouldSyncCapsLock = () => sync;
+    const key = sync ? { code: "CapsLock" } : { code: "CapsLock", getModifierState: () => true };
+    fire("keydown", key);
+    fire("keyup", key);
+    await Promise.resolve();
+    assert.deepEqual(sent.splice(0), [
+      { type: "key", code: "CapsLock", down: true },
+      { type: "key", code: "CapsLock", down: false },
+    ]);
+  }
+  input.dispose();
+});
+
+test("Mac 控制端：Caps Lock 开和关各只有一个事件，补全的按键对也带状态", async (t) => {
+  t.mock.getter(globalThis, "navigator", () => ({ platform: "MacIntel" } as Navigator));
+  const url = new URL("../src/lib/input.ts?mac-caps", import.meta.url);
+  const { RemoteInput: MacInput } = await import(url.href) as typeof import("../src/lib/input.ts");
+  const { canvas, fire } = fakeCanvas();
+  const sent: unknown[] = [];
+  const input = new MacInput(canvas, () => true, events => sent.push(...events));
+  input.interactive = true;
+  input.shouldSyncCapsLock = () => true;
+  for (const capsLock of [true, false]) {
+    fire(capsLock ? "keydown" : "keyup", { code: "CapsLock", getModifierState: () => capsLock });
+    await Promise.resolve();
+    assert.deepEqual(sent.splice(0), [
+      { type: "key", code: "CapsLock", down: true, capsLock },
+      { type: "key", code: "CapsLock", down: false, capsLock },
+    ]);
+  }
+  input.dispose();
+});
+
 test("Mac 控制端按本地 Command 清理漏报的 keyup，不跟随远端映射", async (t) => {
   t.mock.getter(globalThis, "navigator", () => ({ platform: "MacIntel" } as Navigator));
   // IS_MAC 在模块加载时判断；用独立的模块实例模拟 Mac 控制端。
@@ -293,7 +395,7 @@ test("Mac 控制端按本地 Command 清理漏报的 keyup，不跟随远端映�
     for (const e of events) if (e.type === "key" && !e.down) sent.push(e.code);
   });
   input.interactive = true;
-  input.shouldSwapCtrlCommand = () => true;
+  input.modifierMap = () => ({ ctrl: "meta", meta: "ctrl" });
   fire("keydown", { code: "ControlLeft" }); fire("keydown", { code: "KeyC" });
   fire("keyup", { code: "ControlLeft" });
   await Promise.resolve();
