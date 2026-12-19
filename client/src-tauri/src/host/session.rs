@@ -1122,6 +1122,26 @@ impl Platform for Desktop {
         if !self.view_only {
             self.gamepads.confirmed();
         }
+        // 小键盘注入的是物理扫描码：NumLock 关着时，Windows 会把数字键当成 Home / 方向键。
+        // macOS 控制端没有 NumLock 键（小键盘的 Clear 发过来的是 NumLock），会话确认后
+        // 这里把被控端的 NumLock 打开；已经开着就不动，免得反过来关掉。
+        #[cfg(windows)]
+        if !self.view_only && !super::input::numlock_on() && self.injector.is_some() {
+            info!(
+                session_id = self.session_id,
+                "turning NumLock on for keypad input"
+            );
+            let displays = self.stream_displays();
+            if let Some(injector) = &mut self.injector {
+                injector.handle(
+                    vec![
+                        InputEvent::Key { code: "NumLock".into(), down: true },
+                        InputEvent::Key { code: "NumLock".into(), down: false },
+                    ],
+                    &displays,
+                );
+            }
+        }
         if let Some(size) = self.extension {
             self.screens.set_extension(true, Some(size));
         }

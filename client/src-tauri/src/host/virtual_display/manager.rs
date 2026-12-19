@@ -572,8 +572,15 @@ fn run() {
                 }
             }
             Step::Activate => {
-                // 认出来了却没全接到桌面上：主动接一次。多块全接上的定位是阶段 A'，这里先按补屏那套接到空桌面
-                match topology::attach() {
+                info!("the virtual display is connected but not on the desktop, attaching it");
+                // 桌面上还有本机显示器（包括第三方虚拟屏）时不能 isolate：那会把它们撤下来，
+                // 等于悄悄开了防窥。只把新认出来的虚拟屏扩展进去。
+                let r = if facts.as_ref().is_some_and(|f| f.physical_active) {
+                    topology::attach_virtual()
+                } else {
+                    topology::attach()
+                };
+                match r {
                     Ok(()) => {
                         mode_set = false;
                         bump();

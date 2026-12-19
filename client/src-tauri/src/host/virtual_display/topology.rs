@@ -470,6 +470,90 @@ pub(super) fn isolate() -> Result<()> {
     only_virtual(query(QDC_ALL_PATHS)?)
 }
 
+/// 保留本机/第三方显示器，把未上桌面的 Airhand 虚拟屏扩展进桌面。
+/// 用于有本机屏时加虚拟屏，不像 isolate 那样只保留虚拟屏。
+pub(super) fn attach_virtual() -> Result<()> {
+    let cfg = query(QDC_ALL_PATHS)?;
+    let mut displays = Displays::new();
+    let mut chosen: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+    let mut sources: HashSet<Target> = HashSet::new();
+    let mut targets: HashSet<Target> = HashSet::new();
+    // 桌面上现有的输出（本机显示器 + 已经在的虚拟屏）全部保留
+    for p in &cfg.paths {
+        if active(p) {
+            sources.insert(source(p));
+            targets.insert(target(p));
+            chosen.push(*p);
+        }
+    }
+    // 再把认出来、但没在桌面上的 Airhand 虚拟屏加进来
+    for p in &cfg.paths {
+        if active(p)
+            || !p.targetInfo.targetAvailable.as_bool()
+            || !displays.is_virtual(p)
+            || targets.contains(&target(p))
+            || sources.contains(&source(p))
+        {
+            continue;
+        }
+        let mut q = *p;
+        q.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        q.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        q.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        sources.insert(source(&q));
+        targets.insert(target(&q));
+        chosen.push(q);
+    }
+    ensure!(
+        chosen.iter().any(|p| displays.is_virtual(p)),
+        "the virtual display isn't connected"
+    );
+    // 模式索引重排：原来就在桌面上的沿用它们的模式，新加的由 Windows 按首选的定
+    let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
+    for q in &mut chosen {
+        unsafe {
+            for idx in [
+                &mut q.sourceInfo.Anonymous.modeInfoIdx,
+                &mut q.targetInfo.Anonymous.modeInfoIdx,
+            ] {
+                if *idx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID {
+                    continue;
+                }
+                let Some(m) = cfg.modes.get(*idx as usize) else {
+                    *idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                    continue;
+                };
+                *idx = modes.len() as u32;
+                modes.push(*m);
+            }
+        }
+    }
+    let r = unsafe {
+        SetDisplayConfig(
+            Some(&chosen),
+            (!modes.is_empty()).then_some(modes.as_slice()),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+        )
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    // 退一步：只给路径，模式交给 Windows
+    for q in &mut chosen {
+        q.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        q.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    }
+    let again = unsafe {
+        SetDisplayConfig(
+            Some(&chosen),
+            None,
+            SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES,
+        )
+    };
+    ensure!(again == 0, "SetDisplayConfig failed ({r}, then {again})");
+    Ok(())
+}
+
 /// 已经在桌面上的接着用，不在的接上一个空着的输出。虚拟显示器从 (0, 0) 起往右排，
 /// 第一个是主显示器。新接上的输出不指定分辨率，由 Windows 选（驱动的首选）。
 fn only_virtual(cfg: Config) -> Result<()> {

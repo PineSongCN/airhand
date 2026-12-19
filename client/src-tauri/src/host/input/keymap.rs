@@ -118,7 +118,10 @@ pub fn lookup(code: &str) -> Option<Key> {
         "ArrowLeft" => ext(0x50, 0x4b),
         "ArrowDown" => ext(0x51, 0x50),
         "ArrowUp" => ext(0x52, 0x48),
-        "NumLock" => ext(0x53, 0x45),
+        // NumLock 不是 E0 扩展键（微软 Keyboard Input Overview 的 Extended-Key Flag）：
+        // 0x45 才是 NumLock，E0 45 是 Pause 的兼容码。写成扩展键会让远端按 NumLock 变成 Pause，
+        // NumLock 状态切不过来，小键盘数字就被当成 Home / 方向键。
+        "NumLock" => key(0x53, 0x45),
         "NumpadDivide" => ext(0x54, 0x35),
         "NumpadMultiply" => key(0x55, 0x37),
         "NumpadSubtract" => key(0x56, 0x4a),
