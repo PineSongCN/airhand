@@ -32,10 +32,10 @@ pub(super) type Target = (i64, u32);
 pub(super) struct Facts {
     /// 虚拟显示器的设备启用着
     pub enabled: bool,
-    /// Windows 认出了虚拟显示器的显示器（启用之后要一会儿）
-    pub virtual_connected: bool,
-    /// 虚拟显示器在桌面上
-    pub virtual_active: bool,
+    /// Windows 认出了几块虚拟显示器的显示器（启用之后要一会儿）。块数对账用，见 [`desired`]
+    pub virtual_connected: u8,
+    /// 桌面上有几块虚拟显示器
+    pub virtual_active: u8,
     /// 复用本轮 CCD 查询读回的实际宽、高和缩放，不参与拓扑决策。
     pub virtual_mode: Option<(u32, u32, u16)>,
     /// 虚拟显示器是本机桌面上的独立副屏，不是镜像
@@ -69,6 +69,8 @@ pub(super) struct Wants {
     pub extend: bool,
     /// 有会话（或者最后一个会话刚结束不久）：要有显示器可看
     pub sessions: bool,
+    /// 控制端在 tab 上手动加的多块虚拟显示器（见 [`super::MAX_VIRTUAL`]）。与 extend 真叠加：独立桌面里也能有这几块
+    pub extras: u8,
     /// 只有活跃的普通桌面会话才能报告，不包括等重连的时间。
     pub capture: Capture,
 }
@@ -94,6 +96,10 @@ pub(super) enum Step {
     Restore,
     /// 补着屏：把拔掉了、还在桌面上的本机显示器撤下来，只留虚拟显示器（见模块说明）
     Prune,
+    /// 块数不对：停用、按新块数重写设置、再启用（驱动只在启用时读设置文件）。参数是要几块，见 [`desired`]
+    Reconfigure(u8),
+    /// 虚拟显示器认出来了却没全接到桌面上：主动接一次（手动加的多块也会走到这里，见 [`desired`]）
+    Activate,
     /// 启用或停用虚拟显示器刚失败了：等一会儿再试
     Backoff,
 }
@@ -104,6 +110,8 @@ pub(super) const SETTLE: Duration = Duration::from_secs(2);
 pub(super) const PROBE: Duration = Duration::from_secs(8);
 /// 撤下拔掉的显示器没成（或者 Windows 又把它放回去了）：过这么久再试
 pub(super) const PRUNE_RETRY: Duration = Duration::from_secs(5);
+/// 主动把虚拟显示器接到桌面上没成（或者 Windows 还没接上）：过这么久再试
+pub(super) const ACTIVATE_RETRY: Duration = Duration::from_secs(5);
 /// 桌面上的本机显示器看起来拔掉了这么久才算（插拔的那一下设备节点可能一闪而过：别为它把好好的显示器撤下来）
 pub(super) const STALE_SETTLE: Duration = Duration::from_secs(2);
 /// 停用虚拟显示器失败了：过这么久再试。显示器刚插上、Windows 还在处理时停用会失败（实测：等了 5 秒，
@@ -130,6 +138,8 @@ pub(super) struct Plan {
     physical_since: Option<Instant>,
     /// 上次为补屏改显示拓扑的时刻（撤下拔掉的显示器，或把虚拟屏接到空桌面）
     pruned_at: Option<Instant>,
+    /// 上次主动把虚拟显示器接到桌面上的时刻（[`ACTIVATE_RETRY`] 之内不重复接）
+    activating_at: Option<Instant>,
     /// 桌面上的本机显示器看起来都拔掉了（`physical_stale`、没有 `physical_active`）的时刻
     stale_since: Option<Instant>,
     /// 补着屏时接上了新的显示器的时刻（等 [`SETTLE`] 再停用虚拟显示器：Windows 可能自己就把它放回桌面了）
@@ -162,12 +172,31 @@ impl Plan {
         }
     }
 
+    /// 改块数失败过：等一会儿再试（别每半秒就停启一次设备）
+    pub(super) fn reconfigure_failed(&mut self, now: Instant) {
+        self.retry_at = Some(now + RETRY);
+    }
+
+    /// 停用（或启用）成功了：清掉失败后的等待
+    pub(super) fn enable_succeeded(&mut self) {
+        self.retry_at = None;
+    }
+
     /// 停用虚拟显示器（刚失败过的话先等着）
     pub(super) fn disable(&self, now: Instant) -> Step {
         if self.retry_at.is_some_and(|t| now < t) {
             Step::Backoff
         } else {
             Step::Disable
+        }
+    }
+
+    /// 块数不对：停用、按新块数重写设置、再启用（驱动只在启用时读设置文件）。刚失败过的话先等着
+    pub(super) fn reconfigure(&self, now: Instant, count: u8) -> Step {
+        if self.retry_at.is_some_and(|t| now < t) {
+            Step::Backoff
+        } else {
+            Step::Reconfigure(count)
         }
     }
 
@@ -179,7 +208,7 @@ impl Plan {
             && !wants.extend
             && wants.sessions
             && f.enabled
-            && f.virtual_active
+            && f.virtual_active > 0
             && !f.physical_active
             && !f.physical_stale
             && f.physical_connected.is_empty()
@@ -251,9 +280,9 @@ impl Plan {
         let fill = wants.sessions && !wants.privacy && !wants.extend && !self.isolated;
         let empty = fill && wants.capture == Capture::Empty;
         let only_virtual =
-            fill && f.enabled && f.virtual_active && wants.capture == Capture::VirtualOnly;
+            fill && f.enabled && f.virtual_active > 0 && wants.capture == Capture::VirtualOnly;
         let physical = f.physical_active && !empty && !only_virtual;
-        let missing = empty && f.enabled && !f.virtual_active;
+        let missing = empty && f.enabled && f.virtual_active == 0;
         if !missing {
             self.missing_since = None;
         }
@@ -277,6 +306,11 @@ impl Plan {
         if !f.physical_stale && !missing {
             self.pruned_at = None;
         }
+        // 桌面上有虚拟显示器了（或者本来就有本机屏）：上次"主动接一次"的时刻作废
+        if f.physical_active || f.virtual_active > 0 {
+            self.activating_at = None;
+        }
+        let desired = desired(wants, f);
         if wants.privacy {
             self.extending = false;
             self.headless = None;
@@ -284,10 +318,14 @@ impl Plan {
             if !f.enabled {
                 return Step::Enable;
             }
-            if !f.virtual_connected {
+            if f.virtual_connected == 0 {
                 return Step::Wait;
             }
-            if !self.isolated || !f.virtual_active || f.physical_active {
+            // 防窥也要够块数：桌面上比要的少就停启一次补齐
+            if f.virtual_connected < desired {
+                return self.reconfigure(now, desired);
+            }
+            if !self.isolated || f.virtual_active == 0 || f.physical_active {
                 return Step::Isolate;
             }
             return Step::Idle;
@@ -313,8 +351,11 @@ impl Plan {
             self.probing = None;
             return if !f.enabled {
                 Step::Enable
-            } else if !f.virtual_connected {
+            } else if f.virtual_connected == 0 {
                 Step::Wait
+            } else if f.virtual_connected < desired {
+                // 真叠加：独立桌面也要够 tab 加的那几块，先停启一次补齐块数（定位见 `Step::Extend`）
+                self.reconfigure(now, desired)
             } else if !f.extended {
                 Step::Extend
             } else {
@@ -348,18 +389,43 @@ impl Plan {
             return Step::Idle;
         }
         // 启用着（补屏，或者进程启动之前就启用着）
-        if !wants.sessions {
-            return self.disable(now);
+        // 块数不对就停启一次（驱动只在启用时读设置文件）；还没认出来（connected==0）就交给下面的补屏/等待
+        if desired > 0 && f.virtual_connected > 0 && f.virtual_connected != desired {
+            return self.reconfigure(now, desired);
         }
-        if physical {
-            let since = self.physical_since.unwrap_or(now);
-            return if now.saturating_duration_since(since) >= SETTLE {
-                self.disable(now)
-            } else {
-                Step::Idle
-            };
+        if desired == 0 {
+            // 不要虚拟屏了：没会话就停用；本机屏在桌面上（capture 认的 `physical`）就等它稳定后停用（补屏结束）
+            if !wants.sessions {
+                return self.disable(now);
+            }
+            if physical {
+                let since = self.physical_since.unwrap_or(now);
+                return if now.saturating_duration_since(since) >= SETTLE {
+                    self.disable(now)
+                } else {
+                    Step::Idle
+                };
+            }
         }
-        if f.physical_stale && !f.physical_active && f.virtual_connected {
+        // 虚拟显示器认出来了却没全接到桌面上：主动接一次。单块补屏走下面的 [`Step::Attach`]，这里只管手动加的多块（[`desired`] > 1）
+        if desired > 1
+            && !f.physical_stale
+            && f.virtual_connected > f.virtual_active
+            && f.virtual_active < desired
+        {
+            let due = self
+                .activating_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= ACTIVATE_RETRY);
+            if due {
+                self.activating_at = Some(now);
+                return Step::Activate;
+            }
+        }
+        // 手动加的多块：照常留在桌面上，不用再管单屏的补屏/撤桌面（单屏补屏路径 desired<=1 时原样走下面）
+        if desired > 1 {
+            return Step::Idle;
+        }
+        if f.physical_stale && !f.physical_active && f.virtual_connected > 0 {
             let due = self
                 .pruned_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= PRUNE_RETRY);
@@ -394,7 +460,7 @@ impl Plan {
             let step = self.wait_for_fill(now);
             // Windows 可能记着“断开此显示器”。能看到虚拟输出时，先尝试接上它，不急着重启驱动。
             if step == Step::Wait
-                && f.virtual_connected
+                && f.virtual_connected > 0
                 && !f.physical_active
                 && !f.physical_stale
                 && self.pruned_at.is_none()
@@ -409,6 +475,17 @@ impl Plan {
     }
 }
 
+/// 现在一共要几块虚拟显示器。防窥时桌面上有几块就用几块（至少一块）；别的：本机没显示器时自动补一块
+/// （`extend` 的独立桌面也算这一块的来源），加上控制端在 tab 上手动要的，封顶 [`super::MAX_VIRTUAL`]。
+/// `extend` 和 `extras` 真叠加：独立桌面里也能有手动加的这几块
+pub(super) fn desired(wants: Wants, f: &Facts) -> u8 {
+    if wants.privacy {
+        return f.virtual_active.max(1);
+    }
+    let base = u8::from(wants.extend || (wants.sessions && !f.physical_active));
+    (base + wants.extras).min(super::MAX_VIRTUAL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,7 +498,7 @@ mod tests {
         };
         let mut facts = Facts {
             enabled: true,
-            virtual_active: true,
+            virtual_active: 1,
             ..Facts::default()
         };
         let plan = Plan::default();
@@ -453,8 +530,8 @@ mod tests {
     fn facts(enabled: bool, virtual_active: bool, physical_active: bool) -> Facts {
         Facts {
             enabled,
-            virtual_connected: enabled,
-            virtual_active,
+            virtual_connected: u8::from(enabled),
+            virtual_active: u8::from(virtual_active),
             virtual_mode: None,
             extended: virtual_active && physical_active,
             physical_active,
@@ -471,6 +548,7 @@ mod tests {
         privacy: false,
         extend: false,
         sessions: true,
+        extras: 0,
         capture: Capture::Other,
     };
     const PRIVACY: Wants = Wants {
@@ -622,11 +700,11 @@ mod tests {
             Step::Enable
         );
         let mut f = facts(true, false, true);
-        f.virtual_connected = false;
+        f.virtual_connected = 0;
         assert_eq!(p.step(extend, &f, now), Step::Wait);
-        f.virtual_connected = true;
+        f.virtual_connected = 1;
         assert_eq!(p.step(extend, &f, now), Step::Extend);
-        f.virtual_active = true; // 还在镜像
+        f.virtual_active = 1; // 还在镜像
         assert_eq!(p.step(extend, &f, now), Step::Extend);
         f.extended = true;
         assert_eq!(p.step(extend, &f, now + SETTLE), Step::Idle);
@@ -795,7 +873,7 @@ mod tests {
         );
         let waiting = Facts {
             enabled: true,
-            virtual_connected: false,
+            virtual_connected: 0,
             ..facts(true, false, true)
         };
         assert_eq!(p.step(PRIVACY, &waiting, t0), Step::Wait);

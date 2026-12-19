@@ -237,6 +237,9 @@ fn monitor_instance(path: &str) -> Option<String> {
 pub(super) fn facts(enabled: bool) -> Result<Facts> {
     let cfg = query(QDC_ALL_PATHS)?;
     let mut displays = Displays::new();
+    // 同一块虚拟显示器可能有多条路径：按目标去重数块数，别把一条路径当成一块屏
+    let mut connected = HashSet::new();
+    let mut active_virtual = HashSet::new();
     let mut f = Facts {
         enabled,
         ..Facts::default()
@@ -247,16 +250,18 @@ pub(super) fn facts(enabled: bool) -> Result<Facts> {
             continue;
         }
         if displays.is_virtual(p) {
-            f.virtual_connected |= available;
-            f.virtual_active |= active(p);
-            if active(p)
-                && let Some(mode) = source_mode(&cfg, p)
-            {
-                f.virtual_mode = Some((
-                    mode.width,
-                    mode.height,
-                    dpi::current(&p.sourceInfo).unwrap_or_default(),
-                ));
+            if available {
+                connected.insert(target(p));
+            }
+            if active(p) {
+                active_virtual.insert(target(p));
+                if let Some(mode) = source_mode(&cfg, p) {
+                    f.virtual_mode = Some((
+                        mode.width,
+                        mode.height,
+                        dpi::current(&p.sourceInfo).unwrap_or_default(),
+                    ));
+                }
             }
             continue;
         }
@@ -274,6 +279,8 @@ pub(super) fn facts(enabled: bool) -> Result<Facts> {
     }
     f.physical_connected.sort_unstable();
     f.physical_connected.dedup();
+    f.virtual_connected = connected.len() as u8;
+    f.virtual_active = active_virtual.len() as u8;
     f.extended = f.physical_active && extension_path(&cfg, &mut displays).is_some();
     Ok(f)
 }

@@ -27,7 +27,7 @@ use airhand_proto::MAX_STREAMS;
 use airhand_proto::handshake::{ExtensionResolution, SessionMode};
 use airhand_proto::session::{
     ByeReason, CameraState, DisplayInfo, ExtensionState, HostHello, HostMsg, InputEvent, MicState,
-    Notice, PrivacyState, QualitySettings, StreamView, stricter_short,
+    Notice, PrivacyState, QualitySettings, StreamView, VirtualDisplayAction, stricter_short,
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -350,6 +350,8 @@ struct Desktop {
     /// 防窥模式的状态变了、改过显示设置
     privacy_changes: watch::Receiver<Privacy>,
     display_changes: watch::Receiver<u64>,
+    /// 异步补屏失败的原因（管理线程报上来的，同步校验失败在请求处理处直接回）
+    virtual_failures: watch::Receiver<Option<(VirtualDisplayAction, String)>>,
     /// 告诉过控制端的防窥状态（一样的不再发）
     privacy_sent: Option<Privacy>,
     extension_sent: Option<(ExtensionState, Option<bool>, bool)>,
@@ -428,6 +430,8 @@ enum Tick {
     MicCheck,
     /// 防窥模式的状态变了
     Privacy,
+    /// 异步补屏失败了：把具体原因告诉控制端
+    VirtualDisplayFailed,
     /// 该看看是不是走 Wi-Fi、AWDL 开着了（macOS）
     Awdl,
     /// 这台电脑能不能接手柄变了（插不上、又插上了）
@@ -492,6 +496,7 @@ impl Desktop {
             },
             privacy_changes: screens.privacy_changes(),
             display_changes: screens.display_changes(),
+            virtual_failures: screens.failures(),
             screens,
             privacy_sent: None,
             extension_sent: None,
@@ -1284,9 +1289,24 @@ impl Platform for Desktop {
                         .configure_virtual_display(self.extension.is_some(), _settings);
                 }
             }
-            // 多屏虚拟显示器（tab 新增 / 移除）还没在 upstream 的单设备架构上重建：
-            // 控制端拿到的 max_virtual_displays 是 0，不会发这两个请求，这里先空着
-            Request::AddVirtualDisplay | Request::RemoveVirtualDisplay(_) => {}
+            Request::AddVirtualDisplay => {
+                // 没有可采集的显示器时控制端也会自动发这个：能补就补，补不了就告诉控制端为什么
+                // （否则控制端只会转圈，然后什么也没发生）
+                if let Err(detail) = self.screens.add_virtual_display() {
+                    self.out.send(&notice(Notice::VirtualDisplayFailed {
+                        detail,
+                        action: VirtualDisplayAction::Add,
+                    }))?;
+                }
+            }
+            Request::RemoveVirtualDisplay(index) => {
+                if let Err(detail) = self.screens.remove_virtual_display(index) {
+                    self.out.send(&notice(Notice::VirtualDisplayFailed {
+                        detail,
+                        action: VirtualDisplayAction::Remove,
+                    }))?;
+                }
+            }
             // 终端会话的请求由会话自己处理（见 airhand_link::host::terminal），到不了这里
             Request::Terminal(_) | Request::Application(_) | Request::ResizeApplication { .. } => {}
             Request::Mic(enabled) => {
@@ -1326,6 +1346,8 @@ impl Platform for Desktop {
             _ = self.mic.owner.changed(), if !self.view_only && self.mic.waiting() => Tick::MicCheck,
             _ = self.mic.tick.tick(), if self.mic.missing() => Tick::MicCheck,
             _ = self.privacy_changes.changed(), if self.identity.is_none() && !self.view_only && self.extension.is_none() => Tick::Privacy,
+            // 异步补屏失败：把被控端的具体原因回给控制端，别让它只等超时
+            _ = self.virtual_failures.changed() => Tick::VirtualDisplayFailed,
             // 虚拟显示器改了显示设置：马上重新列出显示器，不等定时检查
             _ = self.display_changes.changed() => Tick::Displays,
             () = awdl_due(&mut self.awdl_tick) => Tick::Awdl,
@@ -1447,6 +1469,12 @@ impl Platform for Desktop {
             Tick::Privacy => {
                 self.send_privacy()?;
                 self.sync_annotations(false)?;
+            }
+            Tick::VirtualDisplayFailed => {
+                if let Some((action, detail)) = self.virtual_failures.borrow_and_update().clone() {
+                    self.out
+                        .send(&notice(Notice::VirtualDisplayFailed { detail, action }))?;
+                }
             }
             Tick::Gamepad => {
                 let status = self.gamepad_changes.borrow_and_update().clone();

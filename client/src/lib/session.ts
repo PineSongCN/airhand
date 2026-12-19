@@ -131,6 +131,8 @@ const MAX_RETRIES = 30;
 const WAIT_CHECK_MS = 60_000;
 /** 没连上服务器（网页版还有控制端服务）时多久试一次；连上时马上会试（serverConnected） */
 const NO_SERVER_RETRY_MS = 5_000;
+/** 请对方加 / 关虚拟显示器后，等多久没收到新的显示器列表就认为超时 */
+const VIRTUAL_DISPLAY_WAIT_MS = 20_000;
 /**
  * 服务器的明确回答：自动重试只会被当成在猜控制码。
  * kicked：重连凭证作废了（对方断开过所有控制端，或者换了控制码），连上过的会话不再自动重连（见 connect）。
@@ -191,6 +193,17 @@ export class RemoteSession implements GamepadTarget {
   shown: number[] = [0];
   /** 对方最多能同时发几路画面（hello 之前不知道，当作 1） */
   maxStreams = 1;
+  /** 对方最多能有几块虚拟显示器（0 = 不能加，旧版本没有这个字段） */
+  maxVirtualDisplays = 0;
+  /** 正在请对方加虚拟显示器（按钮上转圈、防止重复点） */
+  addingVirtualDisplay = false;
+  /** 正在请对方关虚拟显示器（标签上的关闭按钮暂时禁用） */
+  removingVirtualDisplay = false;
+  /** 这次加/关之后期望看到的虚拟屏数量。不能只看"列表里有虚拟屏"：自动补屏本来就有一块 */
+  private virtualExpected = 0;
+  private virtualRequestAt = 0;
+  private virtualTimer: number | undefined;
+  private virtualRemoveTimer: number | undefined;
   /** 同时看对方所有的显示器（用户开关，默认只看一个） */
   allDisplays = false;
   hostCodecs: Codec[] = ["h264"];
@@ -796,6 +809,8 @@ export class RemoteSession implements GamepadTarget {
     this.input.dispose();
     this.view.dispose();
     clearTimeout(this.viewTimer);
+    clearTimeout(this.virtualTimer);
+    clearTimeout(this.virtualRemoveTimer);
     if (this.sid !== null) this.command({ cmd: "disconnect", sid: this.sid });
     this.sid = null;
     this.state = "closed";
@@ -831,6 +846,7 @@ export class RemoteSession implements GamepadTarget {
         }
         this.hostVersion = ev.version;
         this.maxStreams = Math.max(1, ev.maxStreams ?? 1);
+        this.maxVirtualDisplays = ev.maxVirtualDisplays ?? 0;
         if (!this.application) this.setShown(ev.displays, ev.current, ev.shown);
         this.hostCodecs = ev.codecs;
         this.fitCodec();
@@ -838,15 +854,38 @@ export class RemoteSession implements GamepadTarget {
         this.updateView();
         this.syncVirtualDisplay();
         break;
-      case "displays":
+      case "displays": {
         if (this.application) return;
         // 对方补上了显示器（虚拟显示器）、插回了显示器：撤下"没有显示器"
         if (ev.displays.length > 0 && this.notice?.kind === "noDisplays") this.notice = null;
+        const virtualCount = ev.displays.filter((d) => d.virtual).length;
+        // 必须等到数量真的发生变化。MSI 那种机器上本来就有一块自动补屏，
+        // 改块数时还会先停掉驱动再启用：中途收到的列表里仍可能有虚拟屏，
+        // 只看"有没有"会把第一次点击提前当成成功，第二次点击就和它叠在一起。
+        if (this.addingVirtualDisplay && virtualCount >= this.virtualExpected) {
+          clearTimeout(this.virtualTimer);
+          this.addingVirtualDisplay = false;
+          // 晚到的成功也撤掉黄条（显示器其实加出来了，只是比 20 秒的提示慢）
+          if (this.notice?.kind === "virtualDisplayFailed" && this.notice.action === "add") {
+            this.notice = null;
+          }
+        }
+        if (this.removingVirtualDisplay && virtualCount <= this.virtualExpected) {
+          clearTimeout(this.virtualRemoveTimer);
+          this.removingVirtualDisplay = false;
+          if (this.notice?.kind === "virtualDisplayFailed" && this.notice.action === "remove") {
+            this.notice = null;
+          }
+        }
         this.setShown(ev.displays, ev.current, ev.shown);
+        // 运行中显示器全没了：对方能补就直接补，不先报错（对方自己也会补，这里再叫一次）。
+        // 放在 setShown 之后：按新的列表算数量，别拿改块数前的旧列表误判上限
+        if (ev.displays.length === 0) this.addVirtualDisplay();
         this.layout();
         // 同时看所有显示器时：对方插上了新的显示器也要看
         this.updateView();
         break;
+      }
       case "applications":
         if (!this.application) return;
         this.onApplications(ev);
@@ -979,6 +1018,19 @@ export class RemoteSession implements GamepadTarget {
           // 关闭的是黄条，不是声音菜单里的实时状态。
           if (n.kind === "audioFailed") this.audioError = n.detail;
           if ((!this.notice || this.notice.kind === n.kind) && !this.dismissedTips.has(n.kind)) this.notice = n;
+        } else if (n.kind === "virtualDisplayFailed") {
+          // 对方明确说了没加成 / 没关成：放开按钮，把原因告诉用户（不要一直转圈）
+          clearTimeout(n.action === "add" ? this.virtualTimer : this.virtualRemoveTimer);
+          if (n.action === "add") this.addingVirtualDisplay = false;
+          else this.removingVirtualDisplay = false;
+          // 这次操作作废：下次加/关按现在的实际数量重新算目标，别拿旧目标误判晚到的列表
+          this.virtualExpected = this.virtualDisplayCount;
+          // 失败后清掉节流时间戳，用户点重试不必再等 3 秒（失败 notice 已是明确结果，无需防抖）
+          this.virtualRequestAt = 0;
+          this.notice = n;
+        } else if (n.kind === "noDisplays" && this.maxVirtualDisplays > 0) {
+          // 对方能补虚拟显示器：直接加，不要报"没有显示器"
+          this.addVirtualDisplay();
         } else {
           this.notice = n;
         }
@@ -2024,6 +2076,84 @@ export class RemoteSession implements GamepadTarget {
     this.allDisplays = on;
     this.updateView(true);
     this.emit();
+  }
+
+  /** 已经加了几块虚拟显示器 */
+  get virtualDisplayCount(): number {
+    return this.displays.filter((d) => d.virtual).length;
+  }
+
+  /**
+   * 对方最多能加几块虚拟显示器。旧版本被控端没有能力字段，按已知上限试一次
+   * （对方不认识命令就什么也不会发生）。
+   */
+  get virtualDisplayLimit(): number {
+    return this.maxVirtualDisplays > 0 ? this.maxVirtualDisplays : 4;
+  }
+
+  /**
+   * 请对方加一块虚拟显示器。没有可采集的显示器时也自动走这里：对方能补就直接补，不再报"没有显示器"。
+   * 已经到上限、或者正在加时不发。旧版本被控端没有能力字段，按 Windows 上 Known 的上限试一次。
+   */
+  addVirtualDisplay() {
+    if (this.state !== "live" || this.sid === null) return;
+    if (this.addingVirtualDisplay || this.removingVirtualDisplay) return;
+    const count = this.virtualDisplayCount;
+    const limit = this.virtualDisplayLimit;
+    if (count >= limit) return;
+    const now = Date.now();
+    if (now - this.virtualRequestAt < 3000) return;
+    this.virtualRequestAt = now;
+    // 目标按"实际数量 + 1"算：被控端改块数要停启驱动，中途列表仍可能带着旧的虚拟屏
+    this.virtualExpected = count + 1;
+    this.addingVirtualDisplay = true;
+    this.command({ cmd: "addVirtualDisplay", sid: this.sid });
+    this.emit();
+    // 对方加了显示器会发 displays 事件；一直没回（旧版本 / 驱动没装上）就放开按钮并说明没加上
+    clearTimeout(this.virtualTimer);
+    this.virtualTimer = setTimeout(() => {
+      if (this.addingVirtualDisplay) {
+        this.notice = {
+          kind: "virtualDisplayFailed",
+          action: "add",
+          detail: "the remote computer didn't report a new display in time",
+        };
+        this.addingVirtualDisplay = false;
+        this.virtualExpected = this.virtualDisplayCount;
+        // 超时同样清掉节流，用户可立即重试
+        this.virtualRequestAt = 0;
+        this.emit();
+      }
+    }, VIRTUAL_DISPLAY_WAIT_MS);
+  }
+
+  /**
+   * 请对方关掉一块虚拟显示器。`displays` 事件里那块不见了就结束等待；
+   * 对方没回（旧版本）就超时放开按钮并说明没关掉。
+   */
+  removeVirtualDisplay(index: number) {
+    if (this.state !== "live" || this.sid === null) return;
+    if (this.removingVirtualDisplay || this.addingVirtualDisplay) return;
+    // 同样按数量判定完成：改块数时列表可能先原样不动，甚至一块都不剩
+    this.virtualExpected = Math.max(0, this.virtualDisplayCount - 1);
+    this.removingVirtualDisplay = true;
+    this.command({ cmd: "removeVirtualDisplay", sid: this.sid, index });
+    this.emit();
+    clearTimeout(this.virtualRemoveTimer);
+    this.virtualRemoveTimer = setTimeout(() => {
+      if (this.removingVirtualDisplay) {
+        this.notice = {
+          kind: "virtualDisplayFailed",
+          action: "remove",
+          detail: "the remote computer didn't report the display change in time",
+        };
+        this.removingVirtualDisplay = false;
+        this.virtualExpected = this.virtualDisplayCount;
+        // 超时同样清掉节流，用户可立即重试
+        this.virtualRequestAt = 0;
+        this.emit();
+      }
+    }, VIRTUAL_DISPLAY_WAIT_MS);
   }
 
   // ───────────────────────── 单窗口会话 ─────────────────────────

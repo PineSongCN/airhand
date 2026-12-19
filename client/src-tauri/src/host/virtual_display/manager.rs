@@ -7,13 +7,13 @@
 use std::time::{Duration, Instant};
 
 use airhand_proto::session::{
-    VirtualDisplaySettings as Settings, VirtualDisplayState as State,
+    VirtualDisplayAction, VirtualDisplaySettings as Settings, VirtualDisplayState as State,
     VirtualDisplayStatus as Status,
 };
 use tracing::{info, warn};
 
 use super::block::Blocker;
-use super::plan::{Capture, Plan, Step, Wants};
+use super::plan::{Capture, Facts, Plan, Step, Wants, desired};
 use super::{HUB, Mode, device, displays_changed as bump, fail, gpu, saver, topology};
 use crate::host::{capture, desktop, dpi_aware};
 
@@ -41,6 +41,75 @@ pub(super) fn spawn() -> bool {
     true
 }
 
+/// 失败诊断快照多久才重新采集一次。`topology::describe()` 要查整个显示配置，失败时每 [`BUSY`]
+/// 一轮就调用会放大卡顿；只在首次和相隔这么久之后才重新采集，中间复用上一次的结果。
+const DIAG_STALE: Duration = Duration::from_secs(5);
+
+/// 记录一次失败：日志里写**完整错误链**（含 Windows 本地化的错误说明）和当时的拓扑快照，
+/// 事后从文件能直接定位；发给控制端的 detail 仍用不含本机语言的错误码（见 `capture::wire_detail`）。
+///
+/// 失败往往连续几轮都出现，这里记一条 `warn`，级别够高、会落盘、不会刷屏。
+/// `rollback` 只在失败确实对应控制端那次“加屏”时为 true：自动补屏里的撤旧屏、接上新屏
+/// 也会失败，那些失败不能把刚发出来的加屏请求还回去（MSI 那台机器第一次点击就是这样丢的）。
+fn report_change_failure(
+    e: &anyhow::Error,
+    facts: &Facts,
+    step: Step,
+    action: VirtualDisplayAction,
+    rollback: bool,
+    diag: &mut Diagnostics,
+) {
+    let detail = capture::wire_detail(e);
+    let topology_state = diag.snapshot();
+    warn!(
+        "virtual display {action:?} failed ({step:?}): {e:#} | {topology_state} | {facts:?}",
+    );
+    super::report_failure(action, detail, rollback);
+}
+
+/// 失败诊断快照的采集器：把重量级的 [`topology::describe`] 缓存起来，只有首次或结果过期
+/// （超过 [`DIAG_STALE`]）时才重新查，避免 manager 每 500ms 重试时反复执行。
+struct Diagnostics {
+    last: Option<(Instant, String)>,
+}
+
+impl Diagnostics {
+    fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// 拓扑状态的文本快照；缓存未过期就复用，不重复查。
+    fn snapshot(&mut self) -> String {
+        let now = Instant::now();
+        let fresh = self
+            .last
+            .as_ref()
+            .is_some_and(|(at, _)| now.duration_since(*at) < DIAG_STALE);
+        if !fresh {
+            let t = topology::describe();
+            self.last = Some((now, t.clone()));
+            return t;
+        }
+        self.last.as_ref().unwrap().1.clone()
+    }
+}
+
+/// 确认是加屏失败：通知控制端，并回滚一次还没出结果的加屏请求。
+fn report_add_failure(e: &anyhow::Error, facts: &Facts, step: Step, diag: &mut Diagnostics) {
+    report_change_failure(e, facts, step, VirtualDisplayAction::Add, true, diag);
+}
+
+/// 改块数是减少（控制端点了关闭）：只通知控制端，不动加屏的待处理计数。
+fn report_remove_failure(e: &anyhow::Error, facts: &Facts, step: Step, diag: &mut Diagnostics) {
+    report_change_failure(e, facts, step, VirtualDisplayAction::Remove, false, diag);
+}
+
+/// 自动补屏里的拓扑维护失败（撤下拔掉的显示器、把虚拟屏接到桌面）：
+/// 让用户知道补屏没完成，但不回滚手动加屏请求——这不是加屏命令本身失败。
+fn report_topology_failure(e: &anyhow::Error, facts: &Facts, step: Step, diag: &mut Diagnostics) {
+    report_change_failure(e, facts, step, VirtualDisplayAction::Add, false, diag);
+}
+
 fn run() {
     info!("virtual display manager started");
     let mut plan = Plan::new(device::was_isolated());
@@ -56,6 +125,8 @@ fn run() {
     let mut mode_set = false;
     // 驱动只在启用时读配置。快速换分辨率重连时，上一块虚拟屏可能还没撤掉。
     let mut configured: Option<Mode> = None;
+    // 失败诊断快照（节流 + 缓存，避免每 500ms 重试时反复执行重量级查询）
+    let mut diag = Diagnostics::new();
     loop {
         let now = Instant::now();
         let (wants, stopping, size, screen, usable, live, settings, applied) = {
@@ -64,6 +135,12 @@ fn run() {
                 privacy: w.privacy(now) && !w.active_saver,
                 extend: w.extending(),
                 sessions: w.sessions(now),
+                // 控制端在 tab 上手动加的多块（每个会话的块数加起来，封顶 MAX_VIRTUAL）
+                extras: w
+                    .extras
+                    .values()
+                    .fold(0u8, |a, b| a.saturating_add(*b))
+                    .min(super::MAX_VIRTUAL),
                 capture: w.capture(now),
             };
             let settings = w.controls.settings(wants.extend);
@@ -230,7 +307,7 @@ fn run() {
             && live
             && (!mode_set || !applied)
             && let Some(f) = &facts
-            && f.virtual_active
+            && f.virtual_active > 0
             && (!physical || f.extended)
         {
             let changed = topology::apply_mode(target);
@@ -268,6 +345,21 @@ fn run() {
                 }
             }
         }
+        // 非防窥下，启用指令返回成功、但设备一直没真正启用（例如 VDD 停留在问题码 22），
+        // 原来只会每 500ms 再启用一次，既不成功也不报错，控制端只能等 20 秒本地超时。
+        // 这里明确回传失败，控制端就能把真实原因（带拓扑诊断的日志）显示出来。
+        if !wants.privacy
+            && enabled_at.is_some_and(|at| now.duration_since(at) > APPEAR)
+            && facts.as_ref().is_some_and(|f| !f.enabled || f.virtual_connected == 0)
+        {
+            report_add_failure(
+                &anyhow::anyhow!("the virtual display didn't appear after enabling"),
+                facts.as_ref().unwrap(),
+                step,
+                &mut diag,
+            );
+            enabled_at = None;
+        }
         let mut busy = true;
         match step {
             Step::Idle => {
@@ -293,9 +385,14 @@ fn run() {
                 if wants.capture == Capture::Empty && !still_empty() {
                     continue;
                 }
-                info!(?target, gpu, capture = ?wants.capture, ?facts, "enabling the virtual display");
-                if let Err(e) = device::write_settings(target, &gpu, Some(mode), 1) {
-                    warn!("{e:#}");
+                // 查不到拓扑时按"没有本机屏"算块数（补屏 / 手动加的多块都要够）
+                let empty_facts = Facts::default();
+                let f = facts.as_ref().unwrap_or(&empty_facts);
+                // 一次启用就要够块数：补屏 / 扩展 / 手动加的多块都按 `desired` 写进设置（驱动只在启用时读）
+                let count = desired(wants, f).max(1);
+                info!(?target, count, gpu, capture = ?wants.capture, ?facts, "enabling the virtual display");
+                if let Err(e) = device::write_settings(target, &gpu, Some(mode), count) {
+                    report_add_failure(&e, f, step, &mut diag);
                 }
                 let result = device::set_enabled(true);
                 if !wants.privacy && !wants.extend {
@@ -303,13 +400,14 @@ fn run() {
                 }
                 match result {
                     Ok(()) => {
+                        plan.enable_succeeded();
                         enabled_at = Some(Instant::now());
                         configured = Some(target);
                         mode_set = false;
                         bump();
                     }
                     Err(e) => {
-                        warn!("{e:#}");
+                        report_add_failure(&e, f, step, &mut diag);
                         if wants.privacy {
                             fail(crate::host::capture::wire_detail(&e));
                         } else if wants.extend {
@@ -394,7 +492,13 @@ fn run() {
                         mode_set = false;
                         bump();
                     }
-                    Err(e) => warn!("{e:#}"),
+                    Err(e) => {
+                        if let Some(f) = facts.as_ref() {
+                            report_topology_failure(&e, f, step, &mut diag);
+                        } else {
+                            warn!("{e:#}");
+                        }
+                    }
                 }
             }
             Step::Restore => {
@@ -406,6 +510,82 @@ fn run() {
                 plan.isolated = false;
                 device::set_isolated(false);
                 bump();
+            }
+            Step::Reconfigure(count) => {
+                // 驱动只在启用时读设置文件：先停用、按新的块数写，再启用。
+                // 增加块数才是加屏失败（要回滚）；减少块数是关屏失败，不能动加屏计数。
+                // Step::Reconfigure 只在查到拓扑时出现（without_topology 不返回它）
+                let Some(f) = facts.as_ref() else {
+                    warn!("reconfigure without topology facts, skipping");
+                    continue;
+                };
+                let adding = count > f.virtual_connected;
+                let mut report = |e: &anyhow::Error| {
+                    if adding {
+                        report_add_failure(e, f, step, &mut diag);
+                    } else {
+                        report_remove_failure(e, f, step, &mut diag);
+                    }
+                };
+                info!(count, "changing the number of virtual displays");
+                let gpu = gpu::render_gpu().unwrap_or_else(|e| {
+                    warn!(
+                        "can't select the virtual display GPU ({e:#}), using the driver's default"
+                    );
+                    gpu::DEFAULT.to_owned()
+                });
+                let mut ok = true;
+                if let Err(e) = device::set_enabled(false) {
+                    report(&e);
+                    ok = false;
+                } else {
+                    plan.enable_succeeded();
+                }
+                if ok && let Err(e) = device::write_settings(target, &gpu, Some(mode), count) {
+                    report(&e);
+                    ok = false;
+                }
+                if ok {
+                    match device::set_enabled(true) {
+                        Ok(()) => {
+                            plan.enable_succeeded();
+                            enabled_at = Some(Instant::now());
+                            configured = Some(target);
+                            mode_set = false;
+                            bump();
+                        }
+                        Err(e) => {
+                            report(&e);
+                            ok = false;
+                        }
+                    }
+                }
+                if !ok {
+                    plan.reconfigure_failed(Instant::now());
+                    if wants.privacy {
+                        fail(crate::host::capture::wire_detail(
+                            &anyhow::anyhow!("reconfigure failed"),
+                        ));
+                    } else if wants.extend {
+                        super::fail_extension();
+                    }
+                }
+            }
+            Step::Activate => {
+                // 认出来了却没全接到桌面上：主动接一次。多块全接上的定位是阶段 A'，这里先按补屏那套接到空桌面
+                match topology::attach() {
+                    Ok(()) => {
+                        mode_set = false;
+                        bump();
+                    }
+                    Err(e) => {
+                        if let Some(f) = facts.as_ref() {
+                            report_topology_failure(&e, f, step, &mut diag);
+                        } else {
+                            warn!("can't attach the virtual displays: {e:#}");
+                        }
+                    }
+                }
             }
         }
         // 只留着虚拟显示器、本机的显示器都撤下了，才算开着

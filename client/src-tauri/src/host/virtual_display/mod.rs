@@ -71,12 +71,12 @@ pub(crate) mod settings;
 #[cfg(windows)]
 mod topology;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use airhand_proto::handshake::ExtensionResolution;
-use airhand_proto::session::{ExtensionState, PrivacyState};
+use airhand_proto::session::{ExtensionState, PrivacyState, VirtualDisplayAction};
 use tokio::sync::watch;
 
 use crate::config::PrivacyPolicy;
@@ -136,6 +136,8 @@ struct Hub {
     privacy: watch::Sender<Privacy>,
     /// 改过显示设置、启用停用过虚拟显示器就加一：会话据此马上重新列出显示器
     displays: watch::Sender<u64>,
+    /// 异步加 / 关虚拟显示器失败的原因：同步校验失败由会话直接回传，异步的走这里告诉控制端
+    failure: watch::Sender<Option<(VirtualDisplayAction, String)>>,
 }
 
 /// 各会话枚举的是同一个桌面，只保留最近的报告。报告者退出、停止报告或看到本机屏就不再干预补屏。
@@ -157,6 +159,11 @@ struct Wanted {
     report: Option<CaptureReport>,
     /// 要用扩展屏的会话。失败的只记着状态，不再占着屏
     extensions: HashMap<u64, Extension>,
+    /// 控制端手动要的虚拟显示器（每个会话几块；会话结束就还回去）。与 extend 真叠加：独立桌面里也能有这几块
+    extras: HashMap<u64, u8>,
+    /// 还没得到结果的加屏请求（按发出顺序）：补屏失败时把最早的一次还回去（见 [`Wanted::rollback_add`]）。
+    /// 用队列而不是一个槽：控制端可能连着点两次，失败时两次都得还，不能只还最后一次。
+    pending_add: VecDeque<u64>,
     /// 第一个使用者决定尺寸，独占时可以交换宽高。旧控制端没有指定尺寸。
     extension_size: Option<ExtensionResolution>,
     /// 本机的连接策略，与当前是否正在防窥分开。
@@ -506,6 +513,33 @@ impl Wanted {
         self.poked = true;
         HUB.wake.notify_all();
     }
+
+    /// 一次加屏失败：把最早那次请求还回去，别让 `extras` 空涨到上限。
+    ///
+    /// 只回滚队首一次：manager 每 500ms 都会重试、每次都报失败，不能每次都减，
+    /// 否则会把控制端后来成功加的也减掉。多个还没出结果的请求各占队列一项，
+    /// 各回滚一次；控制端若继续自动补，会再走一次 add、重新入队。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn rollback_add(&mut self) {
+        let Some(sid) = self.pending_add.pop_front() else {
+            return;
+        };
+        if let Some(n) = self.extras.get_mut(&sid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.extras.remove(&sid);
+            }
+        }
+    }
+
+    /// 这个会话取消了一次还没出结果的加屏（例如控制端又点了关闭）：
+    /// 把它从待回滚队列里去掉，免得稍后补屏失败时又减掉一次 `extras`。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn forget_pending_add(&mut self, sid: u64) {
+        if let Some(i) = self.pending_add.iter().position(|&s| s == sid) {
+            self.pending_add.remove(i);
+        }
+    }
 }
 
 static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
@@ -523,6 +557,7 @@ static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
         detail: None,
     }),
     displays: watch::Sender::new(0),
+    failure: watch::Sender::new(None),
 });
 
 fn privacy_status(w: &Wanted, now: Instant) -> Privacy {
@@ -591,6 +626,34 @@ fn failed(w: &mut Wanted, detail: String) {
     publish(w);
 }
 
+/// 异步补屏 / 改块数失败：把原因告诉控制端（同步校验失败由 `host::session` 直接回传）。
+///
+/// `rollback` 只在“这次失败确实对应一次加屏请求”时为 true。自动补屏里的撤下旧显示器、
+/// 接上虚拟显示器等维护动作也会失败，那些失败不该把控制端刚发的加屏请求还回去——
+/// MSI 那台机器上就是这类连带失败把第一次点击的计数抹掉了。
+#[cfg(windows)]
+pub(super) fn report_failure(action: VirtualDisplayAction, detail: String, rollback: bool) {
+    tracing::warn!("virtual display {action:?} failed: {detail}");
+    // 调用方没持有 wants 锁（manager 在循环开头就释放了），这里可以安全加锁。
+    if rollback && action == VirtualDisplayAction::Add {
+        let mut w = HUB.wants.lock().unwrap();
+        let before = w.extras.values().copied().sum::<u8>();
+        w.rollback_add();
+        let after = w.extras.values().copied().sum::<u8>();
+        if before != after {
+            tracing::warn!(
+                before,
+                after,
+                "rolled back a failed virtual display request"
+            );
+            publish(&w);
+            w.poke();
+        }
+    }
+    // send_modify 每次都通知（send 遇到相同值会静默）；重复失败也要让控制端知道
+    let _ = HUB.failure.send_modify(|v| *v = Some((action, detail)));
+}
+
 /// 一个会话对虚拟显示器的需要（见模块说明）。丢掉时离开
 pub struct Lease {
     session_id: u64,
@@ -605,10 +668,21 @@ pub fn available() -> bool {
     false
 }
 
-/// 这台被控端最多能同时有几块**用户新增**的虚拟显示器（见 [`ControllerMsg::AddVirtualDisplay`]）。
-/// 多屏虚拟显示器还没在 upstream 的单设备架构上重建，先报 0：控制端据此不显示新增按钮。
+/// 这台被控端最多能同时有几块**用户新增**的虚拟显示器（见 [`ControllerMsg::AddVirtualDisplay`]）：
+/// 0 = 不能加。只有 Windows 装了驱动支持多块，macOS 的补屏是系统自带的一块。
 pub fn max_virtual_displays() -> u8 {
-    0
+    #[cfg(windows)]
+    {
+        if device::usable() {
+            MAX_VIRTUAL
+        } else {
+            0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 /// 会话开始：有会话就要有显示器可看（补屏）
@@ -735,6 +809,93 @@ impl Lease {
         HUB.displays.subscribe()
     }
 
+    /// 异步加 / 关虚拟显示器失败的原因变了（失败时给控制端发 `VirtualDisplayFailed`）
+    pub fn failures(&self) -> watch::Receiver<Option<(VirtualDisplayAction, String)>> {
+        HUB.failure.subscribe()
+    }
+
+    /// 控制端点“新增虚拟显示器”（或者没有可采集的显示器时自动补）：驱动只在启用时读设置文件，
+    /// 管理线程会先停再启用，按新的块数重来（见 [`super::plan::Step::Reconfigure`]）。到上限就不加。
+    /// 加不了时返回原因（让控制端告诉用户，而不是点了没反应）
+    pub fn add_virtual_display(&self) -> Result<(), String> {
+        let mut w = HUB.wants.lock().unwrap();
+        if !w.sessions.contains(&self.session_id) {
+            return Err("the session has ended".into());
+        }
+        if max_virtual_displays() == 0 {
+            #[cfg(windows)]
+            let detail = if !device::usable() {
+                tracing::warn!(
+                    session_id = self.session_id,
+                    "can't add a virtual display: the driver isn't usable by this process"
+                );
+                "the virtual display driver isn't installed or can't be used by this process"
+            } else {
+                "virtual displays aren't available"
+            };
+            #[cfg(not(windows))]
+            let detail = "this platform can't add virtual displays";
+            return Err(detail.into());
+        }
+        // 在一个 block 里改完 extras 并取出新计数，结束对 w.extras 的可变借用，
+        // 后面才能记 pending_add（它也在 w 上）。
+        let count = {
+            let n = w.extras.entry(self.session_id).or_default();
+            if *n >= MAX_VIRTUAL {
+                // 到上限却还收到请求：多半是控制端看到的虚拟屏一直是 0（驱动没真正加出来）在反复自动补。
+                tracing::warn!(
+                    session_id = self.session_id,
+                    extras = *n,
+                    max = MAX_VIRTUAL,
+                    "can't add a virtual display: at the limit",
+                );
+                return Err("the maximum number of virtual displays has been reached".into());
+            }
+            *n += 1;
+            *n
+        };
+        // 记下这次请求：补屏失败时（report_failure）把它还回去，避免失败累积到上限
+        w.pending_add.push_back(self.session_id);
+        tracing::info!(
+            session_id = self.session_id,
+            count,
+            "the controller added a virtual display"
+        );
+        publish(&w);
+        w.poke();
+        Ok(())
+    }
+
+    /// 控制端关掉一块虚拟显示器：这个会话加的先还回去（管理线程按新的块数重来）。
+    /// `index` 是控制端看到的显示器序号：不是虚拟显示器、或者这块不是这个会话加的就没得关
+    pub fn remove_virtual_display(&self, index: u8) -> Result<(), String> {
+        let mut w = HUB.wants.lock().unwrap();
+        if !w.sessions.contains(&self.session_id) {
+            return Err("the session has ended".into());
+        }
+        // 每个会话只记加了几块，不记具体是哪几块（名字会重排）：关一块就还回去一块。
+        // 界面只在虚拟显示器的标签上画关闭按钮，所以这里不再按 index 核对是不是虚拟的
+        let _ = index;
+        let count = match w.extras.get_mut(&self.session_id) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                *n
+            }
+            _ => return Err("that virtual display wasn't added by this session".into()),
+        };
+        // 这次加屏如果还没出结果，用户已经改主意关掉了：失败时不能再把它当加屏请求回滚
+        w.forget_pending_add(self.session_id);
+        tracing::info!(
+            session_id = self.session_id,
+            index,
+            count,
+            "the controller removed a virtual display"
+        );
+        publish(&w);
+        w.poke();
+        Ok(())
+    }
+
     /// 能补一块虚拟显示器（会话开始时没有显示器的话值得等它，见 [`APPEAR_WAIT`]）
     pub fn can_fill_in(&self) -> bool {
         HUB.wants.lock().unwrap().usable
@@ -766,6 +927,9 @@ impl Drop for Lease {
         let mut w = HUB.wants.lock().unwrap();
         let extended = w.extensions.contains_key(&self.session_id);
         w.leave(self.session_id, Instant::now());
+        // 这个会话加的多屏还回去（管理线程按新的块数重来），待回滚队列里也去掉它
+        w.extras.remove(&self.session_id);
+        w.pending_add.retain(|&s| s != self.session_id);
         if extended && w.extending() {
             displays_changed();
         }

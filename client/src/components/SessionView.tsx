@@ -27,11 +27,13 @@ import {
   IconCamera,
   IconChevron,
   IconClipboard,
+  IconClose,
   IconController,
   IconCpu,
   IconEye,
   IconFit,
   IconGamepad,
+  IconGrid,
   IconKeyboard,
   IconMic,
   IconMicOff,
@@ -39,6 +41,7 @@ import {
   IconExtension,
   IconMouse,
   IconPointer,
+  IconPlus,
   IconPopIn,
   IconPopOut,
   IconPower,
@@ -238,8 +241,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
     if (s.appPopupBlocked) setToast(t("apps.blocked"));
   }, [s.appPopupBlocked]);
   const MouseIcon = MOUSE_ICONS[s.mouseMode];
-  // 同时看着好几个显示器（多屏）
-  const showingAll = s.allDisplays && s.shown.length > 1;
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;
   const rttClass = rtt == null ? "" : rtt < 60 ? "good" : rtt < 150 ? "ok" : "bad";
 
@@ -275,6 +276,19 @@ export function SessionView({ s }: { s: RemoteSession }) {
           >
             {fmtCode(s.code)}
           </span>
+          {/* 显示器标签在控制码右边常显：点哪个看哪个（放到单独窗口里的点它切过去） */}
+          <DisplayTabs s={s} onToast={setToast} />
+          {/* 新增虚拟显示器：显示器标签右边的加号按钮，常显 */}
+          <button
+            className={`display-add ${s.addingVirtualDisplay ? "busy" : ""}`}
+            type="button"
+            title={t("session.addVirtualDisplay")}
+            aria-label={t("session.addVirtualDisplay")}
+            disabled={s.addingVirtualDisplay}
+            onClick={() => s.addVirtualDisplay()}
+          >
+            <IconPlus size={16} />
+          </button>
 
           <div className="addr-stats">
             {live && s.application && !s.appWindow ? null : live ? (
@@ -378,95 +392,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </div>
           )}
-          {!s.extension && s.displays.length > 1 && (
-            <div className="menu-anchor">
-              <button className="tb-btn" aria-expanded={menu === "display"} onClick={() => toggleMenu("display")} title={t("session.switchDisplay")}>
-                <IconMonitor size={17} />
-                <span>
-                  {showingAll ? t("session.allDisplays") : t("session.display", { n: s.currentDisplay + 1 })}
-                </span>
-                <IconChevron size={14} />
-              </button>
-              {menu === "display" && (
-                <Dropdown onClose={closeMenu} className="display-menu">
-                  {s.displays.map((d) => {
-                    const popped = s.isPopped(d.index);
-                    const canPop = s.canPopOut(d.index);
-                    return (
-                      <div key={d.index} className="dd-row">
-                        <button
-                          className={`dd-item ${(showingAll ? s.shown.includes(d.index) : d.index === s.currentDisplay) ? "active" : ""}`}
-                          onClick={() => {
-                            // 点一个显示器：只看它；它在单独的窗口里时切到那个窗口
-                            if (popped) {
-                              setMenu(null);
-                              s.focusPopout(d.index);
-                              return;
-                            }
-                            s.selectDisplay(d.index);
-                            closeMenu();
-                          }}
-                        >
-                          <span>
-                            {t("session.display", { n: d.index + 1 })}
-                            {d.primary ? t("session.primary") : ""}
-                            {popped && <span className="muted small block">{t("session.inWindow")}</span>}
-                          </span>
-                          <span className="muted small">
-                            {d.width}×{d.height}
-                          </span>
-                        </button>
-                        {(popped || canPop) && (
-                          // 放到单独的窗口里 / 放回来（要在点击里开窗口：浏览器只在用户操作里让开）
-                          <button
-                            className="dd-icon"
-                            title={popped ? t("session.popIn") : t("session.popOut")}
-                            aria-label={popped ? t("session.popIn") : t("session.popOut")}
-                            onClick={() => {
-                              if (popped) {
-                                s.dockDisplay(d.index);
-                                closeMenu();
-                              } else {
-                                setMenu(null);
-                                if (!s.popOut(d.index)) setToast(t("session.popOutFailed"));
-                              }
-                            }}
-                          >
-                            {popped ? <IconPopIn size={16} /> : <IconPopOut size={16} />}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                  {s.canShowAll && (
-                    <>
-                      <div className="dd-sep" />
-                      <label className="dd-item toggle">
-                        <span>
-                          {t("session.showAll")}
-                          <span className="muted small block">{t("session.showAllHint")}</span>
-                          {s.displays.length > s.maxStreams && (
-                            <span className="muted small block">{t("session.showAllLimit", { n: s.maxStreams })}</span>
-                          )}
-                        </span>
-                        <input
-                          type="checkbox"
-                          className="switch"
-                          checked={s.allDisplays}
-                          onChange={(e) => {
-                            s.setAllDisplays(e.target.checked);
-                            s.focus();
-                          }}
-                        />
-                      </label>
-                      <div className="dd-foot muted small">{t("session.popOutHint")}</div>
-                    </>
-                  )}
-                </Dropdown>
-              )}
-            </div>
-          )}
-
           <div className="menu-anchor">
             <button className="tb-btn" title={t("quality.title")} aria-label={t("session.quality")}
               aria-expanded={menu === "quality"} onClick={() => toggleMenu("quality")}>
@@ -1166,5 +1091,102 @@ function Dropdown({ children, onClose, className = "" }: { children: ReactNode; 
     <Popover className={`dropdown ${className}`} onClose={onClose}>
       {children}
     </Popover>
+  );
+}
+
+/**
+ * 对方有好几个显示器时，工具栏左边平铺的显示器标签：点一下就换成那个显示器的画面。
+ *
+ * 每个标签右边带一个小按钮，把这一路画面放到单独的窗口里（或者放回主窗口）——不是主显示器也能放出去，
+ * 本机也有好几个显示器时一个窗口占一块屏幕、各自全屏（见 popout.ts）。放在单独窗口里的显示器，
+ * 标签是虚线的，点标签切到那个窗口，按钮变成"放回主窗口"。
+ */
+function DisplayTabs({ s, onToast }: { s: RemoteSession; onToast: (msg: string) => void }) {
+  return (
+    <div className="display-tabs" role="tablist" aria-label={t("session.switchDisplay")}>
+      {s.displays.map((d) => {
+        const popped = s.isPopped(d.index);
+        const canPop = s.canPopOut(d.index);
+        // 同时看所有显示器时由最后那个标签表示（每个显示器都亮着反而看不清现在是什么状态）
+        const active = !s.allDisplays && d.index === s.currentDisplay;
+        const label = t("session.display", { n: d.index + 1 });
+        return (
+          <div
+            key={d.index}
+            role="presentation"
+            className={`dtab ${active ? "active" : ""} ${popped ? "popped" : ""}`}
+          >
+            <button
+              role="tab"
+              aria-selected={active}
+              className="dtab-main"
+              title={`${label}${d.primary ? t("session.primary") : ""} · ${d.width}×${d.height}${
+                popped ? ` · ${t("session.inWindow")}` : ""
+              }`}
+              onClick={() => {
+                // 在单独的窗口里：点标签就切到那个窗口（不把它放回来）
+                if (popped) s.focusPopout(d.index);
+                else s.selectDisplay(d.index);
+                s.focus();
+              }}
+            >
+              <IconMonitor size={15} />
+              <span className="dtab-label">{label}</span>
+              {/* 工具栏窄了只显示图标 + 号（见 styles.css 的 @container） */}
+              <span className="dtab-num">{d.index + 1}</span>
+              {d.primary && <span className="dtab-primary" aria-hidden="true" />}
+            </button>
+            {d.virtual && (
+              <button
+                className="dtab-act dtab-close"
+                title={t("session.removeVirtualDisplay")}
+                aria-label={t("session.removeVirtualDisplay")}
+                disabled={s.removingVirtualDisplay}
+                onClick={() => s.removeVirtualDisplay(d.index)}
+              >
+                <IconClose size={14} />
+              </button>
+            )}
+            {(popped || canPop) && (
+              <button
+                className="dtab-act"
+                title={popped ? t("session.popIn") : t("session.popOut")}
+                aria-label={popped ? t("session.popIn") : t("session.popOut")}
+                onClick={() => {
+                  if (popped) {
+                    s.dockDisplay(d.index);
+                    s.focus();
+                  } else if (!s.popOut(d.index)) {
+                    // 打不开（网页版拦了弹出窗口）：这一路还在主窗口里
+                    onToast(t("session.popOutFailed"));
+                  }
+                }}
+              >
+                {popped ? <IconPopIn size={14} /> : <IconPopOut size={14} />}
+              </button>
+            )}
+          </div>
+        );
+      })}
+      {s.canShowAll && (
+        <div role="presentation" className={`dtab ${s.allDisplays ? "active" : ""}`}>
+          <button
+            role="tab"
+            aria-selected={s.allDisplays}
+            className="dtab-main"
+            title={`${t("session.showAllHint")}${
+              s.displays.length > s.maxStreams ? ` · ${t("session.showAllLimit", { n: s.maxStreams })}` : ""
+            }`}
+            onClick={() => {
+              s.setAllDisplays(true);
+              s.focus();
+            }}
+          >
+            <IconGrid size={15} />
+            <span className="dtab-label">{t("session.allDisplays")}</span>
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
