@@ -239,6 +239,7 @@ impl Platform for Application {
             codecs,
             touch: false,
             actions: vec![],
+            max_virtual_displays: super::virtual_display::max_virtual_displays(),
         }))?;
         Ok(())
     }

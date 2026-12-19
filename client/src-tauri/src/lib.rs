@@ -35,6 +35,7 @@ pub mod host;
 mod login_item;
 #[cfg(any(target_os = "macos", test))]
 mod metal;
+mod logging;
 mod pointer;
 mod popout;
 mod single_instance;
@@ -1723,13 +1724,8 @@ fn record_login_item(s: login_item::State) {
 }
 
 fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("AIRHAND_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,quinn=warn,quinn_proto=warn"));
-    // 只输出到 stderr，绝不写日志文件
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
+    // 日志同时写原输出和固定目录的滚动文件（见 logging），安装版出问题能事后取日志
+    logging::init();
 }
 
 /// Linux：收到 SIGTERM（注销/关机）、SIGINT（终端里按 Ctrl+C）、SIGHUP 时正常退出，照样清理临时目录。

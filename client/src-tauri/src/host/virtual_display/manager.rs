@@ -294,7 +294,7 @@ fn run() {
                     continue;
                 }
                 info!(?target, gpu, capture = ?wants.capture, ?facts, "enabling the virtual display");
-                if let Err(e) = device::write_settings(target, &gpu, Some(mode)) {
+                if let Err(e) = device::write_settings(target, &gpu, Some(mode), 1) {
                     warn!("{e:#}");
                 }
                 let result = device::set_enabled(true);

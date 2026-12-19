@@ -95,6 +95,8 @@ const PRIVACY_HOLD_MAX: Duration = Duration::from_secs(90);
 const SESSION_LINGER: Duration = Duration::from_secs(30);
 /// 会话开始时没有显示器：最多等虚拟显示器这么久
 pub const APPEAR_WAIT: Duration = Duration::from_secs(15);
+/// 一台被控端最多能同时有几块虚拟显示器：驱动 settings 里 `<count>` 的上限，也是控制端能手动多开的上限
+pub const MAX_VIRTUAL: u8 = 4;
 /// 会话启动时每 300ms、之后每 2s 列一次屏。一次空列表可能只是切换显示模式；
 /// 会话不再报告时也不能一直拿旧的空列表重启设备。
 #[cfg(windows)]
@@ -601,6 +603,12 @@ pub fn available() -> bool {
     return mac::usable();
     #[cfg(not(any(windows, target_os = "macos")))]
     false
+}
+
+/// 这台被控端最多能同时有几块**用户新增**的虚拟显示器（见 [`ControllerMsg::AddVirtualDisplay`]）。
+/// 多屏虚拟显示器还没在 upstream 的单设备架构上重建，先报 0：控制端据此不显示新增按钮。
+pub fn max_virtual_displays() -> u8 {
+    0
 }
 
 /// 会话开始：有会话就要有显示器可看（补屏）

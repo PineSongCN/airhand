@@ -354,6 +354,7 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: true,
+            virtual_display: false,
         }
     }
 

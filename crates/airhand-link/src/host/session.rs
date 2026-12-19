@@ -186,6 +186,11 @@ pub enum Request {
     /// 切换独立扩展屏方向（true 横屏，false 竖屏）
     OrientExtension(bool),
     VirtualDisplay(airhand_proto::session::VirtualDisplaySettings),
+    /// 请被控端加一块虚拟显示器（见 [`airhand_proto::session::ControllerMsg::AddVirtualDisplay`]）。
+    /// 被控端不支持、或者已经到上限时什么也不做
+    AddVirtualDisplay,
+    /// 关掉被控端加出来的第 `index` 块虚拟显示器（按控制端看到的显示器序号）
+    RemoveVirtualDisplay(u8),
     /// 远程终端的请求：会话自己处理（[`super::terminal`]），不会到平台
     Terminal(TermRequest),
 }

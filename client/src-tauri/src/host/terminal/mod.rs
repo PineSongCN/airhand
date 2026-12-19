@@ -188,6 +188,7 @@ impl Platform for TerminalSession {
             actions: Vec::new(),
             shown: Vec::new(),
             streams: 0,
+            max_virtual_displays: super::virtual_display::max_virtual_displays(),
         }))?;
         Ok(())
     }

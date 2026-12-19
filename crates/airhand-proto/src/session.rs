@@ -744,6 +744,24 @@ pub enum Notice {
     /// 会话开始时是这样就发一次（重启之前不会变）
     #[n(8)]
     WindowsToGo,
+    /// 加 / 关虚拟显示器没成功（被控端没装驱动、权限不够、到上限了、或者不是虚拟显示器）。
+    /// `detail` 是排查用的技术信息：英文。`action` 说明这次是加还是关，控制端据此放开按钮
+    #[n(9)]
+    VirtualDisplayFailed {
+        #[n(0)]
+        detail: String,
+        #[n(1)]
+        action: VirtualDisplayAction,
+    },
+}
+
+/// [`Notice::VirtualDisplayFailed`] 的 `action`：这次是加还是关虚拟显示器
+#[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualDisplayAction {
+    #[n(0)]
+    Add,
+    #[n(1)]
+    Remove,
 }
 
 open_enum! {
@@ -854,6 +872,10 @@ pub struct HostHello {
     /// 只能看一个
     #[cbor(n(10), default)]
     pub streams: u8,
+    /// 这台被控端最多能同时有几块虚拟显示器（0 = 不能加，见 [`ControllerMsg::AddVirtualDisplay`]）。
+    /// 旧版本没有这个字段（默认 0），界面也就不显示新增按钮
+    #[cbor(n(11), default)]
+    pub max_virtual_displays: u8,
 }
 
 impl HostHello {
@@ -950,6 +972,10 @@ pub struct DisplayInfo {
     pub height: u32,
     #[n(6)]
     pub primary: bool,
+    /// 这块是 Airhand 加的虚拟显示器（控制端据此数已经加了几块）。旧版本没有这个字段，默认 `false`
+    #[cbor(n(7), default)]
+    #[serde(rename = "virtual", default)]
+    pub virtual_display: bool,
 }
 
 open_enum! {
@@ -1137,6 +1163,17 @@ pub enum ControllerMsg {
         #[n(1)]
         action: Annotation,
     },
+    /// 请被控端加一块虚拟显示器：没接显示器（或显示器关了电源）时补屏，也可以手动多开一块。
+    /// 被控端不支持、或者已经到上限时什么也不做（能加几块在握手的 `max_virtual_displays` 里说了）
+    #[n(23)]
+    AddVirtualDisplay,
+    /// 关掉被控端加出来的第 `index` 块虚拟显示器（按控制端看到的显示器序号）。
+    /// 被控端不支持、或者那块不是虚拟显示器时什么也不做
+    #[n(24)]
+    RemoveVirtualDisplay {
+        #[n(0)]
+        index: u8,
+    },
 }
 
 impl ControllerMsg {
@@ -1162,6 +1199,8 @@ impl ControllerMsg {
             | Self::Extend { .. }
             | Self::OrientExtension { .. }
             | Self::VirtualDisplay(_)
+            | Self::AddVirtualDisplay
+            | Self::RemoveVirtualDisplay { .. }
             | Self::Terminal(_) => SessionLane::Control,
         }
     }
@@ -1745,6 +1784,7 @@ mod tests {
             actions: vec![SystemAction::Unknown(40), SystemAction::Home],
             shown: vec![0],
             streams: 9,
+            max_virtual_displays: 4,
         };
         let back: HostHello = minicbor::decode(&minicbor::to_vec(&hello).unwrap()).unwrap();
         assert_eq!(back.codecs, hello.codecs);
@@ -1752,6 +1792,7 @@ mod tests {
         assert_eq!(back.actions, hello.actions);
         assert!(back.touch);
         assert_eq!(back.shown, [0]);
+        assert_eq!(back.max_virtual_displays, 4);
         // 最多几路不超过本端的上限；不说（0）就是只能看一个
         assert_eq!(back.max_streams(), crate::MAX_STREAMS);
         let one = HostHello { streams: 0, ..back };

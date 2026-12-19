@@ -285,6 +285,15 @@ pub enum Command {
         sid: u32,
         settings: VirtualDisplaySettings,
     },
+    /// 请被控端加一块虚拟显示器（没有可采集的显示器时补屏，也可以手动多开一块）。不支持时什么也不做
+    AddVirtualDisplay {
+        sid: u32,
+    },
+    /// 关掉被控端加出来的第 `index` 块虚拟显示器。不支持、或者那块不是虚拟显示器时什么也不做
+    RemoveVirtualDisplay {
+        sid: u32,
+        index: u8,
+    },
     /// 把界面复制的文本发给被控端（网页版、Android：剪贴板由界面自己读）。走大块通道，网络慢、
     /// 前面还排着好几次没发完时丢掉这一次
     Clipboard {
@@ -378,6 +387,8 @@ impl Command {
             | Command::Extend { sid, .. }
             | Command::OrientExtension { sid, .. }
             | Command::VirtualDisplay { sid, .. }
+            | Command::AddVirtualDisplay { sid }
+            | Command::RemoveVirtualDisplay { sid, .. }
             | Command::Clipboard { sid, .. }
             | Command::ClipboardSync { sid, .. }
             | Command::ClipboardCleared { sid }
@@ -882,6 +893,10 @@ impl ControllerService {
             }
             Command::VirtualDisplay { sid, settings } => {
                 (sid, ControllerMsg::VirtualDisplay(settings))
+            }
+            Command::AddVirtualDisplay { sid } => (sid, ControllerMsg::AddVirtualDisplay),
+            Command::RemoveVirtualDisplay { sid, index } => {
+                (sid, ControllerMsg::RemoveVirtualDisplay { index })
             }
             Command::Mic { sid, enabled } => {
                 let sessions = self.inner.sessions.lock().unwrap();

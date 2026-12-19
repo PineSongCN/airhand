@@ -204,6 +204,7 @@ pub(super) fn fallback_display() -> DisplayInfo {
         width: 1,
         height: 1,
         primary: true,
+        virtual_display: false,
     }
 }
 
@@ -1038,6 +1039,7 @@ impl Platform for Desktop {
             shown: view.iter().map(|v| v.display).collect(),
             // 每个显示器一路：采集、编码各是各的（硬件编码器同时开不了那么多时自己退回软件编码）
             streams: MAX_STREAMS,
+            max_virtual_displays: virtual_display::max_virtual_displays(),
         }))?;
         // 门户的屏幕列表要等本机用户选好才有，先发 Hello，不让授权对话框阻塞握手。
         #[cfg(target_os = "linux")]
@@ -1282,6 +1284,9 @@ impl Platform for Desktop {
                         .configure_virtual_display(self.extension.is_some(), _settings);
                 }
             }
+            // 多屏虚拟显示器（tab 新增 / 移除）还没在 upstream 的单设备架构上重建：
+            // 控制端拿到的 max_virtual_displays 是 0，不会发这两个请求，这里先空着
+            Request::AddVirtualDisplay | Request::RemoveVirtualDisplay(_) => {}
             // 终端会话的请求由会话自己处理（见 airhand_link::host::terminal），到不了这里
             Request::Terminal(_) | Request::Application(_) | Request::ResizeApplication { .. } => {}
             Request::Mic(enabled) => {
@@ -1520,6 +1525,7 @@ mod tests {
             width: w,
             height: h,
             primary: index == 0,
+            virtual_display: false,
         }
     }
 
