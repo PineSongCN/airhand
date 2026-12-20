@@ -94,8 +94,8 @@ npm run tauri build
 在 Windows 上不能直接打 `.dmg`，但仓库根目录的 `build-mac.bat`（桌面启动器 `Build Airhand Mac.bat`）会推送一个 `mac-<时间戳>` tag，触发 GitHub Actions 的 `build-mac.yml` 在 macOS runner 上同时构建 arm64 和 x64 两个 DMG。等 workflow 跑完，从对应 run 的 Artifacts 下载 `macos-arm64` / `macos-x64`，解压就是 `.dmg`。`xcode-27` 是 GitHub 托管的 Apple Silicon runner 标签（2026-10 起 GA），fork 里也能用；私有仓库会消耗 Actions 分钟数。workflow 文件在 `v2` 分支，tag 触发不受影响；但 Actions 页面左侧的手动 Run 按钮只在默认分支有该 workflow 时才显示。它打包的是**当前已提交的代码**，先提交并推送改动再运行。脚本用轻量 tag，不需要配置 `git user.name/user.email`。查看结果：双击脚本后会打开 Actions 首页 → All workflows → 点左侧 `Build macOS installers` 的 run。注意：GitHub Actions 搜索目前不支持按 tag 过滤（`?query=tag:...` 会显示 0 结果）；按文件名的工作流固定链接 `actions/workflows/build-mac.yml` 只在默认分支有该 workflow 时才有效，在 `v2` 上会显示 Not found。run 页面底部 Artifacts 下载 `macos-arm64` / `macos-x64`，解压就是 `.dmg`（保留 14 天）。
 
 - 只要 .app 时用 `npm run tauri build -- --bundles app`；构建的是本机的架构（Apple 芯片是 arm64）
-- 程序只做了临时签名（ad-hoc），没有经过 Apple 公证：下载或隔空投送到别的 Mac 上会打不开（提示“已损坏”或“无法验证”，在访达里右键 → 打开也没用），要先执行一次 `xattr -dr com.apple.quarantine /Applications/Airhand.app`
-- 系统按签名记住授予的权限，而临时签名每次构建都会变：重新构建后要在“系统设置 → 隐私与安全性”里把 Airhand 删掉再重新授权。长期使用的话，在 `client/src-tauri/tauri.macos.conf.json` 里把 `signingIdentity` 换成自己的开发者证书
+- 程序用自签名证书（`Airhand Local Signing`）签名，没有经过 Apple 公证：下载或隔空投送到别的 Mac 上会打不开（提示“已损坏”或“无法验证”，在访达里右键 → 打开也没用），要先执行一次 `xattr -dr com.apple.quarantine /Applications/Airhand.app`
+- 系统按签名记住授予的权限。自签名证书的 designated requirement 钉在证书叶子上，跨重编译恒定，所以重新构建后**不需要**再删掉重新授权（第一次安装时仍要授权一次）。证书只在本机钥匙串有效，换机器或发给别人要先运行 `scripts/macos-selfsign-cert.sh` 创建；机器上没有证书时构建脚本会回退 ad-hoc 签名（每次重编译授权会重置）。要分发给其他人用，需要 Developer ID + 公证，在 `client/src-tauri/tauri.macos.conf.json` 里把 `signingIdentity` 换成自己的开发者证书
 - 打包时默认开启 Hardened Runtime，权利（entitlements）写在 `client/src-tauri/Entitlements.plist` 里。少了 `com.apple.security.device.audio-input` 的话，系统会直接拒绝麦克风，也不弹授权框
 
 ## Android（APK）
