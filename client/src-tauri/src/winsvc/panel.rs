@@ -401,6 +401,9 @@ impl Read for TrayReader {
                 warn!(file, err = ?e, "the tray failed to read a file");
                 Err(tray_read_error(e))
             }
+            _ => Err(std::io::Error::other(
+                "unexpected message while reading a file",
+            )),
         }
     }
 }
