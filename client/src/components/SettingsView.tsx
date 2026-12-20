@@ -565,18 +565,21 @@ function HostPage({ host }: { host: HostState }) {
 
 /**
  * 一条凭据（密码 / PIN）的录入行：失焦才发；"存没存"变了之后清空输入框。
- * 远程解锁的设置在 DeviceUnlockDialog 里（控制端按设备存，见 lib/api.ts 的 DeviceUnlockItem）
+ * 存着的时候给一个"移除"（发空串，合并层按删除算）。`flushRef` 给宿主用：
+ * 对话框关闭前来不及失焦（Esc 关闭时输入框随对话框卸载，blur 不触发）就调它把没发的补上
  */
-export function CredRow({ title, hint, stored, placeholderStored, placeholderNew, emptyLabel, numeric, disabled, onText }: {
+export function CredRow({ title, hint, stored, placeholderStored, placeholderNew, emptyLabel, clearLabel, numeric, disabled, onText, flushRef }: {
   title: string;
   hint: string;
   stored: boolean;
   placeholderStored: string;
   placeholderNew: string;
   emptyLabel: string;
+  clearLabel: string;
   numeric?: boolean;
   disabled?: boolean;
   onText: (text: string) => void;
+  flushRef?: { current: (() => void) | null };
 }) {
   const id = useId();
   const [text, setText] = useState("");
@@ -592,6 +595,19 @@ export function CredRow({ title, hint, stored, placeholderStored, placeholderNew
       edited.current = false;
     }
   }, [stored]);
+  const submit = () => {
+    if (!edited.current) return;
+    edited.current = false;
+    sentStored.current = stored;
+    setDirty(false);
+    onText(text);
+  };
+  // 不写依赖：每次渲染都重新挂，挂出去的总是最新闭包
+  useEffect(() => {
+    if (!flushRef) return;
+    flushRef.current = submit;
+    return () => { flushRef.current = null; };
+  });
   return (
     <Row title={title} desc={<span id={id}>{hint}</span>} stack>
       <input
@@ -602,15 +618,21 @@ export function CredRow({ title, hint, stored, placeholderStored, placeholderNew
         placeholder={stored ? placeholderStored : placeholderNew}
         aria-describedby={id}
         onChange={(e) => { edited.current = true; setText(e.target.value); }}
-        onBlur={() => {
-          if (!edited.current) return;
-          edited.current = false;
-          sentStored.current = stored;
-          setDirty(false);
-          onText(text);
-        }}
+        onBlur={submit}
       />
-      {!stored && !dirty && <div className="row-status">{emptyLabel}</div>}
+      {!dirty && (stored ? (
+        <div className="row-status">
+          <button type="button" className="text-btn" disabled={disabled} onClick={() => {
+            edited.current = false;
+            setDirty(false);
+            setText("");
+            sentStored.current = stored;
+            onText("");
+          }}>{clearLabel}</button>
+        </div>
+      ) : (
+        <div className="row-status">{emptyLabel}</div>
+      ))}
     </Row>
   );
 }

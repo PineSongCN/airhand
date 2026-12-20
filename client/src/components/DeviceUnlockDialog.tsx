@@ -2,7 +2,8 @@
 //
 // 凭据只用当前用户的 DPAPI 加密存在控制端的 config.toml（[[device_unlock]]，见 Rust 端 devices.rs），
 // 发解锁请求时才随端到端加密的会话送到被控端（见 lib/session.ts 的 unlock()）——被控端不存。
-// 改动都是即时保存的：顺序、自动解锁点了就发，凭据失焦才发（CredRow 的口径：没动保持、清空移除、文字替换）。
+// 改动都是即时保存的：顺序、自动解锁点了就发，凭据失焦才发、关闭前把没赶失焦的补发
+// （CredRow 的口径：没动保持、"移除"清空、文字替换）。
 import { useEffect, useId, useRef, useState } from "react";
 import { api, type DeviceUnlockItem, type UnlockMethodPref } from "../lib/api";
 import { type MsgKey, useT } from "../lib/i18n";
@@ -35,6 +36,9 @@ export function DeviceUnlockDialog({ server, code, name, onClose }: {
   // 读已存的设置：读之前控件都禁用（免得拿默认值把存了的覆盖掉）；读失败就什么都不能改
   const [phase, setPhase] = useState<"loading" | "ready" | "failed">("loading");
   const [saveFailed, setSaveFailed] = useState(false);
+  // 两条凭据输入各自的"把没发的补上"（CredRow 挂着）
+  const pwFlush = useRef<(() => void) | null>(null);
+  const pinFlush = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const d = ref.current;
@@ -72,6 +76,14 @@ export function DeviceUnlockDialog({ server, code, name, onClose }: {
     );
   };
 
+  // 关闭前把输入框里没赶失焦的内容发出去：Esc（和点到对话框外）关闭时输入框随对话框
+  // 卸载，blur 不触发，只打了字没来得及失焦就关了会丢数据
+  const close = () => {
+    pwFlush.current?.();
+    pinFlush.current?.();
+    onClose();
+  };
+
   const ready = phase === "ready";
   return (
     <dialog
@@ -80,7 +92,7 @@ export function DeviceUnlockDialog({ server, code, name, onClose }: {
       aria-labelledby="device-unlock-title"
       // 点对话框外面也关掉（还不支持 closedby 的浏览器里 Esc 照样能关）
       {...({ closedby: "any" } as object)}
-      onClose={onClose}
+      onClose={close}
       data-tauri-drag-region="false"
     >
       <div className="dialog-icon"><IconLock size={20} /></div>
@@ -121,8 +133,10 @@ export function DeviceUnlockDialog({ server, code, name, onClose }: {
             placeholderStored={t("unlock.passwordStored")}
             placeholderNew={t("unlock.placeholder")}
             emptyLabel={t("unlock.passwordEmpty")}
+            clearLabel={t("unlock.clear")}
             disabled={!ready}
             onText={(text) => send({ method, auto, password: text })}
+            flushRef={pwFlush}
           />
           <CredRow
             title={t("unlock.pin")}
@@ -131,9 +145,11 @@ export function DeviceUnlockDialog({ server, code, name, onClose }: {
             placeholderStored={t("unlock.pinStored")}
             placeholderNew={t("unlock.placeholder")}
             emptyLabel={t("unlock.pinEmpty")}
+            clearLabel={t("unlock.clear")}
             numeric
             disabled={!ready}
             onText={(text) => send({ method, auto, pin: text })}
+            flushRef={pinFlush}
           />
         </div>
         <div className="group-foot">{t("unlock.hint")}</div>
@@ -141,7 +157,7 @@ export function DeviceUnlockDialog({ server, code, name, onClose }: {
       {phase === "failed" && <p className="field-error" role="alert">{t("unlock.loadFailed")}</p>}
       {saveFailed && <p className="field-error" role="alert">{t("unlock.saveFailed")}</p>}
       <div className="dialog-actions">
-        <button className="primary-btn" autoFocus onClick={onClose}>{t("unlock.done")}</button>
+        <button className="primary-btn" autoFocus onClick={close}>{t("unlock.done")}</button>
       </div>
     </dialog>
   );
