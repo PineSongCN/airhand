@@ -31,11 +31,24 @@ keyUsage = digitalSignature
 extendedKeyUsage = codeSigning
 EOF
 
-openssl req -x509 -newkey rsa:2048 \
+if ! openssl req -x509 -newkey rsa:2048 \
   -keyout "$TMP_KEY" -out "$TMP_CRT" \
   -days 3650 -nodes \
   -config "$TMP_CFG" -extensions extensions \
-  -subj "/CN=$CERT_NAME" 2>/dev/null
+  -subj "/CN=$CERT_NAME" 2>/dev/null; then
+  echo "[ERROR] openssl 生成自签名证书失败" >&2
+  exit 1
+fi
+
+# 验证生成的文件非空且有效
+if [[ ! -s "$TMP_KEY" || ! -s "$TMP_CRT" ]]; then
+  echo "[ERROR] openssl 输出的密钥或证书文件为空" >&2
+  exit 1
+fi
+if ! openssl x509 -in "$TMP_CRT" -noout 2>/dev/null; then
+  echo "[ERROR] 生成的证书文件格式无效" >&2
+  exit 1
+fi
 
 # 导入登录钥匙串并授予 codesign 使用权。
 security import "$TMP_CRT" -k ~/Library/Keychains/login.keychain-db -T /usr/bin/codesign 2>/dev/null

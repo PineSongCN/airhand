@@ -18,13 +18,15 @@ done
 # ad-hoc 签名（codesign -s -）的 designated requirement 钉在二进制 cdhash 上，
 # 每次重编译哈希都变，macOS 视为新 app，授权全部失效。
 # 自签名证书把 requirement 钉在 identifier + certificate leaf 上，跨构建恒定。
-# 机器上没有证书时回退 ad-hoc（tauri.macos.conf.json 里的默认值）。
+# 注意：tauri.macos.conf.json 的 signingIdentity 已硬编码为证书名；
+#       若本机无此证书，Tauri 可能报错或回退 ad-hoc（取决于版本）。
 CERT_NAME="Airhand Local Signing"
 if security find-identity -v -p codesigning 2>/dev/null | grep -q "$CERT_NAME"; then
   echo "[INFO] 使用自签名证书签名: ${CERT_NAME}（TCC 授权可持久）"
 else
-  echo "[WARN] 未找到证书 '${CERT_NAME}'，回退 ad-hoc 签名（每次重编译 TCC 授权会重置）"
-  echo "[WARN] 创建方法：运行 scripts/macos-selfsign-cert.sh"
+  echo "[WARN] 未找到证书 '${CERT_NAME}'；tauri.macos.conf.json 指向该证书，构建可能失败或回退 ad-hoc"
+  echo "[WARN] 建议先运行: scripts/macos-selfsign-cert.sh"
+  echo "[WARN] 如需强制 ad-hoc 签名，请手动将 signingIdentity 改回 '-'"
 fi
 
 # Rust 需要 1.85+（项目使用 edition 2024）。
