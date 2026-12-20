@@ -357,6 +357,9 @@ export default {
   "connect.customQuality": "自定义画质",
   "connect.terminal": "远程终端",
   "connect.terminalTip": "仅命令行，不传输桌面画面。关标签后程序继续运行，再次打开可接回。",
+  "connect.file": "文件传输",
+  "connect.short.file": "文件",
+  "connect.fileTip": "只传文件：浏览双方目录、上传下载，不传输对方桌面画面。对方是手机时不能用。",
 
   // 我的设备
   "devices.title": "我的设备",
@@ -547,6 +550,8 @@ export default {
   "session.filesOffered": "已放进对方的剪贴板，到对方那里粘贴即可",
   "session.dropFiles": "松开鼠标，放进对方的剪贴板",
   "session.filePanel": "文件",
+  "session.filePanelEmpty": "文件面板没有开着。",
+  "session.filePanelOpen": "打开文件面板",
   "filePanel.local": "本机文件",
   "filePanel.remote": "远程文件",
   "filePanel.thisPc": "此电脑",
@@ -587,6 +592,12 @@ export default {
   "filePanel.sumFailed": "失败 {n}",
   "filePanel.clearDone": "清除已完成",
   "filePanel.retryAll": "全部重试",
+  "filePanel.rename": "重命名",
+  "filePanel.delete": "删除",
+  "filePanel.renameTitle": "重命名",
+  "filePanel.renameTo": "新名字",
+  "filePanel.deleteTitle": "删除这一项？",
+  "filePanel.deleteConfirm": "确定要删除“{name}”吗？文件夹会连里面的东西一起删掉，删了就找不回来了。",
   "session.sound": "声音",
   "session.soundMuted": "声音（本机不播放）",
   "session.playSound": "播放远程声音",
@@ -865,7 +876,9 @@ export default {
   "fileError.tooMany": "文件夹里的东西太多了",
   "fileError.closed": "连接断了",
   "fileError.alreadyExists": "已经有同名文件了",
+  "fileError.timeout": "对方没有回应（超时了）",
   "notice.filePanelFailed": "文件面板打不开：{reason}",
+  "notice.filePanelUnsupported": "对方设备是手机，不支持文件面板。",
 
   // 网页版用不了时的说明
   "web.insecure.title": "请通过 HTTPS 打开",

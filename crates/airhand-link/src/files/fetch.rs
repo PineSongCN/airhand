@@ -22,6 +22,8 @@ use crate::wire::{WireError, read_packet};
 
 /// 等一页列表最多这么久
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+/// 等重命名、删除的回答最多这么久（对方的目录可能很大、盘可能很忙，和托盘管道的等待一个量级）
+const OP_TIMEOUT: Duration = Duration::from_secs(120);
 /// 等一条文件流开过来、读它开头的取用编号最多这么久
 const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 /// 取到一半连接断了（直连断了、换了路）：从断的地方再取，最多这么多次
@@ -40,6 +42,8 @@ pub(super) struct Remote {
     cleared: bool,
     next_req: u32,
     lists: HashMap<u32, oneshot::Sender<Page>>,
+    /// 在等回答的重命名、删除（编号和 `lists` 共用 `next_req`）：对方做完回 [`FileMsg::Done`]
+    ops: HashMap<u32, oneshot::Sender<Option<FileError>>>,
     next_fetch: u32,
     /// 本端发出的上传编号计数（带最高位标记，见 `super::upload`）
     pub(super) next_upload: u32,
@@ -56,6 +60,7 @@ impl Default for Remote {
             cleared: false,
             next_req: 0,
             lists: HashMap::new(),
+            ops: HashMap::new(),
             next_fetch: 0,
             next_upload: 0,
             slots: HashMap::new(),
@@ -183,6 +188,13 @@ pub(super) fn listing(
     }
 }
 
+/// 重命名、删除做完了（[`FileMsg::Done`]）：交给在等的那一方
+pub(super) fn done(inner: &Inner, req: u32, error: Option<FileError>) {
+    if let Some(tx) = inner.remote.lock().unwrap().ops.remove(&req) {
+        let _ = tx.send(error);
+    }
+}
+
 pub(super) fn failed(inner: &Inner, fetch: u32, error: FileError) {
     let slot = inner.remote.lock().unwrap().slots.remove(&fetch);
     if let Some(s) = slot {
@@ -196,6 +208,7 @@ pub(super) fn close(inner: &Inner) {
     r.panel = None;
     r.cleared = true;
     r.lists.clear();
+    r.ops.clear();
     for (_, s) in r.slots.drain() {
         let _ = s.tx.try_send(Delivery::Error(FileError::Closed));
     }
@@ -308,6 +321,66 @@ impl RemoteOffer {
             Ok(Ok(page)) => page,
             Ok(Err(_)) => Err(FileError::Closed),
             Err(_) => Err(FileError::Closed),
+        }
+    }
+
+    /// 文件面板：请被控端删掉一项（文件、链接删它自己，目录连里面一起删），等它的回答
+    /// （见 `airhand_proto::files` 的"文件面板"）
+    pub async fn remove(&self, path: &[String]) -> Result<(), FileError> {
+        self.op(FileMsg::Remove {
+            req: self.req(),
+            clip: self.clip,
+            path: path.to_vec(),
+        })
+        .await
+    }
+
+    /// 文件面板：请被控端把一项改名为 `name`（同一个目录里），等它的回答
+    pub async fn rename(&self, path: &[String], name: &str) -> Result<(), FileError> {
+        self.op(FileMsg::Rename {
+            req: self.req(),
+            clip: self.clip,
+            path: path.to_vec(),
+            name: name.to_string(),
+        })
+        .await
+    }
+
+    /// 登记一个等回答的请求编号（和列目录共用一个计数；两类应答各自的登记不撞）
+    fn req(&self) -> u32 {
+        let mut r = self.inner.remote.lock().unwrap();
+        r.next_req = r.next_req.wrapping_add(1);
+        r.next_req
+    }
+
+    /// 发出去、等回答（[`FileMsg::Done`]）；会话结束了是 [`FileError::Closed`]，
+    /// 等不到回答是 [`FileError::Timeout`]（和读文件、写一块的口径一致）
+    async fn op(&self, msg: FileMsg) -> Result<(), FileError> {
+        if self.inner.is_closed() {
+            return Err(FileError::Closed);
+        }
+        let req = match &msg {
+            FileMsg::Remove { req, .. } | FileMsg::Rename { req, .. } => *req,
+            _ => return Err(FileError::Invalid),
+        };
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut r = self.inner.remote.lock().unwrap();
+            if !r.active(self.clip) {
+                return Err(FileError::Expired);
+            }
+            r.ops.insert(req, tx);
+        }
+        self.inner.send(msg);
+        let got = tokio::time::timeout(OP_TIMEOUT, rx).await;
+        self.inner.remote.lock().unwrap().ops.remove(&req);
+        match got {
+            Ok(Ok(None)) => Ok(()),
+            Ok(Ok(Some(e))) => Err(e),
+            // 回答的发送端没了（登记随会话一起丢掉）：连接等于是断了
+            Ok(Err(_)) => Err(FileError::Closed),
+            // 等太久没回答：对方不答、链路卡住——和"对方关了"是两回事，分开说
+            Err(_) => Err(FileError::Timeout),
         }
     }
 

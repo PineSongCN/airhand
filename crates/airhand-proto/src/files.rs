@@ -60,6 +60,10 @@
 //!   路由），之后一帧一帧的密文（和取用的流结构相同，密钥按上传编号派生）。被控端写盘，写完结束这条流。
 //!   上传不用额度：控制端主动写，被控端不读时 QUIC 流自身的窗口就是背压。[`FileMsg::Cancel`] /
 //!   [`FileMsg::Failed`] 的编号字段也承载上传编号（同样按最高位区分）。
+//! * **重命名、删除**：控制端发 [`FileMsg::Rename`]（改名字，同一个目录里）或 [`FileMsg::Remove`]
+//!   （删掉：文件、链接删它自己，目录连里面一起删），被控端做完回答 [`FileMsg::Done`]（成功没有
+//!   `error`，做不成的原因在 `error` 里）。`req` 和 [`FileMsg::List`] 共用一个编号空间（取的一方
+//!   分两类应答各自的登记）。
 
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
@@ -155,6 +159,8 @@ open_enum! {
         Closed = 9 => "closed",
         /// 上传的地方已经有重名的文件，而控制端没有要求覆盖
         AlreadyExists = 10 => "alreadyExists",
+        /// 等对方的回答超时了（上传等不到 [`FileMsg::UploadReady`]、往流里写长时间没有反应）
+        Timeout = 11 => "timeout",
     }
 }
 
@@ -305,6 +311,39 @@ pub enum FileMsg {
         #[n(0)]
         upload: u32,
     },
+    /// 控制端：把面板公告 `clip` 里的 `path` 改名为 `name`（同一个目录里，见模块说明的"文件面板"）。
+    /// `req` 由控制端分配（和 [`FileMsg::List`] 共用一个编号空间），回答 [`FileMsg::Done`]
+    #[n(10)]
+    Rename {
+        #[n(0)]
+        req: u32,
+        #[n(1)]
+        clip: u32,
+        #[n(2)]
+        path: Vec<String>,
+        #[n(3)]
+        name: String,
+    },
+    /// 控制端：删掉面板公告 `clip` 里的 `path`（文件、链接删它自己，目录连里面一起删，见模块说明的
+    /// "文件面板"）。`req` 由控制端分配，回答 [`FileMsg::Done`]
+    #[n(11)]
+    Remove {
+        #[n(0)]
+        req: u32,
+        #[n(1)]
+        clip: u32,
+        #[n(2)]
+        path: Vec<String>,
+    },
+    /// 被控端：[`FileMsg::Rename`] / [`FileMsg::Remove`] 做完了（成功没有 `error`，
+    /// 做不成的原因在 `error` 里）
+    #[n(12)]
+    Done {
+        #[n(0)]
+        req: u32,
+        #[n(1)]
+        error: Option<FileError>,
+    },
 }
 
 /// 上传编号的最高位标记：带这一位的编号是上传，不带的是取用（两类编号互不碰撞，见模块说明的"上传"）
@@ -327,7 +366,10 @@ impl FileMsg {
             | FileMsg::Cancel { .. }
             | FileMsg::Failed { .. }
             | FileMsg::UploadStart { .. }
-            | FileMsg::UploadReady { .. } => SessionLane::Control,
+            | FileMsg::UploadReady { .. }
+            | FileMsg::Rename { .. }
+            | FileMsg::Remove { .. }
+            | FileMsg::Done { .. } => SessionLane::Control,
         }
     }
 }
@@ -349,7 +391,8 @@ pub enum FilePanelRequest {
 /// 变体的编号是线上的类型，不能改、不能复用
 #[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilePanelEvent {
-    /// 开好了（根公告随后经 [`crate::session::HostMsg::Files`] 发过来）
+    /// 开好了（根公告随后经 [`crate::session::HostMsg::Files`] 发过来；消息队列排满时
+    /// [`FileMsg::Offer`] 可能晚于本条到达，控制端两种顺序都要能处理）
     #[n(0)]
     Opened,
     /// 开不了（没有权限、已经开着、面板起不来）
@@ -358,6 +401,9 @@ pub enum FilePanelEvent {
         #[n(0)]
         error: FileError,
     },
+    /// 撤下了（被控端关的：本机用户关掉了"允许文件传输"等）。控制端收到后要关掉面板界面
+    #[n(2)]
+    Closed,
 }
 
 /// 协议里的路径段：不是空的、`.`、`..`，没有分隔符和 NUL，不太长。本机文件系统可能有额外限制。
@@ -504,6 +550,21 @@ mod tests {
             },
             FileMsg::UploadReady {
                 upload: UPLOAD_BIT | 4,
+            },
+            FileMsg::Rename {
+                req: 2,
+                clip: 3,
+                path: vec!["photos".into(), "a.jpg".into()],
+                name: "b.jpg".into(),
+            },
+            FileMsg::Remove {
+                req: 3,
+                clip: 3,
+                path: vec!["photos".into(), "a.jpg".into()],
+            },
+            FileMsg::Done {
+                req: 2,
+                error: Some(FileError::NotFound),
             },
         ];
         for m in msgs {

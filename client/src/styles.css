@@ -2947,6 +2947,8 @@ html.os-mac .stage .remote-canvas.metal-ready { opacity: 0; }
   color: #451a03;
   background: #fde68a;
   cursor: pointer;
+  /* 文件传输模式里面板铺满舞台（见 .file-panel.embedded）：提示要压在它上面 */
+  z-index: 3;
 }
 .notice svg {
   flex-shrink: 0;
@@ -2956,6 +2958,7 @@ html.os-mac .stage .remote-canvas.metal-ready { opacity: 0; }
   color: var(--toast-fg);
   background: var(--toast-bg);
   animation: rise 0.2s var(--ease);
+  z-index: 3;
 }
 /* 对方复制了文件（网页版）：在画面下方提示下载，见 lib/files.ts */
 .files-bar {
@@ -3604,6 +3607,28 @@ html.os-mac .stage .remote-canvas.metal-ready { opacity: 0; }
   height: min(680px, calc(100% - 40px));
   padding: 14px;
 }
+/* 文件传输模式：面板不是浮层而是主界面，铺满整个舞台 */
+.dialog.file-panel.embedded[open] {
+  position: absolute;
+  inset: 0;
+  width: auto;
+  height: auto;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.file-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--text-2);
+}
+.file-empty p { margin: 0; }
 .file-panel header {
   display: flex;
   align-items: center;
@@ -3808,6 +3833,17 @@ html.os-mac .stage .remote-canvas.metal-ready { opacity: 0; }
   color: var(--text-2);
   flex-shrink: 0;
 }
+/* 悬浮在文件行右侧出现的重命名、删除：平时收着，悬浮（或里面的按钮有着焦点）时显示 */
+.fp-fops {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.fp-item:hover .fp-fops,
+.fp-item:focus-within .fp-fops {
+  display: flex;
+}
 /* 新建文件夹的输入条 */
 .fp-mkdir {
   display: flex;
@@ -3919,6 +3955,15 @@ html.os-mac .stage .remote-canvas.metal-ready { opacity: 0; }
   font-size: 11px;
   color: var(--text-2);
 }
+/* 方向标签后面的接收方路径：放得下就显示，放不下省略号（完整路径在 title 里） */
+.fp-task-dest {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-2);
+}
 .fp-task-size,
 .fp-task-speed,
 .fp-task-eta {
@@ -3994,6 +4039,21 @@ html.os-mac .stage .remote-canvas.metal-ready { opacity: 0; }
   border: 1px solid var(--border);
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-lg);
+}
+/* 重命名对话框里的输入框 */
+.fp-rename-input {
+  width: 100%;
+  margin-top: 12px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+.fp-rename-input:focus {
+  border-color: var(--primary);
 }
 /* 正在打开 / 接回终端：不挡住终端里已有的内容 */
 .term-banner {

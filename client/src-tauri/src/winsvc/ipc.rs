@@ -128,6 +128,11 @@ pub enum ToAgent {
     SetRemoteTerminal {
         on: bool,
     },
+    /// "允许文件传输"（见 `crate::host::file_panel`）：写进 config.toml，马上生效。服务里的被控端
+    /// 也提供文件传输（文件操作经面板管道交给托盘以登录用户的身份做，见 [`super::panel`]）
+    SetFileTransfer {
+        on: bool,
+    },
     SetViewOnly {
         on: bool,
     },
@@ -447,6 +452,13 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) -> Option<FromAgen
                 tokio::task::spawn_blocking(move || crate::host::terminal::save_allowed(&hub, on))
                     .await;
         }
+        ToAgent::SetFileTransfer { on } => {
+            let hub = hub.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::host::file_panel::save_allowed(&hub, on)
+            })
+            .await;
+        }
         ToAgent::ReadTerminal { number, offset } => {
             return Some(FromAgent::Terminal {
                 output: terminal::read(number, offset),
@@ -566,11 +578,11 @@ struct TerminalRead {
 }
 
 impl AgentLink {
-    /// `on_stopped`：服务运行过、后来停止了（托盘"退出"、卸载、升级）时调用，托盘随之退出
-    pub fn start(hub: StatusHub, on_stopped: impl FnOnce() + Send + 'static) -> Self {
+    /// 服务停止或重启都不让托盘退出：重连循环在服务回来后自动接上（用户"退出"走 [`super::quit`]）
+    pub fn start(hub: StatusHub) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (reads, requests) = mpsc::channel(2);
-        let task = tauri::async_runtime::spawn(run(hub, rx, requests, on_stopped));
+        let task = tauri::async_runtime::spawn(run(hub, rx, requests));
         Self { tx, reads, task }
     }
 
@@ -604,10 +616,8 @@ async fn run(
     hub: StatusHub,
     mut rx: mpsc::UnboundedReceiver<ToAgent>,
     mut reads: mpsc::Receiver<TerminalRead>,
-    on_stopped: impl FnOnce() + Send + 'static,
 ) {
     let name = pipe_name(my_session());
-    let mut seen_running = false;
     // 断开期间选的界面和更新偏好：连上之后先发，不然就没记进配置文件
     let mut lang = None;
     let mut theme = None;
@@ -624,9 +634,7 @@ async fn run(
                     play_remote_sound.take(),
                     update.take(),
                 ];
-                if let Err(e) =
-                    talk(pipe, &hub, &mut rx, &mut reads, &mut seen_running, first).await
-                {
+                if let Err(e) = talk(pipe, &hub, &mut rx, &mut reads, first).await {
                     debug!("lost the connection to the host: {e:#}");
                 }
                 hub.send_modify(|s| {
@@ -658,14 +666,6 @@ async fn run(
         })
         .await
         .unwrap_or((super::State::Running, my_session()));
-        if seen_running
-            && matches!(state, super::State::Missing | super::State::Stopped)
-            && !super::QUITTING.load(std::sync::atomic::Ordering::Acquire)
-        {
-            info!(?state, "the Airhand service stopped");
-            on_stopped();
-            return;
-        }
         let running = matches!(state, super::State::Running | super::State::Starting);
         hub.send_if_modified(|s| {
             let Some(svc) = &mut s.service else {
@@ -742,7 +742,6 @@ async fn talk(
     hub: &StatusHub,
     rx: &mut mpsc::UnboundedReceiver<ToAgent>,
     reads: &mut mpsc::Receiver<TerminalRead>,
-    seen_running: &mut bool,
     first: [Option<ToAgent>; 5],
 ) -> Result<()> {
     let (r, mut w) = tokio::io::split(pipe);
@@ -765,7 +764,6 @@ async fn talk(
                         continue;
                     }
                 };
-                *seen_running = true;
                 // 控制台跟着被控端用同一个服务器（控制台里改了服务器设置时，被控端换好了才到这里）
                 if let Some(server) = &st.server {
                     crate::config::apply_server(server);
@@ -1116,15 +1114,7 @@ mod tests {
         let tray = status::new_hub();
         let (_tx, mut rx) = mpsc::unbounded_channel();
         let (reads, mut requests) = mpsc::channel(1);
-        let mut seen = false;
-        let link = talk(
-            pipe,
-            &tray,
-            &mut rx,
-            &mut requests,
-            &mut seen,
-            Default::default(),
-        );
+        let link = talk(pipe, &tray, &mut rx, &mut requests, Default::default());
         let check = async {
             let (reply, answer) = oneshot::channel();
             reads

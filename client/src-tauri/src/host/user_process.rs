@@ -1,4 +1,5 @@
-//! SYSTEM 被控端的用户助手（终端、单窗口采集）。只启动同一份 airhand.exe，只继承两端管道。
+//! SYSTEM 被控端的用户助手（终端、单窗口采集、按需拉起的托盘，见 [`crate::winsvc::launch`]）。
+//! 只启动同一份 airhand.exe，只继承两端管道。
 //! 使用被控端所在会话的用户令牌，不能在切换用户时跑到另一个会话，也不回退到 SYSTEM。
 
 use std::fs::File;
@@ -22,7 +23,7 @@ use windows::Win32::UI::Shell::GetUserProfileDirectoryW;
 use windows::core::{PCWSTR, PWSTR};
 
 /// 句柄，Drop 时关闭
-pub(super) struct Owned(pub HANDLE);
+pub(crate) struct Owned(pub HANDLE);
 
 impl Owned {
     pub fn into_file(self) -> File {
@@ -114,7 +115,7 @@ impl Drop for EnvBlock {
     }
 }
 
-pub(super) fn user_token() -> windows::core::Result<Owned> {
+pub(crate) fn user_token() -> windows::core::Result<Owned> {
     let mut session = 0;
     let mut token = HANDLE::default();
     unsafe {
@@ -124,13 +125,13 @@ pub(super) fn user_token() -> windows::core::Result<Owned> {
     Ok(Owned(token))
 }
 
-pub(super) struct Child {
+pub(crate) struct Child {
     pub process: Owned,
     pub input: File,
     pub output: File,
 }
 
-pub(super) fn launch(token: &Owned, args: &str) -> Result<Child> {
+pub(crate) fn launch(token: &Owned, args: &str) -> Result<Child> {
     start(
         &std::env::current_exe().context("current_exe")?,
         token,

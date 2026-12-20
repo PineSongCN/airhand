@@ -10,10 +10,16 @@
 // 1 GiB，和 files.ts 的上限一致），经 panel_download_save 写到本机栏正在浏览的目录
 // （信封格式，见 src-tauri/src/panel_download.rs）。每个文件一个任务行，可取消、
 // 重试、移除；重名时 Rust 端回 "exists"，问用户跳过还是覆盖。
+//
+// 列表里的项悬浮时在右侧给重命名、删除（本机走 local_rename / local_remove 命令，远程
+// 走会话的 panelRename / panelRemove；"此电脑"根和远程根列表是虚拟的/公告的根，不给）。
+// 任务行的方向标签后面跟着接收方的路径（上传 = 远程目录 + 文件名，下载 = 本机落点）。
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { FileEntry } from "../lib/api";
+import type { FileEntry, Problem } from "../lib/api";
+import { FILE_ERRORS } from "../lib/files";
 import { useT } from "../lib/i18n";
+import { problemText } from "../lib/messages";
 import { OS } from "../lib/platform";
 import type { RemoteSession } from "../lib/session";
 import {
@@ -24,6 +30,7 @@ import {
   IconFolder,
   IconFolderPlus,
   IconMonitor,
+  IconPencil,
   IconRefresh,
   IconServer,
   IconTrash,
@@ -131,6 +138,8 @@ interface Row {
   id: string;
   dir: "up" | "down";
   name: string;
+  /** 接收方的路径：上传是远程目录 + 文件名，下载是本机落点（方向标签后面显示） */
+  dest: string;
   size: number;
   sent: number;
   state: TaskState;
@@ -139,11 +148,22 @@ interface Row {
   startedAt: number;
 }
 
-export default function FilePanel({ s }: { s: RemoteSession }) {
+/** 悬浮"重命名 / 删除"对着的那一项：本机是父目录的绝对路径 + 名字，远程是完整路径（最后一段就是名字） */
+type EditTarget =
+  | { where: "local"; dir: string; name: string }
+  | { where: "remote"; full: string[]; name: string };
+
+export default function FilePanel({ s, embedded = false }: { s: RemoteSession; embedded?: boolean }) {
   const t = useT();
   const panel = s.filePanel;
   const dialog = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
+    // 嵌在会话视图里（文件传输模式）：不模态，工具栏还要能用
+    if (embedded) {
+      // 非模态的 dialog 不抢焦点：把焦点放进去，Esc 才有落点（见下面的 onKeyDown）
+      dialog.current?.focus();
+      return;
+    }
     if (!dialog.current?.open) dialog.current?.showModal();
   }, []);
 
@@ -168,10 +188,19 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
   /** 新建文件夹：输入条开没开、名字 */
   const [mkdir, setMkdir] = useState(false);
   const [mkdirName, setMkdirName] = useState("");
+  /** 悬浮"重命名"：对着哪一项、输入框里的新名字、失败的原因 */
+  const [renaming, setRenaming] = useState<(EditTarget & { input: string; error: string | null }) | null>(null);
+  /** 悬浮"删除"的确认：对着哪一项 */
+  const [deleting, setDeleting] = useState<EditTarget | null>(null);
 
   // 任务面板：下载任务（本地的）、下载队列的忙闲、出错、重名询问
   const [dlTasks, setDlTasks] = useState<DlTask[]>([]);
+  /** 下载任务到现在都有哪些（卸载清理要读；渲染期赋值，entries 的既有风格） */
+  const dlTasksRef = useRef<DlTask[]>([]);
+  dlTasksRef.current = dlTasks;
   const [busy, setBusy] = useState(false);
+  /** 发送中（双击方向按钮不会把同一批文件传两遍） */
+  const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [conflict, setConflict] = useState<{ name: string; resolve: (overwrite: boolean) => void } | null>(null);
   /** 上传任务编号 → 本机文件（重试、重名覆盖重试用） */
@@ -183,15 +212,29 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
   /** 下载任务的速度计（时间窗）：{ 窗口起点, 窗口起点时的 sent, 累计 sent } */
   const dlMeter = useRef(new Map<number, { t0: number; s0: number; sent: number }>());
 
-  /** 等用户决定重名怎么办；面板关了（组件卸载）时当作跳过，别让任务一直挂着 */
-  const pendingConflict = useRef<((overwrite: boolean) => void) | null>(null);
-  useEffect(() => () => pendingConflict.current?.(false), []);
+  /** 等用户决定重名怎么办的（下载、上传同时撞上会排成队列，只弹队首）；
+   * 面板关了（组件卸载）时都当作跳过，别让任务一直挂着 */
+  const pendingConflicts = useRef<{ name: string; resolve: (overwrite: boolean) => void }[]>([]);
+  useEffect(
+    () => () => {
+      for (const c of pendingConflicts.current.splice(0)) c.resolve(false);
+      // 在途、排队的下载都停下（循环每轮和写盘前都查标记）：用户关了面板，文件不该再落盘
+      for (const d of dlTasksRef.current) cancelFlags.current.add(d.id);
+    },
+    [],
+  );
 
   function askOverwrite(name: string): Promise<boolean> {
     return new Promise((resolve) => {
-      pendingConflict.current = resolve;
-      setConflict({ name, resolve });
+      pendingConflicts.current.push({ name, resolve });
+      setConflict((cur) => cur ?? pendingConflicts.current[0]);
     });
+  }
+
+  /** 用户决定了队首的重名询问：弹出它，队列里还有下一个就接着弹 */
+  function resolveConflict(overwrite: boolean) {
+    pendingConflicts.current.shift()?.resolve(overwrite);
+    setConflict(pendingConflicts.current[0] ?? null);
   }
 
   // 对方说重名（alreadyExists）：问一次跳过还是覆盖（同一个任务只问一次）；
@@ -266,6 +309,49 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
     }
   }
 
+  /** 悬浮"重命名"：本机走 local_rename 命令、远程走会话；成了刷新所在栏的列表，败了原因显示在对话框里 */
+  async function doRename() {
+    if (!renaming) return;
+    const newName = renaming.input.trim();
+    if (!newName || newName === renaming.name) {
+      setRenaming(null);
+      return;
+    }
+    const target = renaming;
+    try {
+      if (target.where === "local") {
+        await invoke("local_rename", { parent: target.dir, name: target.name, new_name: newName });
+      } else {
+        await s.panelRename(target.full, newName);
+      }
+      setRenaming(null);
+      setError(null);
+      if (target.where === "local") void loadLocalAt(localCrumb);
+      else void go(here);
+    } catch (e) {
+      setRenaming((cur) => (cur ? { ...cur, error: describeError(e) } : cur));
+    }
+  }
+
+  /** 悬浮"删除"：本机走 local_remove 命令、远程走会话；确认框马上收掉，败了原因进提示黄条 */
+  async function doDelete() {
+    if (!deleting) return;
+    const target = deleting;
+    setDeleting(null);
+    try {
+      if (target.where === "local") {
+        await invoke("local_remove", { parent: target.dir, name: target.name });
+      } else {
+        await s.panelRemove(target.full);
+      }
+      setError(null);
+      if (target.where === "local") void loadLocalAt(localCrumb);
+      else void go(here);
+    } catch (e) {
+      setError(describeError(e));
+    }
+  }
+
   useEffect(() => {
     void loadLocalAt([]);
   }, []);
@@ -312,14 +398,19 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
 
   /** 发送：本机勾选的文件逐个上传；目的地是远程栏正在浏览的目录 */
   async function runSend() {
-    if (sendFiles.length === 0) return;
-    const dir = here ?? panel?.roots[0]?.path ?? [];
-    setError(null);
-    for (const f of sendFiles) {
-      const task = await s.startUpload(dir, f.path, f.name, false);
-      if (task) origins.current.set(task.id, { dir, path: f.path, name: f.name });
+    if (sending || sendFiles.length === 0) return;
+    setSending(true);
+    try {
+      const dir = here ?? panel?.roots[0]?.path ?? [];
+      setError(null);
+      for (const f of sendFiles) {
+        const task = await s.startUpload(dir, f.path, f.name, false);
+        if (task) origins.current.set(task.id, { dir, path: f.path, name: f.name });
+      }
+      setLocalSelected(new Set());
+    } finally {
+      setSending(false);
     }
-    setLocalSelected(new Set());
   }
 
   /** 接收的落点：本机栏正在浏览的目录；"此电脑"根是虚拟的，用家目录（~） */
@@ -354,17 +445,29 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
 
   /** 跑一个下载任务（接收队列、单个重试都走这里） */
   async function runOne(task: DlTask) {
+    // 清掉"排队时取消"留下的标记：不然重试一进来就撞上它，永远直接变回"已取消"
+    cancelFlags.current.delete(task.id);
     patchDl(task.id, { state: "running", sent: 0, speed: 0, error: null });
     dlMeter.current.set(task.id, { t0: performance.now(), s0: 0, sent: 0 });
     try {
       const saved = await fetchAndSave(task, (n) => onDlProgress(task.id, n));
       patchDl(task.id, { state: saved ? "done" : "cancelled", sent: saved ? task.entry.size : 0, speed: 0 });
     } catch (e) {
-      patchDl(task.id, { state: "failed", error: typeof e === "string" ? e : String(e), speed: 0 });
+      patchDl(task.id, { state: "failed", error: describeError(e), speed: 0 });
     } finally {
       cancelFlags.current.delete(task.id);
       dlMeter.current.delete(task.id);
     }
+  }
+
+  /** 下载失败的原因：FileError 编号串本地化（和上传行一个口径）；写盘那类的英文原话照显 */
+  function describeError(e: unknown): string {
+    if (typeof e === "string") {
+      const code = FILE_ERRORS.find((c) => c === e);
+      return code ? t(`fileError.${code}`) : e;
+    }
+    if (typeof e === "object" && e !== null && "kind" in e) return problemText(e as Problem);
+    return String(e);
   }
 
   /** 取一个文件、写盘；重名时问用户。回 true 是存下了（覆盖与否都算），false 是用户取消、跳过了 */
@@ -503,23 +606,29 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
   // 任务面板的行：上传、下载合到一起，新的在前（demo 的做法）
   const rows: Row[] = [
     ...s.uploads.map(
-      (u): Row => ({
-        id: `u${u.id}`,
-        dir: "up",
-        name: u.name,
-        size: u.size,
-        sent: u.sent,
-        state: u.state === "uploading" ? "running" : u.state,
-        speed: u.speed,
-        errorText: u.error ? t(`fileError.${u.error}`) : null,
-        startedAt: u.startedAt,
-      }),
+      (u): Row => {
+        // 接收方：远程栏发任务时正在浏览的目录 + 文件名（origins 里记着）
+        const o = origins.current.get(u.id);
+        return {
+          id: `u${u.id}`,
+          dir: "up",
+          name: u.name,
+          dest: o ? [...o.dir, o.name].join("/") : "",
+          size: u.size,
+          sent: u.sent,
+          state: u.state === "uploading" ? "running" : u.state,
+          speed: u.speed,
+          errorText: u.error ? t(`fileError.${u.error}`) : null,
+          startedAt: u.startedAt,
+        };
+      },
     ),
     ...dlTasks.map(
       (d): Row => ({
         id: `d${d.id}`,
         dir: "down",
         name: d.name,
+        dest: d.target,
         size: d.entry.size,
         sent: d.sent,
         state: d.state,
@@ -540,9 +649,42 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
   const totalPct = totalSize > 0 ? Math.min(100, Math.floor((doneSize * 100) / totalSize)) : 0;
 
   const destDir = localDestDir();
+  // 悬浮的重命名/删除只给真正浏览着的目录里的项："此电脑"根是虚拟的（和新建文件夹按钮一个口径）
+  const localParent = localCrumb.length ? localCrumb[localCrumb.length - 1].path : null;
 
   return (
-    <dialog ref={dialog} className="dialog file-panel" aria-labelledby="file-panel-title" onClose={() => s.closeFilePanel()}>
+    <dialog
+      ref={dialog}
+      className={`dialog file-panel${embedded ? " embedded" : ""}`}
+      aria-labelledby="file-panel-title"
+      open={embedded ? true : undefined}
+      onClose={() => s.closeFilePanel()}
+      onCancel={(e) => {
+        // 新建文件夹的输入条、重命名、删除的对话框开着时，Esc 只收这一层，
+        // 不把整个面板（连带在途上传）关掉
+        if (renaming || deleting || mkdir) {
+          e.preventDefault();
+          setRenaming(null);
+          setDeleting(null);
+          setMkdir(false);
+          setMkdirName("");
+        }
+      }}
+      // 非模态的 dialog 收不到 cancel 事件：嵌入时的 Esc 在这里处理（同样的先后次序）
+      onKeyDown={
+        embedded
+          ? (e) => {
+              if (e.key !== "Escape") return;
+              if (renaming || deleting || mkdir) {
+                setRenaming(null);
+                setDeleting(null);
+                setMkdir(false);
+                setMkdirName("");
+              } else s.closeFilePanel();
+            }
+          : undefined
+      }
+    >
       <header>
         <h1 className="card-title" id="file-panel-title">
           <IconFolder size={18} />{t("session.filePanel")}
@@ -605,9 +747,10 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
                   placeholder={t("filePanel.folderName")}
                   aria-label={t("filePanel.folderName")}
                   onChange={(e) => setMkdirName(e.target.value)}
+                  // Esc 收起输入条交给 dialog 的 onCancel（这里不处理：先改了状态，
+                  // cancel 事件到达时闭包里还是旧值，面板会被连带关掉）
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void doMkdir();
-                    if (e.key === "Escape") { setMkdir(false); setMkdirName(""); }
                   }}
                 />
                 <button className="primary-btn small" disabled={!mkdirName.trim()} onClick={() => void doMkdir()}>
@@ -649,7 +792,16 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
                     );
                   }
                   if (e.kind === "dir") {
-                    return <FileItem key={e.path} name={e.name} kind="dir" onActivate={() => enterLocal(e)} />;
+                    return (
+                      <FileItem
+                        key={e.path}
+                        name={e.name}
+                        kind="dir"
+                        onActivate={() => enterLocal(e)}
+                        onRename={localParent ? () => setRenaming({ where: "local", dir: localParent, name: e.name, input: e.name, error: null }) : undefined}
+                        onDelete={localParent ? () => setDeleting({ where: "local", dir: localParent, name: e.name }) : undefined}
+                      />
+                    );
                   }
                   return (
                     <FileItem
@@ -667,6 +819,8 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
                           return next;
                         })
                       }
+                      onRename={localParent ? () => setRenaming({ where: "local", dir: localParent, name: e.name, input: e.name, error: null }) : undefined}
+                      onDelete={localParent ? () => setDeleting({ where: "local", dir: localParent, name: e.name }) : undefined}
                     />
                   );
                 })
@@ -678,7 +832,7 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
           <div className="fp-mid">
             <button
               className="fp-dir-btn"
-              disabled={sendFiles.length === 0}
+              disabled={sending || sendFiles.length === 0}
               title={sendFiles.length > 0 ? t("filePanel.sendHint") : t("filePanel.needPick")}
               onClick={() => void runSend()}
             >
@@ -766,7 +920,16 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
                     );
                   }
                   if (entry.kind === "dir") {
-                    return <FileItem key={k} name={name} kind="dir" onActivate={() => void go(full)} />;
+                    return (
+                      <FileItem
+                        key={k}
+                        name={name}
+                        kind="dir"
+                        onActivate={() => void go(full)}
+                        onRename={here ? () => setRenaming({ where: "remote", full, name, input: name, error: null }) : undefined}
+                        onDelete={here ? () => setDeleting({ where: "remote", full, name }) : undefined}
+                      />
+                    );
                   }
                   return (
                     <FileItem
@@ -784,6 +947,8 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
                           return next;
                         })
                       }
+                      onRename={here ? () => setRenaming({ where: "remote", full, name, input: name, error: null }) : undefined}
+                      onDelete={here ? () => setDeleting({ where: "remote", full, name }) : undefined}
                     />
                   );
                 })
@@ -840,11 +1005,59 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
             <h2 className="dialog-title">{t("filePanel.existsTitle")}</h2>
             <p className="dialog-body">{t("filePanel.existsBody", { name: conflict.name })}</p>
             <div className="dialog-actions">
-              <button className="ghost-btn" autoFocus onClick={() => { conflict.resolve(false); setConflict(null); }}>
+              <button className="ghost-btn" autoFocus onClick={() => resolveConflict(false)}>
                 {t("filePanel.skip")}
               </button>
-              <button className="primary-btn" onClick={() => { conflict.resolve(true); setConflict(null); }}>
+              <button className="primary-btn" onClick={() => resolveConflict(true)}>
                 {t("filePanel.overwrite")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {renaming && (
+        <div className="fp-conflict" role="dialog" aria-label={t("filePanel.renameTitle")}>
+          <div className="fp-conflict-card">
+            <h2 className="dialog-title">{t("filePanel.renameTitle")}</h2>
+            <input
+              autoFocus
+              className="fp-rename-input"
+              value={renaming.input}
+              placeholder={renaming.name}
+              aria-label={t("filePanel.renameTo")}
+              onChange={(e) => setRenaming((cur) => (cur ? { ...cur, input: e.target.value, error: null } : cur))}
+              // Esc 收起交给 dialog（和新文件夹输入条一个口径：先改了状态，cancel 到达时闭包里还是旧值）
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void doRename();
+              }}
+            />
+            {renaming.error && <p className="field-error" role="alert">{renaming.error}</p>}
+            <div className="dialog-actions">
+              <button className="ghost-btn" onClick={() => setRenaming(null)}>
+                {t("filePanel.cancel")}
+              </button>
+              <button
+                className="primary-btn"
+                disabled={!renaming.input.trim() || renaming.input.trim() === renaming.name}
+                onClick={() => void doRename()}
+              >
+                {t("filePanel.rename")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {deleting && (
+        <div className="fp-conflict" role="alertdialog" aria-label={t("filePanel.deleteTitle")}>
+          <div className="fp-conflict-card">
+            <h2 className="dialog-title">{t("filePanel.deleteTitle")}</h2>
+            <p className="dialog-body">{t("filePanel.deleteConfirm", { name: deleting.name })}</p>
+            <div className="dialog-actions">
+              <button className="ghost-btn" autoFocus onClick={() => setDeleting(null)}>
+                {t("filePanel.cancel")}
+              </button>
+              <button className="danger-btn" onClick={() => void doDelete()}>
+                {t("filePanel.delete")}
               </button>
             </div>
           </div>
@@ -854,7 +1067,8 @@ export default function FilePanel({ s }: { s: RemoteSession }) {
   );
 }
 
-/** 文件列表里的一项（demo 的 file-item）：类型图标 / 名字 + 副行（文件夹或修改时间）/ 大小；点一下选中（目录是进去） */
+/** 文件列表里的一项（demo 的 file-item）：类型图标 / 名字 + 副行（文件夹或修改时间）/ 大小；点一下选中（目录是进去）。
+ * 悬浮时右侧出现重命名、删除按钮（onRename / onDelete 没给的项不出现，比如链接） */
 function FileItem({
   name,
   kind,
@@ -862,6 +1076,8 @@ function FileItem({
   mtime,
   selected,
   onActivate,
+  onRename,
+  onDelete,
 }: {
   name: string;
   kind: "dir" | "file";
@@ -869,6 +1085,8 @@ function FileItem({
   mtime?: number | null;
   selected?: boolean;
   onActivate: () => void;
+  onRename?: () => void;
+  onDelete?: () => void;
 }) {
   const t = useT();
   const icon: FileKind = kind === "dir" ? "folder" : fileKind(name);
@@ -880,6 +1098,8 @@ function FileItem({
       title={name}
       onClick={onActivate}
       onKeyDown={(e) => {
+        // 里面的按钮（重命名、删除）自己处理按键，别让整行的"选中/进去"跟着触发
+        if (e.target !== e.currentTarget) return;
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           onActivate();
@@ -892,6 +1112,36 @@ function FileItem({
         <span className="fp-fsub">{kind === "dir" ? t("filePanel.folder") : fmtMtime(mtime ?? null)}</span>
       </span>
       <span className="fp-fsize">{kind === "dir" || size == null ? "—" : fmtSize(size)}</span>
+      {(onRename || onDelete) && (
+        <span className="fp-fops">
+          {onRename && (
+            <button
+              className="icon-btn"
+              aria-label={t("filePanel.rename")}
+              title={t("filePanel.rename")}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRename();
+              }}
+            >
+              <IconPencil size={13} />
+            </button>
+          )}
+          {onDelete && (
+            <button
+              className="icon-btn"
+              aria-label={t("filePanel.delete")}
+              title={t("filePanel.delete")}
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete();
+              }}
+            >
+              <IconTrash size={13} />
+            </button>
+          )}
+        </span>
+      )}
     </div>
   );
 }
@@ -921,6 +1171,7 @@ function TaskRow({ row, onCancel, onRetry, onRemove }: { row: Row; onCancel: () 
       <span className="fp-task-name" title={row.errorText ?? row.name}>
         <span className="fp-task-title">{row.name}</span>
         <span className="fp-task-dirlabel">{row.dir === "up" ? t("filePanel.dirUp") : t("filePanel.dirDown")}</span>
+        {row.dest && <span className="fp-task-dest" title={row.dest}>{row.dest}</span>}
       </span>
       <span className="muted small fp-task-size">{fmtSize(row.size)}</span>
       <span className="fp-task-prog">

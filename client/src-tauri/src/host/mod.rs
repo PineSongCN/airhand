@@ -30,7 +30,7 @@ pub(crate) mod sck;
 mod session;
 pub(crate) mod terminal;
 #[cfg(windows)]
-mod user_process;
+pub(crate) mod user_process;
 pub mod virtual_display;
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland;
@@ -227,8 +227,9 @@ impl HostService {
         // 不自动睡眠只有 macOS 有（菜单里只在知道现在的设置时显示）
         let prevent_sleep = cfg!(target_os = "macos").then(power::prevent_sleep);
         let remote_terminal = Some(terminal::allowed());
-        // SYSTEM 的服务里不提文件面板（见 file_panel::offered）：菜单里也不显示这一项
-        let file_transfer = (!file_panel::agent_mode()).then(|| file_panel::allowed());
+        // SYSTEM 服务里的文件面板交给托盘执行（见 winsvc::panel）：开关照样公告，
+        // 托盘里切了经 ToAgent 存进被控端的 config.toml（见 winsvc::ipc）
+        let file_transfer = Some(file_panel::allowed());
         #[cfg(windows)]
         let usb_keyboard_mouse = Some(usb_keyboard_mouse());
         #[cfg(not(windows))]

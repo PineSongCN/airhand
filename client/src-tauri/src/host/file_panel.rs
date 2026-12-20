@@ -1,8 +1,8 @@
 //! 文件面板（被控端的文件传输，协议见 `airhand_proto::files` 的"文件面板"）。这里只管：
 //!
 //! * 授权开关：config.toml 的 `file_transfer`（默认开着，托盘菜单里切换，[`save_allowed`]）。
-//!   [`DesktopGate`](crate::host::gate::DesktopGate) 据此决定让不让开面板；本机用户关掉时，
-//!   开着的面板在会话里马上撤下（`session::Desktop` 盯着 [`changes`]）；
+//!   开面板时按 [`offered`] 检查；本机用户关掉时，在途的上传停下、开着的面板在会话里马上撤下
+//!   （`session::Desktop` 盯着 [`changes`]）；
 //! * 可浏览的根（[`roots`]）：快捷访问（用户目录）+ Windows 的全部盘符。
 
 use std::path::PathBuf;
@@ -23,7 +23,20 @@ pub fn changes() -> watch::Receiver<bool> {
     ALLOWED.subscribe()
 }
 
-/// 现在允不允许文件传输（[`crate::host::gate::DesktopGate`] 据此决定开不开文件面板）
+/// 托盘连着 / 断开了的变化（`session::Desktop` 盯着它：服务模式里托盘中途断了，
+/// 文件操作没人做，开着的面板要撤下）。别的平台没有托盘，给一个永远不变的
+pub fn tray_changes() -> watch::Receiver<bool> {
+    #[cfg(windows)]
+    {
+        crate::winsvc::panel::tray_changes()
+    }
+    #[cfg(not(windows))]
+    {
+        watch::channel(false).1
+    }
+}
+
+/// 现在允不允许文件传输（开面板时由 [`offered`] 据此检查）
 pub fn allowed() -> bool {
     *ALLOWED.borrow()
 }
@@ -39,10 +52,18 @@ pub fn agent_mode() -> bool {
     false
 }
 
-/// 现在提不提供文件面板：开关开着，且不是 SYSTEM 的服务。服务里被控端是 SYSTEM，浏览、上传会以
-/// SYSTEM 的权限碰到登录的用户读不了的文件（交给登录用户的进程做以后再说，见 [`crate::winsvc::clip`]）
+/// 现在提不提供文件面板：开关开着，且文件操作有人做——进程内的被控端就是登录用户；
+/// SYSTEM 服务里的被控端把浏览、上传交给托盘（登录用户）做（见 [`crate::winsvc::panel`]），
+/// 托盘没连着的时候不提
 pub fn offered() -> bool {
-    allowed() && !agent_mode()
+    if !allowed() {
+        return false;
+    }
+    #[cfg(windows)]
+    if agent_mode() {
+        return crate::winsvc::panel::connected();
+    }
+    true
 }
 
 /// 允许 / 不允许文件传输（保存进 config.toml 的是调用的一方，见 [`save_allowed`]）

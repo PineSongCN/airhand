@@ -540,7 +540,9 @@ export type FileError =
   | "tooMany"
   | "closed"
   /** 上传的地方已经有重名的文件，而这边没有要求覆盖 */
-  | "alreadyExists";
+  | "alreadyExists"
+  /** 等对方的回答超时了（上传等不到 UploadReady、往流里写长时间没有反应、面板开不了没人回话） */
+  | "timeout";
 
 /**
  * 文件面板里一个上传的进展（SessionEvent.upload 的 state，与 airhand_link::controller::UploadState 对应）：
@@ -801,7 +803,7 @@ export type AppWindowAction =
 /** sid、画面通道和文件请求编号都只在这一条连接内唯一。 */
 export type SessionLink = Pick<Backend,
   "view" | "connect" | "command" | "offerFiles" | "remoteList" | "remoteRead" | "remoteClose"
-  | "panelUpload" | "panelCancel"
+  | "panelUpload" | "panelCancel" | "panelRename" | "panelRemove"
   | "serverStatus" | "onServerStatus" | "onHostOnline">;
 
 export interface SessionTarget {
@@ -896,6 +898,10 @@ export interface Backend {
   ): Promise<{ upload: number; size: number }>;
   /** 文件面板：不要正在上传的了（编号是 panelUpload 回答的） */
   panelCancel(sid: number, upload: number): Promise<void>;
+  /** 文件面板：把被控端正浏览的目录里的一项改名（同一个目录里）。对方报失败原因时 reject（FileError） */
+  panelRename(sid: number, clip: number, path: string[], name: string): Promise<void>;
+  /** 文件面板：删掉被控端正浏览的目录里的一项。对方报失败原因时 reject（FileError） */
+  panelRemove(sid: number, clip: number, path: string[]): Promise<void>;
   /** 桌面版的无边框窗口（标题栏和窗口按钮由界面自己画）；网页版在浏览器里，为 null */
   readonly frame: WindowFrame | null;
   /** 自动更新（只有桌面版；网页控制台随 Docker 镜像更新） */

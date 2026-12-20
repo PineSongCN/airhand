@@ -21,6 +21,7 @@ export const FILE_ERRORS: FileError[] = [
   "tooMany",
   "closed",
   "alreadyExists",
+  "timeout",
 ];
 
 /** 一次取多少 */

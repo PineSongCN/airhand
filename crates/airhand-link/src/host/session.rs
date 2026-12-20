@@ -39,7 +39,7 @@ use tracing::{info, warn};
 use super::queue::Outbox;
 use super::streams::{Admitted, ControllerReceiver, HostStreams, Writer};
 use super::terminal::{SessionTerms, TermHost};
-use airhand_proto::files::FilePanelRequest;
+use airhand_proto::files::{FileError, FilePanelEvent, FilePanelRequest};
 use airhand_proto::terminal::TermRequest;
 
 /// 画面确认交给谁（[`Platform::acks`]）：桌面版是每一路画面的 [`crate::flow::Flow`]（[`Flows`]），Android 是画面分发。
@@ -590,7 +590,14 @@ async fn drive<P: Platform>(
                 match req {
                     None => return Ok(()),
                     Some(Request::ViewOnly(on)) => requested = desktop.then_some(on),
-                    Some(req) if (view_only || *policy.borrow()) && !req.allowed_for_viewer() => {}
+                    Some(req) if (view_only || *policy.borrow()) && !req.allowed_for_viewer() => {
+                        // 文件面板要回答开没开：静默丢弃的话控制端一直等（见 upload.rs 的 READY_TIMEOUT）
+                        if let Request::FilePanel(_) = req {
+                            out.send(&HostMsg::FilePanel(Some(FilePanelEvent::Refused {
+                                error: FileError::Denied,
+                            })))?;
+                        }
+                    }
                     // 终端不到平台（见 super::terminal）
                     Some(Request::Terminal(r)) => match terms {
                         Some(t) => t.handle(r).await,

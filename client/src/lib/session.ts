@@ -88,7 +88,7 @@ import { ViewScroll } from "./scroll-style";
 
 /** waiting = 对方掉线了，等它重新上线（服务器会通知，见 hostOnline） */
 export type SessionState = "connecting" | "live" | "reconnecting" | "waiting" | "closed";
-export type DesktopMode = "desktop" | "viewOnly" | "application" | "extension";
+export type DesktopMode = "desktop" | "viewOnly" | "application" | "extension" | "file";
 type VideoMode = "active" | "background" | "paused";
 /** fit 和 localFit 都把画面放进窗口，只有 fit 按窗口限制串流分辨率；native 按固定倍率显示。 */
 export const SCALE_MODES = ["fit", "localFit", "native"] as const;
@@ -193,6 +193,12 @@ export class RemoteSession implements GamepadTarget {
   private resumeClipboard = false;
   get application() { return this.mode === "application"; }
   get viewOnly() { return this.mode === "viewOnly"; }
+  /** 文件传输模式：不传画面，文件面板就是这个标签的主界面（见 components/SessionView.tsx） */
+  get fileMode() { return this.mode === "file"; }
+  /** 对方能不能开文件面板：手机被控端（airhand-mobile）没实现 */
+  get filePanelSupported() { return this.hostPlatform !== "android" && this.hostPlatform !== "ios"; }
+  /** 文件面板的请求发出去了、还没收到回答：空态按钮用它防连点（见 components/SessionView.tsx） */
+  get panelOpening() { return this.panelOpenTimer !== undefined; }
   appState: ApplicationState | null = null;
   appWindows: AppWindow[] = [];
   appWindow: AppWindow | null = null;
@@ -372,6 +378,8 @@ export class RemoteSession implements GamepadTarget {
   private readonly attempt = new ConnectionAttempt();
   private disposed = false;
   private retryTimer: number | undefined;
+  /** openFilePanel 在等被控端的回答：超时还没有面板就放弃并提示（旧版本、会话策略受限不回话） */
+  private panelOpenTimer: number | undefined;
   /** 控制码（数字），用来认出 hostOnline 通知 */
   private readonly codeNum: number;
   /** 重连凭证：连上过就有，重连时带上（对方换了控制码就作废） */
@@ -458,6 +466,11 @@ export class RemoteSession implements GamepadTarget {
     this.server = target.server;
     this.link = target.link;
     this.initialMode = this.mode = mode;
+    // 文件传输模式不传画面：握手时就按暂停报，省得被控端先传一阵子
+    if (this.fileMode) {
+      this.mainVideo = "paused";
+      this.videoMode = "paused";
+    }
     if (mode === "extension") {
       if (!extension) throw new Error("missing extension resolution");
       this.extension = extension;
@@ -617,6 +630,7 @@ export class RemoteSession implements GamepadTarget {
     // 文件面板和上传任务是对方那个会话上的：重连之后那边没有了，上传也到不了头
     this.filePanel = null;
     this.uploads = [];
+    this.clearPanelOpenTimer();
     // 新的会话：对方在 hello 之后重新说它能不能接麦克风，打开了的话那时再告诉它
     this.micState = null;
     this.micDetail = null;
@@ -641,8 +655,8 @@ export class RemoteSession implements GamepadTarget {
     // 不用先建一个默认的再重建（重连时知道对方有哪些显示器；第一次连时不知道，对方先看主显示器）
     const sent = this.effectiveSettings();
     this.requestedCodec = sent.codec;
-    const audio = this.audioEnabled && this.foreground;
-    const view = this.extension ? [] : this.wantedView();
+    const audio = this.audioEnabled && this.foreground && !this.fileMode;
+    const view = this.extension || this.fileMode ? [] : this.wantedView();
     this.placeCanvases(view.map((v) => v.display));
     this.sentView = null;
     const clipboard = !this.viewOnly && this.clipboardSync;
@@ -686,6 +700,7 @@ export class RemoteSession implements GamepadTarget {
     this.connectedOnce = true;
     this.sid = info.sid;
     this.nativeFailures = 0;
+    this.autoOpenFilePanel();
     if (clipboard && this.viewOnly) this.command({ cmd: "clipboardSync", sid: info.sid, enabled: false });
     this.hostName = info.hostName;
     this.hostOs = info.hostOs;
@@ -849,6 +864,10 @@ export class RemoteSession implements GamepadTarget {
     this.resetVirtualDisplay();
     if (this.sid !== null) this.command({ cmd: "disconnect", sid: this.sid });
     this.sid = null;
+    // 面板和上传任务是那个会话上的：视图还挂着的话，别留一个悬在死连接上的模态面板
+    this.filePanel = null;
+    this.uploads = [];
+    this.clearPanelOpenTimer();
     this.state = "closed";
     this.audio.disable();
     this.syncMic();
@@ -880,6 +899,8 @@ export class RemoteSession implements GamepadTarget {
           this.viewOnlyLocked = true;
           this.applyViewOnly(true);
         }
+        // 平台知道了再请求文件面板：手机被控端不支持，别让它白等 10 秒超时（见 autoOpenFilePanel）
+        this.autoOpenFilePanel();
         this.hostVersion = ev.version;
         this.maxStreams = Math.max(1, ev.maxStreams ?? 1);
         this.maxVirtualDisplays = ev.maxVirtualDisplays ?? 0;
@@ -1044,18 +1065,25 @@ export class RemoteSession implements GamepadTarget {
         this.notice = { kind: "fileError", name: ev.name, error: ev.error };
         break;
       case "filePanel":
+        this.clearPanelOpenTimer();
         this.filePanel = { clip: ev.clip, roots: ev.items };
+        // 面板开起来了：之前重试期间挂着的"超时"提示别再留着（不然面板和黄条同时显示）
+        if (this.notice?.kind === "filePanelFailed" && this.notice.error === "timeout") {
+          this.notice = null;
+        }
         this.emit();
         break;
       case "filePanelOpened":
         // 根随后经 filePanel 事件来，这里不用做什么
         break;
       case "filePanelFailed":
+        this.clearPanelOpenTimer();
         this.filePanel = null;
         this.notice = { kind: "filePanelFailed", error: ev.error };
         this.emit();
         break;
       case "filePanelClosed":
+        this.clearPanelOpenTimer();
         this.filePanel = null;
         this.emit();
         break;
@@ -1779,6 +1807,8 @@ export class RemoteSession implements GamepadTarget {
         break;
       }
     }
+    // 文件传输模式不传桌面画面：没有画布可画，面板才是主界面
+    if (this.fileMode) mode = "paused";
     // OBS 还在使用画面时，最小化控制台不能让它停在最后一帧。
     if (this.screenEnabled) mode = "active";
     const previous = this.videoMode;
@@ -2601,14 +2631,46 @@ export class RemoteSession implements GamepadTarget {
 
   // ───────────────────────── 文件面板（见 components/FilePanel.tsx） ─────────────────────────
 
+  /** 文件传输模式每次连接都请求一次面板：已经开着或正在等回答就不重复发 */
+  private autoOpenFilePanel() {
+    if (!this.fileMode || this.filePanel !== null || this.panelOpenTimer !== undefined) return;
+    // 还不知道对方平台（hello 没到）：等 hello 再决定，别盲发
+    if (this.hostPlatform === null) return;
+    // 手机被控端（airhand-mobile）没实现文件面板：别让用户白等 10 秒超时，直说
+    if (!this.filePanelSupported) {
+      this.notice = { kind: "filePanelUnsupported" };
+      this.emit();
+      return;
+    }
+    this.openFilePanel();
+  }
+
   /** 请被控端打开文件面板（仅观看、终端会话里什么也不做；可浏览的根随后经 filePanel 事件来） */
   openFilePanel() {
     if (this.viewOnly || this.sid === null) return;
     this.command({ cmd: "filePanelOpen", sid: this.sid });
+    // 被控端不回话（旧版本不认识这条消息、会话策略受限）：不让用户一直干等，10 秒后放弃
+    this.clearPanelOpenTimer();
+    this.panelOpenTimer = window.setTimeout(() => {
+      this.panelOpenTimer = undefined;
+      if (this.disposed || this.filePanel !== null) return;
+      this.notice = { kind: "filePanelFailed", error: "timeout" };
+      this.emit();
+    }, 10_000);
+    // 让空态按钮立刻反映"请求中"（见 panelOpening）
+    this.emit();
+  }
+
+  private clearPanelOpenTimer() {
+    if (this.panelOpenTimer !== undefined) {
+      clearTimeout(this.panelOpenTimer);
+      this.panelOpenTimer = undefined;
+    }
   }
 
   /** 关掉被控端的文件面板；正在上传的一起取消（面板关了任务列表也看不见了） */
   closeFilePanel() {
+    this.clearPanelOpenTimer();
     if (this.sid !== null) this.command({ cmd: "filePanelClose", sid: this.sid });
     for (const u of [...this.uploads]) if (u.state === "uploading") this.cancelUpload(u.id);
     this.filePanel = null;
@@ -2635,7 +2697,9 @@ export class RemoteSession implements GamepadTarget {
 
   /**
    * 上传本机磁盘上的一个文件到 dir（面板正在浏览的目录；path 是用户在系统对话框里选的）。
-   * 回答任务（编号、总大小）；起不了（面板关了、超过中转限额……）为 null，原因经提示黄条说
+   * 回答任务（编号、总大小）；起不了为 null：名字、路径不合规矩，超过中转限额，被控端拒绝
+   * 这些经 FileError 提示黄条说；RPC 本身没走通（文件没了、控制台断了）也把原因放进提示；
+   * 会话已经结束（sid 为 null）时静默——会话状态的界面已经表达了
    */
   async startUpload(dir: string[], path: string, name: string, overwrite: boolean): Promise<UploadTask | null> {
     if (this.sid === null) return null;
@@ -2657,7 +2721,14 @@ export class RemoteSession implements GamepadTarget {
       this.emit();
       return task;
     } catch (e) {
+      // RPC 本身没走通（文件没了、控制台断了……）：原因放进提示黄条，不静默
       console.warn("can't start the upload", e);
+      const detail =
+        typeof e === "object" && e !== null && "detail" in e && typeof (e as { detail: unknown }).detail === "string"
+          ? (e as { detail: string }).detail
+          : null;
+      this.notice = { kind: "filePanelFailed", error: detail === null ? "closed" : "io", detail: detail ?? undefined };
+      this.emit();
       return null;
     }
   }
@@ -2671,12 +2742,28 @@ export class RemoteSession implements GamepadTarget {
 
   /** 文件面板：下载时从 offset 起读一个文件的一段（file 是这边挑的编号，读完要 panelCloseFile） */
   panelRead(file: number, path: string[], size: number, mtime: number | null, offset: number, len: number): Promise<Uint8Array> {
-    if (this.sid === null) return Promise.resolve(new Uint8Array(0));
-    return this.link.remoteRead(this.sid, this.filePanel!.clip, file, path, size, mtime, offset, len);
+    const fp = this.filePanel;
+    // 面板被撤下、重连清空了：回空块让下载走本地化的 io 错误（和 panelList 一个口径）
+    if (this.sid === null || !fp) return Promise.resolve(new Uint8Array(0));
+    return this.link.remoteRead(this.sid, fp.clip, file, path, size, mtime, offset, len);
   }
 
   panelCloseFile(file: number) {
     if (this.sid !== null) this.link.remoteClose(this.sid, file);
+  }
+
+  /** 文件面板：把正在浏览的目录里的一项改名（同一个目录里）；面板撤下了报 expired */
+  async panelRename(path: string[], name: string): Promise<void> {
+    const fp = this.filePanel;
+    if (this.sid === null || !fp) throw "expired" satisfies FileError;
+    await this.link.panelRename(this.sid, fp.clip, path, name);
+  }
+
+  /** 文件面板：删掉正在浏览的目录里的一项；面板撤下了报 expired */
+  async panelRemove(path: string[]): Promise<void> {
+    const fp = this.filePanel;
+    if (this.sid === null || !fp) throw "expired" satisfies FileError;
+    await this.link.panelRemove(this.sid, fp.clip, path);
   }
 
   dismissNotice() {

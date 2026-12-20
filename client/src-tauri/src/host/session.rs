@@ -248,6 +248,16 @@ async fn wait_for_displays(wait: Duration, screens: &Lease) -> Vec<DisplayInfo> 
     Vec::new()
 }
 
+/// 文件面板的可浏览根（见 [`super::file_panel::roots`]）。逐个盘符探测（最多 26 次
+/// `fs::metadata`），碰上网络盘可能慢：不占着会话线程。运行时在收尾时给 [`FileError::Closed`]
+/// （会话马上就要结束了）
+async fn panel_provider() -> Result<Arc<dyn airhand_link::files::Provider>, FileError> {
+    let roots = tokio::task::spawn_blocking(super::file_panel::roots)
+        .await
+        .map_err(|_| FileError::Closed)?;
+    Ok(Arc::new(airhand_link::files::LocalFs::panel(roots)))
+}
+
 pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
     let session_id = inc.session_id;
     let ip = inc.peer.ip;
@@ -342,6 +352,8 @@ struct Desktop {
     files: Option<airhand_link::files::Files>,
     /// 允许文件传输的开关：本机用户关掉了就撤下开着的面板（见 `super::file_panel`）
     file_panel_allowed: watch::Receiver<bool>,
+    /// 服务模式里托盘连着 / 断开了：托盘断了文件操作没人做，开着的面板也要撤下
+    file_tray: watch::Receiver<bool>,
     permission_tick: Interval,
     display_tick: Interval,
     /// 缺少的系统权限（macOS），见 [`super::missing_permissions`]
@@ -487,6 +499,7 @@ impl Desktop {
             clip_tick: ticker(clipboard::POLL),
             files: senders.files,
             file_panel_allowed: super::file_panel::changes(),
+            file_tray: super::file_panel::tray_changes(),
             permission_tick: ticker(PERMISSION_CHECK),
             display_tick: ticker(DISPLAY_CHECK),
             missing: (false, false),
@@ -1345,21 +1358,67 @@ impl Platform for Desktop {
             Request::Terminal(_) | Request::Application(_) | Request::ResizeApplication { .. } => {}
             // 文件面板（见 airhand_proto::files 的"文件面板"）：被控端建可浏览的根、回答开没开
             Request::FilePanel(panel) => match panel {
-                // 本机用户关掉了，或者被控端是 SYSTEM 的服务（见 file_panel::offered）
-                FilePanelRequest::Open if !super::file_panel::offered() => {
-                    self.out.send(&HostMsg::FilePanel(Some(FilePanelEvent::Refused {
-                        error: FileError::Denied,
-                    })))?;
-                }
                 FilePanelRequest::Open => {
+                    // 本机用户关掉了，或者被控端是 SYSTEM 的服务（见 file_panel::offered）
+                    if !super::file_panel::offered() {
+                        // 被控端是 SYSTEM 的被控端、文件传输开着但托盘没连着：可能只是还没起来
+                        // （登录项被挡、托盘退出了）。在控制台会话里以登录用户的身份拉起它、
+                        // 等它连上（见 winsvc::launch）；还是连不上（没有人登录等）照旧拒绝
+                        #[cfg(windows)]
+                        if super::file_panel::allowed() && super::file_panel::agent_mode() {
+                            crate::winsvc::launch::ensure_tray(crate::winsvc::panel::connected)
+                                .await;
+                        }
+                        if !super::file_panel::offered() {
+                            self.out.send(&HostMsg::FilePanel(Some(FilePanelEvent::Refused {
+                                error: FileError::Denied,
+                            })))?;
+                            return Ok(());
+                        }
+                    }
+                    // SYSTEM 服务里的被控端没有登录用户的目录可浏览：交给托盘以登录用户的
+                    // 身份做（见 winsvc::panel）。offered() 已核对过托盘连着；中途断了一样不提
+                    #[cfg(windows)]
+                    let provider: Arc<dyn airhand_link::files::Provider> =
+                        if super::file_panel::agent_mode() {
+                            match crate::winsvc::panel::provider().await {
+                                Some(p) => p,
+                                None => {
+                                    self.out.send(&HostMsg::FilePanel(Some(
+                                        FilePanelEvent::Refused {
+                                            error: FileError::Denied,
+                                        },
+                                    )))?;
+                                    return Ok(());
+                                }
+                            }
+                        } else {
+                            match panel_provider().await {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    self.out.send(&HostMsg::FilePanel(Some(
+                                        FilePanelEvent::Refused { error: e },
+                                    )))?;
+                                    return Ok(());
+                                }
+                            }
+                        };
+                    // 进程内的被控端就是登录用户，直接读本地目录（非 Windows 平台没有服务模式）
+                    #[cfg(not(windows))]
+                    let provider = match panel_provider().await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.out
+                                .send(&HostMsg::FilePanel(Some(FilePanelEvent::Refused {
+                                    error: e,
+                                })))?;
+                            return Ok(());
+                        }
+                    };
                     let opened = self
                         .files
                         .as_ref()
-                        .and_then(|f| {
-                            f.open_panel(Arc::new(
-                                airhand_link::files::LocalFs::panel(super::file_panel::roots()),
-                            ))
-                        })
+                        .and_then(|f| f.open_panel(provider))
                         .is_some();
                     self.out.send(&HostMsg::FilePanel(Some(if opened {
                         FilePanelEvent::Opened
@@ -1411,8 +1470,9 @@ impl Platform for Desktop {
             state = camera::changed(&mut self.camera) => Tick::Camera(state),
             // 只关心别的会话放开了麦克风：自己打开、放开的时候不在等
             _ = self.mic.owner.changed(), if !self.view_only && self.mic.waiting() => Tick::MicCheck,
-            // 本机用户关掉 / 打开了"允许文件传输"
+            // 本机用户关掉 / 打开了"允许文件传输"；服务模式里托盘中途断了连接
             _ = self.file_panel_allowed.changed(), if self.files.is_some() => Tick::FilePanel,
+            _ = self.file_tray.changed(), if self.files.is_some() => Tick::FilePanel,
             _ = self.mic.tick.tick(), if self.mic.missing() => Tick::MicCheck,
             _ = self.privacy_changes.changed(), if self.identity.is_none() && !self.view_only && self.extension.is_none() => Tick::Privacy,
             // 异步补屏失败：把被控端的具体原因回给控制端，别让它只等超时。
@@ -1492,14 +1552,18 @@ impl Platform for Desktop {
                     failed: !muted,
                 })?;
             }
-            // 本机用户在托盘里关掉了"允许文件传输"：开着的面板马上撤下（之后的上传也会被拒绝）
+            // 本机用户在托盘里关掉了"允许文件传输"，或者服务模式里托盘断了连接：
+            // 在途的上传停下（权限撤了 / 没人做文件操作了就不能再写盘），开着的面板
+            // 马上撤下（之后的上传也会被拒绝），并告诉控制端把面板界面关掉
             Tick::FilePanel => {
-                if !super::file_panel::allowed()
-                    && let Some(f) = &self.files
-                    && f.panel_open()
-                {
-                    info!(session_id, "file transfer was turned off: closing the file panel");
-                    f.close_panel();
+                if !super::file_panel::offered() && let Some(f) = &self.files {
+                    f.cancel_uploads();
+                    if f.panel_open() {
+                        info!(session_id, "file transfer is no longer offered: closing the file panel");
+                        f.close_panel();
+                        self.out
+                            .send(&HostMsg::FilePanel(Some(FilePanelEvent::Closed)))?;
+                    }
                 }
             }
             // 例如本机用户在会话中途打开了"辅助功能"：更新（两项都授予时撤下）控制端的提示

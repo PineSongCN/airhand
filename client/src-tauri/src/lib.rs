@@ -194,9 +194,10 @@ impl Hosting {
                 // 要写配置文件，不在主线程上做
                 std::thread::spawn(move || host::file_panel::save_allowed(&hub, on));
             }
-            // 服务里的被控端是 SYSTEM，不提文件面板（见 file_panel::offered）：菜单里也不显示这一项，走不到这里
+            // 服务里的被控端是 SYSTEM：文件面板交给托盘执行（见 winsvc::panel），
+            // 开关由它写进被控端的 config.toml，状态经 AgentStatus 流回来
             #[cfg(windows)]
-            Hosting::Service(_) => {}
+            Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::SetFileTransfer { on }),
         }
     }
 
@@ -1395,6 +1396,8 @@ pub fn run() {
             panel_download::panel_download_save,
             local_browse::local_list,
             local_browse::local_mkdir,
+            local_browse::local_rename,
+            local_browse::local_remove,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1419,7 +1422,7 @@ pub fn run() {
                 cfg!(debug_assertions) && std::env::var_os("AIRHAND_DEV_CONTROLLER").is_some();
             // 被控端一直运行，打开控制台也不停
             let hosting = if service_mode {
-                Some(start_service_link(&handle, &hub))
+                Some(start_service_link(&hub))
             } else if dev_controller {
                 None
             } else {
@@ -1575,9 +1578,10 @@ pub fn run() {
     });
 }
 
-/// Windows 安装版：被控端在系统服务里运行。打开 Airhand 时服务没有运行就启动它；服务停止后托盘也退出。
+/// Windows 安装版：被控端在系统服务里运行。打开 Airhand 时服务没有运行就启动它；
+/// 服务停止、重启时托盘不退，重连循环在服务回来后自动接上（用户"退出"走 [`winsvc::quit`]）。
 #[cfg(windows)]
-fn start_service_link(app: &AppHandle, hub: &StatusHub) -> Hosting {
+fn start_service_link(hub: &StatusHub) -> Hosting {
     hub.send_modify(|s| {
         s.service = Some(status::ServiceStatus {
             connected: false,
@@ -1591,13 +1595,12 @@ fn start_service_link(app: &AppHandle, hub: &StatusHub) -> Hosting {
             warn!("can't start the Airhand service: {e:#}");
         }
     });
-    // 剪贴板里的文件：替服务里的被控端（SYSTEM）放进剪贴板、以登录的用户的身份读文件（见 winsvc::clip）
+    // 剪贴板里的文件：替服务里的被控端（SYSTEM）放进剪贴板、以登录的用户的身份读文件（见 winsvc::clip）；
+    // 文件面板：替它浏览文件系统、上传下载，都以登录的用户的身份做（见 winsvc::panel）
     // 任务一直跑到进程退出（不等它）
     drop(winsvc::clip::start_tray());
-    let app = app.clone();
-    Hosting::Service(winsvc::ipc::AgentLink::start(hub.clone(), move || {
-        app.exit(0)
-    }))
+    drop(winsvc::panel::start_tray());
+    Hosting::Service(winsvc::ipc::AgentLink::start(hub.clone()))
 }
 
 /// Windows 仅为当前用户安装：每隔一会儿看看这台电脑是不是（被别的用户）为所有用户安装了 Airhand。
@@ -1642,7 +1645,7 @@ fn watch_service_installed(app: AppHandle, instance: single_instance::Guard) {
 }
 
 #[cfg(not(windows))]
-fn start_service_link(_app: &AppHandle, _hub: &StatusHub) -> Hosting {
+fn start_service_link(_hub: &StatusHub) -> Hosting {
     unreachable!("the host only runs as a service on Windows")
 }
 

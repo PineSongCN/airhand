@@ -18,7 +18,7 @@
 
 use std::io::{Read, Seek};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use airhand_proto::SessionLane;
@@ -41,6 +41,10 @@ use crate::wire::{WireError, read_packet};
 /// 写一帧最多等这么久（对方不读、连接卡住）
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 等被控端的 [`FileMsg::UploadReady`] 最多这么久：旧版本的被控端不认识上传的消息、
+/// 会话策略受限时也会静默丢弃——等不到就报超时，别让任务一直停在"上传中"
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// 上传的内容从哪来（控制端的）
 #[derive(Clone)]
 pub enum UploadSource {
@@ -50,18 +54,36 @@ pub enum UploadSource {
     Bytes(Bytes),
 }
 
-impl UploadSource {
-    /// 从 `pos` 起读 `buf.len()` 字节（发送任务是顺序读的；Path 每次开文件、定位到 `pos`）。
+/// 开好了准备发送的内容源：本机文件握着一个句柄顺序读（之前每个块重开一次文件，
+/// 1 GiB 的文件要开四千多次）
+#[derive(Clone)]
+enum Source {
+    File(Arc<Mutex<std::fs::File>>),
+    Bytes(Bytes),
+}
+
+impl Source {
+    /// 打开内容源。本机文件打不开时把错误带回去（调用方映射成 [`FileError`]）
+    fn open(source: UploadSource) -> std::io::Result<Self> {
+        match source {
+            UploadSource::Path(p) => {
+                Ok(Source::File(Arc::new(Mutex::new(std::fs::File::open(p)?))))
+            }
+            UploadSource::Bytes(b) => Ok(Source::Bytes(b)),
+        }
+    }
+
+    /// 从 `pos` 起读 `buf.len()` 字节（发送任务是顺序读的）。
     /// 读不满就报错（`UnexpectedEof`）——调用方据此报"文件变了"，绝不能拿零头凑数发出去
     fn read_at(&self, pos: u64, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            UploadSource::Path(p) => {
-                let mut file = std::fs::File::open(p)?;
+            Source::File(f) => {
+                let mut file = f.lock().unwrap();
                 file.seek(std::io::SeekFrom::Start(pos))?;
                 file.read_exact(buf)?;
                 Ok(buf.len())
             }
-            UploadSource::Bytes(b) => {
+            Source::Bytes(b) => {
                 let start = usize::try_from(pos).unwrap_or(usize::MAX);
                 let n = b.len().saturating_sub(start).min(buf.len());
                 if n > 0 {
@@ -112,7 +134,8 @@ impl Drop for Incoming {
 }
 
 /// 控制端：开始一次上传（[`super::Files::upload`]）。编号带最高位标记。
-/// `None`：会话结束了、名字不合规矩、或者只能走中转又超过了上限（原因已经告诉用户）
+/// `None`：会话结束了（不通知）；或者名字、路径不合规矩、只能走中转又超过了上限——
+/// 这几种原因经通知告诉用户（[`Inner::notice`]）
 pub(super) fn begin(
     inner: &Arc<Inner>,
     source: UploadSource,
@@ -122,7 +145,11 @@ pub(super) fn begin(
     mtime: Option<u64>,
     overwrite: bool,
 ) -> Option<u32> {
-    if inner.is_closed() || !valid_path(&dir) || !valid_name(&name) {
+    if inner.is_closed() {
+        return None;
+    }
+    if !valid_path(&dir) || !valid_name(&name) {
+        inner.notice(&name, FileError::Invalid);
         return None;
     }
     // 只能走中转时单个文件不能超过服务器的上限（直连不受限；服务器还会按单条流兜底 reset）
@@ -148,6 +175,26 @@ pub(super) fn begin(
         }),
     );
     debug!(upload, size, "starting an upload");
+    // 等 UploadReady 的看门狗（见 READY_TIMEOUT）：对方一直没回答就报超时
+    {
+        let inner = inner.clone();
+        let wd = inner.clone();
+        inner.rt.spawn(async move {
+            tokio::time::sleep(READY_TIMEOUT).await;
+            let waiting = {
+                let u = wd.uploads.lock().unwrap();
+                match u.get(&upload) {
+                    // 任务句柄还没有：[`ready`] 没来过（取消、失败都会把登记拿掉，不会走到这）
+                    Some(Upload::Outgoing(o)) => o.task.is_none(),
+                    _ => false,
+                }
+            };
+            if waiting {
+                debug!(upload, "an upload never got ready");
+                failed(&wd, upload, FileError::Timeout);
+            }
+        });
+    }
     inner.send(FileMsg::UploadStart {
         upload,
         dir,
@@ -376,6 +423,19 @@ async fn send(
     size: u64,
     mut cancel: watch::Receiver<bool>,
 ) {
+    // 先打开内容源（本机文件打不开：报原因，流都不用开）
+    let source = match Source::open(source) {
+        Ok(s) => s,
+        Err(e) => {
+            inner.uploads.lock().unwrap().remove(&upload);
+            let error = match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => FileError::Denied,
+                _ => FileError::Io,
+            };
+            inner.upload_status(upload, &name, UploadOutcome::Failed(error));
+            return;
+        }
+    };
     let conn = match inner.paths.direct() {
         Some(direct) => direct,
         None => inner.paths.relay().clone(),
@@ -404,7 +464,11 @@ async fn send(
             let _ = stream.reset(VarInt::from_u32(reset::CANCELLED));
         }
         Err(error) => {
-            inner.upload_status(upload, &name, UploadOutcome::Failed(error));
+            // 登记没了就是有人先说过原因了（[`failed`]：被控端报了撤权限、传不了，
+            // 或者看门狗报了超时）：别再报一遍，把原因盖成"连接断了"
+            if inner.uploads.lock().unwrap().contains_key(&upload) {
+                inner.upload_status(upload, &name, UploadOutcome::Failed(error));
+            }
             let _ = stream.reset(VarInt::from_u32(reset::SOURCE));
         }
     }
@@ -418,7 +482,7 @@ async fn write_all(
     s: &mut SendStream,
     upload: u32,
     name: &str,
-    source: &UploadSource,
+    source: &Source,
     size: u64,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<Sent, FileError> {
@@ -469,8 +533,11 @@ async fn write_all(
 async fn write(s: &mut SendStream, b: impl Into<Bytes>) -> Result<(), FileError> {
     match tokio::time::timeout(WRITE_TIMEOUT, s.write_chunk(b.into())).await {
         Ok(Ok(())) => Ok(()),
+        // 对方停掉了这条流（reset、不读了）：连接等于是断了
         Ok(Err(WriteError::Stopped(_))) => Err(FileError::Closed),
-        _ => Err(FileError::Closed),
+        // 等太久写不进去：对方不读、连接卡住——和"对方关了"是两回事，分开说
+        Err(_) => Err(FileError::Timeout),
+        Ok(Err(_)) => Err(FileError::Closed),
     }
 }
 
@@ -478,17 +545,26 @@ async fn write(s: &mut SendStream, b: impl Into<Bytes>) -> Result<(), FileError>
 pub(super) fn cancel(inner: &Arc<Inner>, upload: u32) {
     let task = {
         let mut u = inner.uploads.lock().unwrap();
-        match u.get_mut(&upload) {
-            Some(Upload::Outgoing(o)) => {
-                o.cancel.send_replace(true);
-                o.task.take()
-            }
-            // 被控端的：标记一下，收流的任务自己会停（登记等流来了再清）
-            Some(Upload::Incoming(i)) => {
-                i.cancel.send_replace(true);
-                None
-            }
-            None => None,
+        if matches!(u.get(&upload), Some(Upload::Outgoing(_))) {
+            // 发送的：置标记、任务停下，登记也马上拿掉——取消赶在 [`ready`] 之前时
+            // 靠它生效（之后来了找不到登记就不会起任务），看门狗也不会再对着
+            // "任务还没起来"的登记误报超时
+            let taken = match u.get_mut(&upload) {
+                Some(Upload::Outgoing(o)) => {
+                    o.cancel.send_replace(true);
+                    o.task.take()
+                }
+                _ => None,
+            };
+            u.remove(&upload);
+            taken
+        } else {
+            // 被控端的：马上把登记拿掉——Drop 清掉临时文件；流还没来的话，来了之后
+            // [`receive`] 找不到登记、只把流 reset 掉（之前只置标记，流一直不来时登记
+            // 和临时文件要滞留到会话结束）；已经在收的话，Sender 一放 cancel_rx 就
+            // 出错，收流任务照样从取消分支停下
+            u.remove(&upload);
+            None
         }
     };
     // 放开了锁再 abort（任务停下来的路径上还要拿这把锁）
@@ -506,6 +582,27 @@ pub(super) fn failed(inner: &Arc<Inner>, upload: u32, error: FileError) {
         }
         inner.upload_status(upload, &o.name, UploadOutcome::Failed(error));
     }
+}
+
+/// 被控端：本机用户撤了权限（关掉了"允许文件传输"）：正在收的上传都停下，并且把原因
+/// 告诉控制端——只 reset 流的话控制端看到的是"连接断了"（[`FileError::Closed`]），
+/// 不是"没权限"
+pub(super) fn deny(inner: &Arc<Inner>) {
+    let incoming: Vec<u32> = inner
+        .uploads
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, u)| matches!(u, Upload::Incoming(_)))
+        .map(|(id, _)| *id)
+        .collect();
+    for upload in incoming {
+        inner.send(FileMsg::Failed {
+            fetch: upload,
+            error: FileError::Denied,
+        });
+    }
+    close(inner);
 }
 
 /// 会话结束了：正在上传的都停下

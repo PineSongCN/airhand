@@ -992,12 +992,15 @@ pub(super) async fn run(
                         }
                     }
                 }
-                // 文件面板：开好了 / 开不了（根公告随后经 HostMsg::Files 来）
+                // 文件面板：开好了 / 开不了（根公告随后经 HostMsg::Files 来）/ 被控端撤下了
                 HostMsg::FilePanel(Some(FilePanelEvent::Opened)) => {
                     let _ = out.event(SessionEvent::FilePanelOpened);
                 }
                 HostMsg::FilePanel(Some(FilePanelEvent::Refused { error })) => {
                     let _ = out.event(SessionEvent::FilePanelFailed { error });
+                }
+                HostMsg::FilePanel(Some(FilePanelEvent::Closed)) => {
+                    let _ = out.event(SessionEvent::FilePanelClosed);
                 }
                 // 对方版本新增的文件面板消息：跳过
                 HostMsg::FilePanel(None) => {}

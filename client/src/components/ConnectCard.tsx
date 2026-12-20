@@ -13,12 +13,14 @@ import { useT, type MsgKey } from "../lib/i18n";
 import { problemText } from "../lib/messages";
 import { CODEC_LABEL, PRESETS, presetDesc, presetName, presetSettings } from "../lib/presets";
 import { selectedRelay, store, useStore } from "../lib/store";
-import { IconAppWindow, IconArrowRight, IconChevron, IconClipboard, IconClose, IconExtension, IconEye, IconInfo, IconMonitor, IconServer, IconTerminal, IconWarn } from "./Icons";
+import { IconAppWindow, IconArrowRight, IconChevron, IconClipboard, IconClose, IconExtension, IconEye, IconFolder, IconInfo, IconMonitor, IconServer, IconTerminal, IconWarn } from "./Icons";
 import { GlassSelect, LiquidChoices } from "./LiquidGlass";
 import crystal from "./crystal.svg";
 
 const MODES = [
   ["desktop", IconMonitor], ["viewOnly", IconEye], ["extension", IconExtension], ["application", IconAppWindow], ["terminal", IconTerminal],
+  // 网页版没有文件面板的链路（见 components/SessionView.tsx 的按钮守卫），不给这个标签
+  ["file", IconFolder],
 ] as const;
 
 function ResolutionFields() {
@@ -129,6 +131,8 @@ export function ConnectCard() {
   const { code, preset, mode, pairing, busy, error } = useStore((s) => s.draft);
   const terminal = mode === "terminal";
   const application = mode === "application";
+  const fileMode = mode === "file";
+  const modes = api.kind === "web" ? MODES.filter(([id]) => id !== "file") : MODES;
   const homeFocus = useStore((s) => s.homeFocus);
   const servers = useStore((s) => s.servers);
   const saving = useStore((s) => s.savingServers);
@@ -243,9 +247,9 @@ export function ConnectCard() {
             </GlassSelect>
           </div>
         )}
-        <LiquidChoices className="modes" count={MODES.length} index={MODES.findIndex(([id]) => id === mode)} disabled={busy}>
+        <LiquidChoices className="modes" count={modes.length} index={modes.findIndex(([id]) => id === mode)} disabled={busy}>
           <legend className="visually-hidden">{t("connect.mode")}</legend>
-          {MODES.map(([value, Icon]) => (
+          {modes.map(([value, Icon]) => (
             <label key={value} title={t(`connect.${value}`)}>
               <input type="radio" name="mode" value={value} checked={mode === value} aria-label={t(`connect.${value}`)}
                 onChange={() => store.patchDraft({ mode: value, resolutionError: false, ...(!pairingProblem && { error: null }) })} />
@@ -320,6 +324,8 @@ export function ConnectCard() {
         {mode === "extension" && <ResolutionFields />}
         {terminal ? (
           <div className="terminal-explainer"><IconInfo size={20} /><p>{t("connect.terminalTip")}</p></div>
+        ) : fileMode ? (
+          <div className="terminal-explainer"><IconInfo size={20} /><p>{t("connect.fileTip")}</p></div>
         ) : (
           <div className="field quality-field">
             <div className="field-label">

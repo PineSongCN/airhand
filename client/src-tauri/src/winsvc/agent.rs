@@ -100,8 +100,9 @@ async fn hosting() -> i32 {
         autostart: Arc::new(watch::Sender::new(autostart)),
         gate: host.gate().clone(),
     };
-    // 剪贴板里的文件交给托盘（见 super::clip）
+    // 剪贴板里的文件、文件面板交给托盘（见 super::clip、super::panel）
     tauri::async_runtime::spawn(super::clip::serve());
+    tauri::async_runtime::spawn(super::panel::serve());
     listener.serve(hub, agent).await;
     NO_TRAY
 }

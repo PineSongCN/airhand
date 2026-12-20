@@ -1,7 +1,7 @@
 //! 文件面板的"本机文件"一栏（控制端，见 client/src/components/FilePanel.tsx）：浏览本机目录。
 //! 这一栏里选中的文件由控制端发给被控端（发送走会话的上传链路，见 airhand-link）；被控端
-//! 那边下载的内容也写到这里正在浏览的目录（见 panel_download）。只读目录、只建文件夹，
-//! 不碰文件内容。出错回英文原话（界面原样显示，和 panel_download 一致）。
+//! 那边下载的内容也写到这里正在浏览的目录（见 panel_download）。只读目录、只建文件夹、
+//! 改名、删除，不碰文件内容。出错回英文原话（界面原样显示，和 panel_download 一致）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -118,6 +118,59 @@ pub(crate) async fn local_mkdir(window: tauri::WebviewWindow, parent: String, na
         let target = parent.join(&name);
         fs::create_dir(&target).map_err(|e| format!("can't create that folder: {e}"))?;
         Ok(target.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 给本机的一项改名（文件面板"本机文件"栏的悬浮"重命名"）：同一个目录里，新名字
+#[tauri::command]
+pub(crate) async fn local_rename(window: tauri::WebviewWindow, parent: String, name: String, new_name: String) -> Result<(), String> {
+    if window.label() != crate::CONSOLE {
+        return Err("this window cannot browse files".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let parent = PathBuf::from(parent);
+        if !parent.is_absolute() {
+            return Err("the path must be absolute".into());
+        }
+        // 源名字也核对：`..` 之类的能借 join 溜出 parent，指到目录外的一项
+        if !valid_name(&name) || !valid_name(&new_name) {
+            return Err("that name is not allowed".into());
+        }
+        let from = parent.join(&name);
+        let to = parent.join(&new_name);
+        if fs::symlink_metadata(&to).is_ok() {
+            return Err("something with that name is already there".into());
+        }
+        fs::rename(&from, &to).map_err(|e| format!("can't rename that item: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 删掉本机的一项（文件面板"本机文件"栏的悬浮"删除"）：目录连里面一起删
+#[tauri::command]
+pub(crate) async fn local_remove(window: tauri::WebviewWindow, parent: String, name: String) -> Result<(), String> {
+    if window.label() != crate::CONSOLE {
+        return Err("this window cannot browse files".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let parent = PathBuf::from(parent);
+        if !parent.is_absolute() {
+            return Err("the path must be absolute".into());
+        }
+        // 名字不合规矩就拒掉：`..` 之类的能借 join 溜出 parent，删到目录外去
+        if !valid_name(&name) {
+            return Err("that name is not allowed".into());
+        }
+        let target = parent.join(&name);
+        let meta = fs::symlink_metadata(&target).map_err(|e| format!("can't delete that item: {e}"))?;
+        if meta.is_dir() && !meta.is_symlink() {
+            fs::remove_dir_all(&target).map_err(|e| format!("can't delete that folder: {e}"))
+        } else {
+            fs::remove_file(&target).map_err(|e| format!("can't delete that item: {e}"))
+        }
     })
     .await
     .map_err(|e| e.to_string())?

@@ -263,6 +263,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
 
   const st = s.stats;
   const live = s.state === "live";
+  const fileMode = s.mode === "file";
   const canSendCamera = !s.viewOnly && s.cameraState !== null && s.cameraState !== "unsupported";
   const canOutputScreen = api.kind === "desktop" && OS !== "mac" && !s.application;
   const videoOn = s.cameraEnabled || s.screenEnabled;
@@ -312,11 +313,13 @@ export function SessionView({ s }: { s: RemoteSession }) {
           >
             {fmtCode(s.code)}
           </span>
-          {/* 显示器标签在控制码右边常显：点哪个看哪个（放到单独窗口里的点它切过去） */}
-          <DisplayTabs s={s} onToast={setToast} />
-          {/* 新增虚拟显示器：显示器标签右边的加号按钮。对方能力为 0（补不了：手机 / macOS /
-              没装驱动的旧版本）就不显示，免得点了白等 20 秒或直接报错；到上限时给提示 */}
-          {s.maxVirtualDisplays > 0 && (
+          {/* 显示器标签在控制码右边常显：点哪个看哪个（放到单独窗口里的点它切过去）。
+              文件传输模式没有画面，显示器一类的都不显示 */}
+          {!fileMode && <>
+            <DisplayTabs s={s} onToast={setToast} />
+            {/* 新增虚拟显示器：显示器标签右边的加号按钮。对方能力为 0（补不了：手机 / macOS /
+                没装驱动的旧版本）就不显示，免得点了白等 20 秒或直接报错；到上限时给提示 */}
+            {s.maxVirtualDisplays > 0 && (
             <button
               className={`display-add ${s.addingVirtualDisplay ? "busy" : ""}`}
               type="button"
@@ -330,10 +333,13 @@ export function SessionView({ s }: { s: RemoteSession }) {
             >
               <IconPlus size={16} />
             </button>
-          )}
+            )}
+          </>}
 
           <div className="addr-stats">
-            {live && s.application && !s.appWindow ? null : live ? (
+            {fileMode ? (
+              <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt} ms` : "— ms"}</span>
+            ) : live && s.application && !s.appWindow ? null : live ? (
               <>
                 <span title={s.metalFps == null ? undefined : `Metal: ${Math.round(s.metalFps)} fps`}>{Math.round(st.fps)} fps</span>
                 <span>{fmtKbps(st.kbps)}</span>
@@ -354,7 +360,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
             )}
           </div>
           {live && st.direct !== null && <RouteIndicator direct={st.direct} route={st.route} target={s} />}
-          {s.encoder && live && (
+          {!fileMode && s.encoder && live && (
             <span className={`tag ${s.encoder.hardware ? "hw" : ""}`} title={s.encoder.name}>
               <IconCpu size={13} />
               <span className="tag-text">
@@ -365,8 +371,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
         </div>
 
         <div className="tb-right">
-          <SystemShortcuts s={s} screen={s.screen} fullscreen={immersive} />
-          {live && s.viewOnlyLocked === false ? (
+          {!fileMode && <SystemShortcuts s={s} screen={s.screen} fullscreen={immersive} />}
+          {live && s.viewOnlyLocked === false && !fileMode ? (
             <button type="button" className={`tb-btn ${s.viewOnly ? "" : "icon"}`}
               aria-pressed={s.viewOnly} aria-label={t("connect.viewOnly")} disabled={s.viewOnlyPending}
               title={t(s.viewOnly ? "session.resumeControl" : "session.watchOnly")}
@@ -399,7 +405,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </>
           )}
-          {s.virtualDisplay && (
+          {!fileMode && s.virtualDisplay && (
             <div className="menu-anchor">
               <button className="tb-btn" title={t("virtual.title")} aria-label={t("virtual.title")} aria-expanded={menu === "virtualDisplay"}
                 disabled={!live} onClick={() => toggleMenu("virtualDisplay")}>
@@ -434,14 +440,15 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </div>
           )}
-          <div className="menu-anchor">
+          {/* 文件传输模式不传画面，没有画质可调 */}
+          {!fileMode && <div className="menu-anchor">
             <button className="tb-btn" title={t("quality.title")} aria-label={t("session.quality")}
               aria-expanded={menu === "quality"} onClick={() => toggleMenu("quality")}>
               <IconSliders size={17} />
               <span className="tb-label">{t("session.quality")}</span>
             </button>
             {menu === "quality" && <QualityPanel s={s} onClose={closeMenu} />}
-          </div>
+          </div>}
           <AnnotationToggle s={s} screen={s.screen} />
 
           {s.mode === "desktop" && <div className="menu-anchor">
@@ -600,7 +607,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
               </Dropdown>
             )}
           </div>}
-          {s.mode === "desktop" && api.kind !== "web" && <div className="menu-anchor">
+          {/* 仅观看（openFilePanel 不发请求）和应用会话（被控端的应用窗口不接受面板请求）里没有文件面板；
+              文件传输模式里面板是主界面，关了它从这里再开 */}
+          {(s.mode === "desktop" || s.mode === "file") && api.kind !== "web" && !s.viewOnly && !s.application && <div className="menu-anchor">
             <button
               className="tb-btn icon"
               title={t("session.filePanel")}
@@ -611,7 +620,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               <IconFolder size={17} />
             </button>
           </div>}
-          {!s.application && <div className="menu-anchor">
+          {!fileMode && !s.application && <div className="menu-anchor">
             <button
               className="tb-btn icon" aria-expanded={menu === "audio"}
               title={s.audioEnabled ? t("session.sound") : t("session.soundMuted")}
@@ -675,7 +684,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               </Dropdown>
             )}
           </div>}
-          {live && (canSendCamera || canOutputScreen) && (
+          {live && !fileMode && (canSendCamera || canOutputScreen) && (
             <div className="menu-anchor">
               <button type="button" className={`tb-btn icon ${videoOn ? "on" : ""}`}
                 aria-expanded={menu === "camera"} aria-label={videoLabel} title={videoLabel}
@@ -691,7 +700,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </div>
           )}
-          {s.micState !== null && s.micState !== "unsupported" && (
+          {!fileMode && s.micState !== null && s.micState !== "unsupported" && (
             // 支持麦克风转发时才显示，Windows 缺驱动时也能打开开关触发安装
             <div className="menu-anchor">
               <button
@@ -721,7 +730,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </div>
           )}
-          {s.privacyState !== null && (
+          {!fileMode && s.privacyState !== null && (
             // 防窥模式：对方说了它的状态才显示（Windows、macOS 被控端）；开不了的也显示，在菜单里说明为什么
             <div className="menu-anchor">
               <button
@@ -762,7 +771,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </div>
           )}
-          {s.gamepadState !== null && pads.length > 0 && (
+          {!fileMode && s.gamepadState !== null && pads.length > 0 && (
             // 手柄：对方说了它能不能接、这里也接着手柄（浏览器在手柄上按过键之后才说）时才显示
             <div className="menu-anchor">
               <button
@@ -822,7 +831,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               {menu === "mouse" && <MouseMenu s={s} onClose={closeMenu} />}
             </div>
           )}
-          {(!s.application || (s.appWindow && !detachedApp)) && <div className="menu-anchor">
+          {!fileMode && (!s.application || (s.appWindow && !detachedApp)) && <div className="menu-anchor">
             <button
               className={`tb-btn icon ${s.scaleMode !== "fit" ? "on" : ""}`} aria-expanded={menu === "scale"}
               title={t("scale.title")}
@@ -872,6 +881,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
         }}
       >
         {live && s.extension && s.extensionState !== "on" ? <ExtensionStatus s={s} />
+          // 文件传输模式：面板就是这个标签的主界面（见 FilePanel 的 embedded）
+          : fileMode ? null
           : !s.application ? <CanvasHost s={s} interactive={live} /> : live && (
           !s.appWindow ? <ApplicationPicker s={s} /> : detachedApp ? <DetachedApplication s={s} /> : (
             <>
@@ -882,6 +893,19 @@ export function SessionView({ s }: { s: RemoteSession }) {
         )}
         {live && s.annotating && <AnnotationPanel s={s} screen={s.screen} />}
         {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
+
+        {fileMode && live && !s.filePanel && (
+          <div className="file-empty">
+            <IconFolder size={22} />
+            {/* 手机被控端没有文件面板：不给打不开的按钮，直接说明 */}
+            <p>{s.filePanelSupported ? t("session.filePanelEmpty") : t("notice.filePanelUnsupported")}</p>
+            {s.filePanelSupported && (
+              <button type="button" className="primary-btn" disabled={s.panelOpening} onClick={() => s.openFilePanel()}>
+                {t("session.filePanelOpen")}
+              </button>
+            )}
+          </div>
+        )}
 
         {!live && <SessionOverlay key={s.state} s={s} />}
 
@@ -919,7 +943,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
         {toast && <div className="toast" role="status">{toast}</div>}
         {s.filePanel && (
           <Suspense fallback={null}>
-            <FilePanel s={s} />
+            <FilePanel s={s} embedded={fileMode} />
           </Suspense>
         )}
       </div>

@@ -13,8 +13,9 @@ import { isDesktop, selectedRelay, store, useSession, useStore, type Draft } fro
 import { ToggleRow } from "./SettingsView";
 import devicesIllustration from "./devices.svg";
 import {
-  IconAndroid, IconApple, IconAppWindow, IconExtension, IconEye, IconHistory, IconLayers, IconLinux, IconMonitor,
-  IconMore, IconPencil, IconPlus, IconSearch, IconShield, IconTerminal, IconTrash, IconVolumeOff, IconWindows,
+  IconAndroid, IconApple, IconAppWindow, IconExtension, IconEye, IconFolder, IconHistory, IconLayers, IconLinux,
+  IconMonitor, IconMore, IconPencil, IconPlus, IconSearch, IconShield, IconTerminal, IconTrash, IconVolumeOff,
+  IconWindows,
 } from "./Icons";
 
 const DEVICE_ICONS = {
@@ -230,6 +231,13 @@ function DeviceItem({ device, session, disabled, onOpen, onForget }: {
         <button type="button" className="icon-btn" disabled={disabled} title={t("devices.terminal")}
           aria-label={`${t("connect.openTerminal")} · ${title}`} onClick={open("terminal")}>
           <IconTerminal size={17} />
+        </button>
+      )}
+      {/* 文件传输只传文件（不推画面）；网页版没有文件面板的链路，不给（和 ConnectCard 的模式标签一个口径） */}
+      {isComputer && api.kind !== "web" && (
+        <button type="button" className="icon-btn" disabled={disabled} title={t("connect.file")}
+          aria-label={`${t("connect.file")} · ${title}`} onClick={open("file")}>
+          <IconFolder size={17} />
         </button>
       )}
       <button type="button" ref={more} className="icon-btn more" aria-label={moreLabel} title={moreLabel}

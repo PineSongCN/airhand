@@ -51,7 +51,8 @@
 //! 开好了被控端公告可浏览的根（事件 `filePanel`，编号 `clip`），控制台浏览、下载文件和剪贴板的文件
 //! 用同样的 `remoteList` / `remoteRead` / `remoteClose`（两种公告的编号不撞）。上传用 `panelUpload`
 //! （只有 [`Setup::upload_paths`] 的控制台能发，指定本机磁盘上的路径；回答上传的编号和文件大小），
-//! 进展和失败经事件 `upload` 来，取消用 `panelCancel`。
+//! 进展和失败经事件 `upload` 来，取消用 `panelCancel`。面板里的项可以改名、删除：
+//! `panelRename` / `panelRemove`，都答 `{ "error": 原因|null }`。
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -319,6 +320,20 @@ pub enum Call {
     PanelCancel {
         sid: u32,
         upload: u32,
+    },
+    /// 文件面板：把被控端正浏览的目录里的一项改名为 `name`（同一个目录里）。
+    /// 回答 `{ "error": 原因|null }`
+    PanelRename {
+        sid: u32,
+        clip: u32,
+        path: Vec<String>,
+        name: String,
+    },
+    /// 文件面板：删掉被控端正浏览的目录里的一项。回答 `{ "error": 原因|null }`
+    PanelRemove {
+        sid: u32,
+        clip: u32,
+        path: Vec<String>,
     },
     /// 对会话的操作（输入、画质……）
     #[serde(untagged)]
@@ -849,13 +864,22 @@ impl Console {
                 recursive,
             } => {
                 // 剪贴板的公告或者文件面板的公告（编号不撞：先剪贴板，再面板）
-                let offer = match self
-                    .svc
-                    .remote_files(sid, clip)
-                    .or_else(|_| self.svc.panel_files(sid, clip))
-                {
+                let offer = match self.svc.remote_files(sid, clip) {
                     Ok(o) => o,
-                    Err(e) => return self.out.reply(req.id, Err(e)),
+                    Err(e1) => match self.svc.panel_files(sid, clip) {
+                        Ok(o) => o,
+                        // 两条都不给：都是 Failed 就把两句原因拼一起，别的报第一条
+                        //（只报面板那条会误导排障，比如会话根本不存在时）
+                        Err(e2) => {
+                            let e = match (e1, e2) {
+                                (Problem::Failed { detail: d1 }, Problem::Failed { detail: d2 }) => {
+                                    Problem::failed(format!("{d1}; {d2}"))
+                                }
+                                (first, _) => first,
+                            };
+                            return self.out.reply(req.id, Err(e));
+                        }
+                    },
                 };
                 let out = self.out.clone();
                 self.tasks.spawn(async move {
@@ -943,34 +967,70 @@ impl Console {
                         "uploading by path is not available in this console",
                     ))
                 } else {
-                    // 大小、修改时间按文件现在的样子取（控制台报的不算数）
-                    match std::fs::metadata(&path) {
-                        Ok(meta) if meta.is_file() => {
-                            let mtime = meta
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs());
-                            self.svc
-                                .panel_upload(
+                    // 大小、修改时间按文件现在的样子取（控制台报的不算数）。盘可能很慢（网络盘），
+                    // metadata 挪进 spawn_blocking，不占着消息循环
+                    let svc = self.svc.clone();
+                    let out = self.out.clone();
+                    let source = path.clone();
+                    self.tasks.spawn(async move {
+                        let meta =
+                            tokio::task::spawn_blocking(move || std::fs::metadata(&source)).await;
+                        let result = match meta {
+                            Ok(Ok(m)) if m.is_file() => {
+                                let mtime = m
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_secs());
+                                svc.panel_upload(
                                     sid,
                                     UploadSource::Path(path),
                                     dir,
                                     name,
-                                    meta.len(),
+                                    m.len(),
                                     mtime,
                                     overwrite,
                                 )
                                 // 界面的任务列表要总大小来显示进度（见 client 的 files.ts）
-                                .map(|upload| serde_json::json!({ "upload": upload, "size": meta.len() }))
-                        }
-                        _ => Err(Problem::failed("that file cannot be read")),
-                    }
+                                .map(|upload| serde_json::json!({ "upload": upload, "size": m.len() }))
+                            }
+                            _ => Err(Problem::failed("that file cannot be read")),
+                        };
+                        out.reply(req.id, result);
+                    });
+                    return;
                 }
             }
             Call::PanelCancel { sid, upload } => {
                 self.svc.upload_cancel(sid, upload).map(|()| Value::Null)
             }
+            Call::PanelRename {
+                sid,
+                clip,
+                path,
+                name,
+            } => match self.svc.panel_files(sid, clip) {
+                Ok(offer) => {
+                    let out = self.out.clone();
+                    self.tasks.spawn(async move {
+                        let error = offer.rename(&path, &name).await.err();
+                        out.reply(req.id, Ok(serde_json::json!({ "error": error })));
+                    });
+                    return;
+                }
+                Err(e) => Err(e),
+            },
+            Call::PanelRemove { sid, clip, path } => match self.svc.panel_files(sid, clip) {
+                Ok(offer) => {
+                    let out = self.out.clone();
+                    self.tasks.spawn(async move {
+                        let error = offer.remove(&path).await.err();
+                        out.reply(req.id, Ok(serde_json::json!({ "error": error })));
+                    });
+                    return;
+                }
+                Err(e) => Err(e),
+            },
             Call::Session(c) => self.svc.command(c).map(|()| Value::Null),
         };
         self.out.reply(req.id, result);

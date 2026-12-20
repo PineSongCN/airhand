@@ -15,25 +15,24 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use airhand_link::files::{LocalFs, Provider, RemoteFile, RemoteOffer};
 use airhand_proto::files::{FileEntry, FileError};
-use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::clipfiles::{self, Source, SourceFile};
 
-/// 一条消息的 JSON、数据最多这么长
-const MAX_JSON: usize = 16 << 20;
-const MAX_DATA: usize = 2 << 20;
-/// 一次最多读这么多
-const READ_CHUNK: usize = 1 << 20;
+use super::pipe::{READ_CHUNK, pump};
+
+/// 管道上的一条消息：JSON 和后面的数据（格式见 [`super::pipe`]）
+type Frame = super::pipe::Frame<Msg>;
+/// 一条管道连接（见 [`super::pipe::Conn`]）
+type Conn = super::pipe::Conn<Msg>;
+
 /// 等列目录的回答最多这么久（对方的目录可能很大、网络可能很慢）
 const LIST_WAIT: Duration = Duration::from_secs(120);
 /// 等一块数据最多这么久
@@ -167,131 +166,6 @@ impl Msg {
     }
 }
 
-struct Frame {
-    msg: Msg,
-    data: Vec<u8>,
-}
-
-async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, f: &Frame) -> Result<()> {
-    let json = serde_json::to_vec(&f.msg)?;
-    let mut head = [0u8; 8];
-    head[..4].copy_from_slice(&(json.len() as u32).to_le_bytes());
-    head[4..].copy_from_slice(&(f.data.len() as u32).to_le_bytes());
-    w.write_all(&head).await?;
-    w.write_all(&json).await?;
-    w.write_all(&f.data).await?;
-    Ok(())
-}
-
-async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>> {
-    let mut head = [0u8; 8];
-    match r.read_exact(&mut head).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let json_len = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
-    let data_len = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
-    if json_len > MAX_JSON || data_len > MAX_DATA {
-        bail!("a clipboard pipe message is too large");
-    }
-    let mut json = vec![0u8; json_len];
-    r.read_exact(&mut json).await?;
-    let mut data = vec![0u8; data_len];
-    r.read_exact(&mut data).await?;
-    Ok(Some(Frame {
-        msg: serde_json::from_slice(&json).context("bad clipboard pipe message")?,
-        data,
-    }))
-}
-
-/// 一条管道连接：发消息，发请求、等回答（阻塞地等：在平台、`spawn_blocking` 的线程上）
-struct Conn {
-    tx: mpsc::UnboundedSender<Frame>,
-    next: AtomicU64,
-    replies: Mutex<HashMap<u64, std::sync::mpsc::Sender<Frame>>>,
-}
-
-impl Conn {
-    fn new(tx: mpsc::UnboundedSender<Frame>) -> Arc<Self> {
-        Arc::new(Self {
-            tx,
-            next: AtomicU64::new(1),
-            replies: Mutex::default(),
-        })
-    }
-
-    fn id(&self) -> u64 {
-        self.next.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn send(&self, msg: Msg, data: Vec<u8>) -> bool {
-        self.tx.send(Frame { msg, data }).is_ok()
-    }
-
-    /// 发请求 `make(编号)`，等回答（最多 `wait`）。连接断了、等不到是 `None`
-    fn call(&self, make: impl FnOnce(u64) -> Msg, wait: Duration) -> Option<Frame> {
-        let req = self.id();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.replies.lock().unwrap().insert(req, tx);
-        if !self.send(make(req), Vec::new()) {
-            self.replies.lock().unwrap().remove(&req);
-            return None;
-        }
-        let got = rx.recv_timeout(wait).ok();
-        self.replies.lock().unwrap().remove(&req);
-        got
-    }
-
-    /// 一个回答到了：交给在等它的
-    fn reply(&self, f: Frame) {
-        let Some(req) = f.msg.reply_to() else { return };
-        if let Some(tx) = self.replies.lock().unwrap().remove(&req) {
-            let _ = tx.send(f);
-        }
-    }
-
-    /// 连接断了：在等的都不用等了
-    fn close(&self) {
-        self.replies.lock().unwrap().clear();
-    }
-}
-
-/// 读写一条管道：`handle` 处理收到的每一条（回答已经交给了在等的）
-async fn pump<P, H>(pipe: P, conn: Arc<Conn>, mut rx: mpsc::UnboundedReceiver<Frame>, handle: H)
-where
-    P: AsyncRead + AsyncWrite + Unpin,
-    H: Fn(Frame),
-{
-    let (mut r, mut w) = tokio::io::split(pipe);
-    let writer = async {
-        while let Some(f) = rx.recv().await {
-            if let Err(e) = write_frame(&mut w, &f).await {
-                debug!("clipboard pipe write failed: {e:#}");
-                break;
-            }
-        }
-    };
-    let reader = async {
-        loop {
-            match read_frame(&mut r).await {
-                Ok(Some(f)) if f.msg.reply_to().is_some() => conn.reply(f),
-                Ok(Some(f)) => handle(f),
-                Ok(None) => break,
-                Err(e) => {
-                    debug!("clipboard pipe read failed: {e:#}");
-                    break;
-                }
-            }
-        }
-    };
-    tokio::select! {
-        () = writer => {}
-        () = reader => {}
-    }
-    conn.close();
-}
-
 // ───────────────────────────── 被控端一侧 ─────────────────────────────
 
 #[derive(Default)]
@@ -312,11 +186,18 @@ fn tray() -> Option<Arc<Conn>> {
     agent().conn.lock().unwrap().clone()
 }
 
+/// 托盘连着没有（剪贴板文件的委托通道建起来了没有）
+pub fn connected() -> bool {
+    tray().is_some()
+}
+
 /// 控制端复制的文件：交给托盘放进剪贴板（见模块说明）。没有托盘时不放（告诉控制端放好了，别让它等）
 pub fn place(offer: RemoteOffer) {
     let key = offer.key();
     let Some(conn) = tray() else {
         debug!("no tray to put the controller's files on the clipboard");
+        // 为下一次复制把托盘拉起来（见 super::launch）：这一个已经当作放好了，不让控制端等
+        super::launch::launch_tray();
         return offer.ready();
     };
     let items = offer.items().to_vec();
@@ -361,6 +242,10 @@ pub fn copied_files() -> Option<Result<Option<Vec<PathBuf>>, arboard::Error>> {
 
 /// 本机复制的这些路径：交给托盘读（见模块说明）。没有托盘、一个都不在了时是 `None`（不公告）
 pub async fn provider(paths: Vec<PathBuf>) -> Option<Arc<dyn Provider>> {
+    if tray().is_none() {
+        // 托盘没连着：可能还没起来。在控制台会话里拉起它、等它连上（见 super::launch）
+        super::launch::ensure_tray(connected).await;
+    }
     let Some(conn) = tray() else {
         info!("no tray to read the copied files, not offering them");
         return None;
@@ -541,7 +426,15 @@ pub async fn serve() {
         *agent().conn.lock().unwrap() = Some(conn.clone());
         tokio::spawn(async move {
             let c = conn.clone();
-            pump(client, conn.clone(), rx, move |f| from_tray(&c, f)).await;
+            pump(
+                client,
+                conn.clone(),
+                rx,
+                "clipboard",
+                Msg::reply_to,
+                move |f| from_tray(&c, f),
+            )
+            .await;
             let mut current = agent().conn.lock().unwrap();
             if current.as_ref().is_some_and(|x| Arc::ptr_eq(x, &conn)) {
                 *current = None;
@@ -675,7 +568,10 @@ pub fn start_tray() -> tauri::async_runtime::JoinHandle<()> {
                 let conn = Conn::new(tx);
                 let side = Arc::new(TraySide::default());
                 let c = conn.clone();
-                pump(pipe, conn, rx, move |f| from_agent(&c, &side, f)).await;
+                pump(pipe, conn, rx, "clipboard", Msg::reply_to, move |f| {
+                    from_agent(&c, &side, f)
+                })
+                .await;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -941,6 +837,7 @@ impl Drop for ProxyFile {
 
 #[cfg(test)]
 mod tests {
+    use crate::winsvc::pipe::{read_frame, write_frame};
     use super::*;
 
     /// 消息经管道的格式往返（数据原样）
@@ -956,7 +853,7 @@ mod tests {
             data: vec![1, 2, 3],
         };
         write_frame(&mut a, &f).await.unwrap();
-        let back = read_frame(&mut b).await.unwrap().unwrap();
+        let back = read_frame(&mut b, "clipboard").await.unwrap().unwrap();
         assert!(matches!(
             back.msg,
             Msg::Data {
@@ -967,7 +864,8 @@ mod tests {
         ));
         assert_eq!(back.data, [1, 2, 3]);
         drop(a);
-        assert!(read_frame(&mut b).await.unwrap().is_none());
+        let none: Option<Frame> = read_frame(&mut b, "clipboard").await.unwrap();
+        assert!(none.is_none());
     }
 
     /// 托盘读本机的文件、被控端经它公告：经过管道（这里是内存里的一对）读出来的和文件一样
@@ -984,9 +882,16 @@ mod tests {
         let tray = Conn::new(ttx);
         let side = Arc::new(TraySide::default());
         let t = tray.clone();
-        tokio::spawn(pump(tray_end, tray, trx, move |f| from_agent(&t, &side, f)));
+        tokio::spawn(pump(
+            tray_end,
+            tray,
+            trx,
+            "clipboard",
+            Msg::reply_to,
+            move |f| from_agent(&t, &side, f),
+        ));
         let h = host.clone();
-        tokio::spawn(pump(host_end, h, hrx, |_| {}));
+        tokio::spawn(pump(host_end, h, hrx, "clipboard", Msg::reply_to, |_| {}));
         let got = tokio::task::spawn_blocking(move || {
             let id = host.id();
             let f = host
@@ -1038,8 +943,22 @@ mod tests {
         let tray = Conn::new(ttx);
         let side = Arc::new(TraySide::default());
         let t = tray.clone();
-        tokio::spawn(pump(tray_end, tray, trx, move |f| from_agent(&t, &side, f)));
-        tokio::spawn(pump(host_end, host.clone(), hrx, |_| {}));
+        tokio::spawn(pump(
+            tray_end,
+            tray,
+            trx,
+            "clipboard",
+            Msg::reply_to,
+            move |f| from_agent(&t, &side, f),
+        ));
+        tokio::spawn(pump(
+            host_end,
+            host.clone(),
+            hrx,
+            "clipboard",
+            Msg::reply_to,
+            |_| {},
+        ));
         *agent().conn.lock().unwrap() = Some(host);
 
         arboard::Clipboard::new()

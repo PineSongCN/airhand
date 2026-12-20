@@ -118,22 +118,48 @@ impl LocalFs {
     /// `path` 在本机的哪里：第一段是公告里的一项（面板的根名可以是盘符这种带冒号的：只用来对根，不拼进路径），
     /// 之后的每一段都不能是链接（最后一段由调用的一方检查）
     fn resolve(&self, path: &[String], kind: FileKind) -> Result<PathBuf, FileError> {
+        let rest = self.check(path)?;
+        let (root, _) = self
+            .roots
+            .iter()
+            .find(|(_, item)| matches_offered_root(item, path, kind))
+            .ok_or(FileError::NotFound)?;
+        self.join_checked(root, rest)
+    }
+
+    /// 删掉、改名的一项在本机的哪里：最上层那一项文件、目录都行（删、改不看类型）；
+    /// 之后的每一段和 [`LocalFs::resolve`] 一样不能是链接
+    fn resolve_item(&self, path: &[String]) -> Result<PathBuf, FileError> {
+        let rest = self.check(path)?;
+        let (root, _) = self
+            .roots
+            .iter()
+            .find(|(_, item)| {
+                let [name] = item.path.as_slice() else {
+                    return false;
+                };
+                *name == path[0] && (path.len() == 1 || item.kind == FileKind::Dir)
+            })
+            .ok_or(FileError::NotFound)?;
+        self.join_checked(root, rest)
+    }
+
+    /// 路径合不合规矩（最后一段由调用的一方检查），回公告里那一项之后的几段
+    fn check<'a>(&self, path: &'a [String]) -> Result<&'a [String], FileError> {
         if path.is_empty()
             || path.len() > MAX_DEPTH
             || !path[1..].iter().all(|p| valid_local_name(p))
         {
             return Err(FileError::Invalid);
         }
-        let (root, _) = self
-            .roots
-            .iter()
-            .find(|(_, item)| matches_offered_root(item, path, kind))
-            .ok_or(FileError::NotFound)?;
-        let mut full = root.clone();
-        let rest = &path[1..];
+        Ok(&path[1..])
+    }
+
+    /// 把几段接到根下面：中间的一段必须是真的目录，不是链接
+    fn join_checked(&self, root: &Path, rest: &[String]) -> Result<PathBuf, FileError> {
+        let mut full = root.to_path_buf();
         for (i, part) in rest.iter().enumerate() {
             full.push(part);
-            // 中间的一段：必须是真的目录，不是链接
             if i + 1 < rest.len() {
                 let meta = std::fs::symlink_metadata(&full).map_err(io_error)?;
                 if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -272,6 +298,36 @@ impl Provider for LocalFs {
             writer: Box::new(file),
             finish,
         })
+    }
+
+    fn remove(&self, path: &[String]) -> Result<(), FileError> {
+        // 删掉、改名的是面板里的一项（被控端的文件面板）：文件、链接删它自己，
+        // 目录连里面一起删（用户在控制端确认过删除）
+        let full = self.resolve_item(path)?;
+        let meta = std::fs::symlink_metadata(&full).map_err(io_error)?;
+        let r = if meta.is_dir() && !meta.file_type().is_symlink() {
+            std::fs::remove_dir_all(&full)
+        } else {
+            std::fs::remove_file(&full)
+        };
+        r.map_err(io_error)
+    }
+
+    fn rename(&self, path: &[String], name: &str) -> Result<(), FileError> {
+        if !valid_local_name(name) {
+            return Err(FileError::Invalid);
+        }
+        let full = self.resolve_item(path)?;
+        let dir = full.parent().ok_or(FileError::Invalid)?;
+        let target = dir.join(name);
+        if target == full {
+            return Ok(());
+        }
+        // 重名的一律不覆盖（和上传的 overwrite 不同：改名是界面里当场做的，界面先问过用户）
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(FileError::AlreadyExists);
+        }
+        std::fs::rename(&full, &target).map_err(io_error)
     }
 }
 
@@ -469,6 +525,50 @@ mod tests {
         assert_eq!((c.finish)(true).err(), Some(FileError::AlreadyExists));
         assert_eq!(std::fs::read(dir.join("race.txt")).unwrap(), b"theirs");
         assert!(temps(&dir).is_empty());
+    }
+
+    /// 面板里的一项删掉、改名（被控端的文件面板）：目录连里面一起删；重名的不改；
+    /// 公告外面的、不合规矩的名字都不行
+    #[test]
+    fn remove_and_rename_panel_items() {
+        let t = Temp::new("edit");
+        let dir = t.0.join("d");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), b"b").unwrap();
+        std::fs::write(t.0.join("secret.txt"), b"no").unwrap();
+        let fs = LocalFs::panel(vec![(dir.clone(), "d".to_string())]);
+
+        // 改名：同一个目录里
+        fs.rename(&p(&["d", "a.txt"]), "c.txt").unwrap();
+        assert!(!dir.join("a.txt").exists());
+        assert_eq!(std::fs::read(dir.join("c.txt")).unwrap(), b"a");
+        // 重名的不改（同一个目录里已经有叫 sub 的目录）
+        assert_eq!(
+            fs.rename(&p(&["d", "c.txt"]), "sub").err(),
+            Some(FileError::AlreadyExists)
+        );
+        // 名字不合规矩的
+        assert_eq!(
+            fs.rename(&p(&["d", "c.txt"]), "x/y").err(),
+            Some(FileError::Invalid)
+        );
+        // 公告外面的
+        assert_eq!(
+            fs.remove(&p(&["secret.txt"])).err(),
+            Some(FileError::NotFound)
+        );
+        // 删目录：连里面一起
+        fs.remove(&p(&["d", "sub"])).unwrap();
+        assert!(!dir.join("sub").exists());
+        // 删文件
+        fs.remove(&p(&["d", "c.txt"])).unwrap();
+        assert!(!dir.join("c.txt").exists());
+        // 删过一次的再来一遍：没有了
+        assert_eq!(
+            fs.remove(&p(&["d", "c.txt"])).err(),
+            Some(FileError::NotFound)
+        );
     }
 
     #[test]

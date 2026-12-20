@@ -85,6 +85,17 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<CreatedUpload, FileError> {
         Err(FileError::Denied)
     }
+
+    /// 删掉一项（被控端的文件面板，见 `airhand_proto::files` 的"文件面板"）：`path` 第一段是公告里的
+    /// 一项；文件、链接删它自己，目录连里面一起删。默认不支持（图片公告之类的没有可删的东西）
+    fn remove(&self, _path: &[String]) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
+
+    /// 把一项改名为 `name`（被控端的文件面板，同一个目录里）。默认不支持
+    fn rename(&self, _path: &[String], _name: &str) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
 }
 
 /// 只有目录公告能授权访问子路径；访问公告项本身时，类型也必须和公告时一致。
@@ -202,6 +213,12 @@ impl Files {
         upload::cancel(&self.0, upload);
     }
 
+    /// 被控端：正在上传的都停下（本机用户关掉了"允许文件传输"：权限撤了就不能再写盘，
+    /// 临时文件由登记的 Drop 清掉），并把"没权限"告诉控制端
+    pub fn cancel_uploads(&self) {
+        upload::deny(&self.0);
+    }
+
     /// 本机剪贴板里有了这些文件：公告给对方（之前的公告作废，正在取的照样给完）。返回公告的编号；
     /// 一项都没有时不公告（`None`）
     pub fn offer(&self, provider: Arc<dyn Provider>) -> Option<u32> {
@@ -236,7 +253,8 @@ impl Files {
     }
 
     /// 控制端：把本机文件上传到对方面板正在浏览的目录（`dir` 的第一段是公告里的一项）。
-    /// 返回上传的编号（`None`：没开始，原因已经告诉用户了）
+    /// 返回上传的编号（`None`：没开始——会话结束了不通知；名字、路径不合规矩或者
+    /// 超过了中转限额时，原因经通知告诉用户）
     pub fn upload(
         &self,
         source: UploadSource,
@@ -341,6 +359,14 @@ impl Files {
                 overwrite,
             } => upload::start(&self.0, upload, dir, name, size, overwrite),
             FileMsg::UploadReady { upload } => upload::ready(&self.0, upload),
+            FileMsg::Rename {
+                req,
+                clip,
+                path,
+                name,
+            } => serve::rename(&self.0, req, clip, path, name),
+            FileMsg::Remove { req, clip, path } => serve::remove(&self.0, req, clip, path),
+            FileMsg::Done { req, error } => fetch::done(&self.0, req, error),
         }
         None
     }

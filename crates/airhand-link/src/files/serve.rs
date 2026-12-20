@@ -219,6 +219,70 @@ fn find(
     Ok(offer.clone())
 }
 
+/// 重命名、删除（见模块说明的"文件面板"）只认面板公告：剪贴板的公告是用户复制出来的快照，
+/// 删它等于删对方剪贴板里的东西，不做。最上层那一项文件、目录都行；子路径要求最上层是目录
+fn find_op(inner: &Inner, clip: u32, path: &[String]) -> Result<Arc<Offer>, FileError> {
+    if !valid_path(path) {
+        return Err(FileError::Invalid);
+    }
+    let l = inner.local.lock().unwrap();
+    let offer = l
+        .panel
+        .as_ref()
+        .filter(|o| o.clip == clip)
+        .cloned()
+        .ok_or(FileError::Expired)?;
+    if !offer
+        .items
+        .iter()
+        .any(|i| {
+            i.path.len() == 1
+                && i.path[0] == path[0]
+                && (path.len() == 1 || i.kind == FileKind::Dir)
+        })
+    {
+        return Err(FileError::NotFound);
+    }
+    Ok(offer)
+}
+
+/// 重命名、删除的共同部分：请 [`Provider`] 做（阻塞的，挪进 `spawn_blocking`），做完回答 [`FileMsg::Done`]。
+/// 面板撤下了（公告没了）就不回答：取的一方的登记跟着会话结束清掉
+fn edit(inner: &Arc<Inner>, req: u32, clip: u32, path: Vec<String>, rename: Option<String>) {
+    let offer = match find_op(inner, clip, &path) {
+        Ok(o) => o,
+        Err(e) => return inner.send(FileMsg::Done { req, error: Some(e) }),
+    };
+    let inner = inner.clone();
+    inner.rt.clone().spawn(async move {
+        let error = {
+            let offer = offer.clone();
+            let (path, rename) = (path.clone(), rename.clone());
+            tokio::task::spawn_blocking(move || match rename {
+                Some(name) => offer.provider.rename(&path, &name),
+                None => offer.provider.remove(&path),
+            })
+            .await
+            .unwrap_or(Err(FileError::Io))
+            .err()
+        };
+        if inner.local.lock().unwrap().panel.as_ref().map(|o| o.clip) != Some(clip) {
+            return;
+        }
+        inner.send(FileMsg::Done { req, error });
+    });
+}
+
+/// 被控端：把面板公告 `clip` 里的 `path` 改名为 `name`（见模块说明的"文件面板"）
+pub(super) fn rename(inner: &Arc<Inner>, req: u32, clip: u32, path: Vec<String>, name: String) {
+    edit(inner, req, clip, path, Some(name));
+}
+
+/// 被控端：删掉面板公告 `clip` 里的 `path`（文件、链接删它自己，目录连里面一起删）
+pub(super) fn remove(inner: &Arc<Inner>, req: u32, clip: u32, path: Vec<String>) {
+    edit(inner, req, clip, path, None);
+}
+
 pub(super) fn list(
     inner: &Arc<Inner>,
     req: u32,

@@ -25,7 +25,9 @@
 //! * 被控端以 SYSTEM 身份运行在用户的会话里，才能采集和操作 UAC 确认框、锁屏和登录界面（它们在安全桌面上，
 //!   见 `host::desktop`）。服务跟着"控制台会话"走：切换用户、注销时把被控端挪到新的控制台会话里；
 //! * 托盘经命名管道（[`ipc`]）显示被控端的状态、发送命令（断开控制端、更换控制码、开机自动启动）；
-//! * 托盘和服务同进同退：打开 Airhand 时启动服务，托盘"退出"时停止服务；服务停止（或者被卸载）时托盘也退出；
+//! * 托盘和服务联动：打开 Airhand 时启动服务，托盘"退出"时停止服务；服务停止、重启时托盘不退，
+//!   重连循环在服务回来后自动接上（见 [`ipc`]）；托盘没连着而文件传输的请求到了时，被控端把托盘
+//!   拉起来（见 [`launch`]）；
 //! * 开机自动启动（`config.toml` 的 `autostart`，托盘里可以切换）= 服务的启动类型为"自动" + 登录时启动托盘
 //!   （`HKLM\...\Run` 里的 `Airhand`）。在任务管理器的"启动应用"里禁用过它的话，托盘里打开时一并恢复
 //!   （见 [`STARTUP_APPROVED_KEY`]）。关闭后只在当前控制台会话的托盘连着时运行被控端（见 [`ipc::Listener`]）；
@@ -39,13 +41,17 @@
 mod agent;
 pub mod clip;
 pub mod ipc;
+pub mod launch;
+pub mod panel;
+mod pipe;
 mod service;
 pub mod user;
 
 /// 本进程是服务里的被控端（`--agent`，SYSTEM）
 static AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// 本进程是服务里的被控端（`--agent`）：以 SYSTEM 身份运行，剪贴板里的文件交给托盘（见 [`clip`]）
+/// 本进程是服务里的被控端（`--agent`）：以 SYSTEM 身份运行，剪贴板里的文件和文件面板交给托盘
+/// （见 [`clip`]、[`panel`]）
 pub fn is_agent() -> bool {
     AGENT.load(std::sync::atomic::Ordering::Relaxed)
 }

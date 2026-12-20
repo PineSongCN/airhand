@@ -27,8 +27,10 @@ export type LocalNotice =
   | { kind: "fileError"; name: string; error: FileError }
   /** 对方的版本旧，不支持剪贴板里的文件 */
   | { kind: "filesUnsupported" }
-  /** 文件面板开不了（对方没允许文件传输、版本旧等） */
-  | { kind: "filePanelFailed"; error: FileError }
+  /** 文件面板开不了（对方没允许文件传输、版本旧等）；detail 是本机失败时附上的技术信息（如 RPC 的错误串） */
+  | { kind: "filePanelFailed"; error: FileError; detail?: string }
+  /** 对方是手机（airhand-mobile 没实现文件面板）：不等超时，直接说明 */
+  | { kind: "filePanelUnsupported" }
   /** 在这里的手柄上按了按钮，对方却接不了手柄（为什么见 gamepadHint） */
   | { kind: "gamepadUnavailable"; state: GamepadSupport; platform: Platform | null; detail: string | null };
 
@@ -76,7 +78,8 @@ export function noticeText(n: SessionNotice, platform: Platform | null = null): 
     return t(n.screen ? "notice.waylandWaiting" : "notice.waylandInput");
   }
   if (n.kind === "fileError") return t("notice.fileError", { name: n.name, reason: t(`fileError.${n.error}` as const) });
-  if (n.kind === "filePanelFailed") return t("notice.filePanelFailed", { reason: t(`fileError.${n.error}` as const) });
+  if (n.kind === "filePanelFailed")
+    return t("notice.filePanelFailed", { reason: n.detail ?? t(`fileError.${n.error}` as const) });
   if (n.kind === "gamepadUnavailable") {
     return t("notice.gamepadUnavailable", { reason: gamepadHint(n.state, n.platform, n.detail) });
   }

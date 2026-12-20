@@ -163,11 +163,6 @@ impl Gate for DesktopGate {
         super::terminal::allowed()
     }
 
-    /// 文件传输（文件面板）：本机用户没关掉就提供（见 `host::file_panel`）
-    fn file_transfer(&self) -> bool {
-        super::file_panel::allowed()
-    }
-
     fn extension(&self) -> bool {
         super::virtual_display::available()
     }

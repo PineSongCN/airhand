@@ -781,11 +781,6 @@ pub trait Gate: Send + Sync + 'static {
     fn terminal(&self) -> bool {
         false
     }
-    /// 本机提供文件传输（文件面板，见 `airhand_proto::files` 的"文件面板"）：不提供时拒绝打开文件面板。
-    /// 默认不提供
-    fn file_transfer(&self) -> bool {
-        false
-    }
     /// 必须有独立窗口采集路径，不能退回显示器采集。
     fn application(&self) -> bool {
         false

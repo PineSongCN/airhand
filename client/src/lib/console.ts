@@ -549,6 +549,18 @@ export class ConsoleLink {
     return this.call("panelCancel", { sid, upload });
   }
 
+  /** 把被控端正浏览的目录里的一项改名（同一个目录里）；对方报失败原因时 reject（和 remoteList 一个口径） */
+  async panelRename(sid: number, clip: number, path: string[], name: string): Promise<void> {
+    const r = await this.call<{ error: FileError | null }>("panelRename", { sid, clip, path, name });
+    if (r.error) throw r.error;
+  }
+
+  /** 删掉被控端正浏览的目录里的一项；对方报失败原因时 reject（和 remoteList 一个口径） */
+  async panelRemove(sid: number, clip: number, path: string[]): Promise<void> {
+    const r = await this.call<{ error: FileError | null }>("panelRemove", { sid, clip, path });
+    if (r.error) throw r.error;
+  }
+
   /** 对会话的操作。输入这类高频消息不等回复 */
   command(c: Command): Promise<void> {
     switch (c.cmd) {
