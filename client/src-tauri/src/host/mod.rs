@@ -30,6 +30,8 @@ pub(crate) mod sck;
 mod session;
 pub(crate) mod terminal;
 #[cfg(windows)]
+pub(crate) mod unlock;
+#[cfg(windows)]
 pub(crate) mod user_process;
 pub mod virtual_display;
 #[cfg(target_os = "linux")]

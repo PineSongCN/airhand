@@ -192,6 +192,43 @@ impl ClipboardImageMode {
     }
 }
 
+/// 远程解锁锁屏时先试哪种凭据（控制端的 `[[device_unlock]]`，见 `crate::devices`）。
+/// 模板里没有它：在"我的设备"里改某台设备的解锁设置时写入
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnlockMethodPref {
+    /// 先试密码，不对再试 PIN（只设了一种时就是那一种）
+    #[default]
+    Auto,
+    /// 先试 PIN，不对再试密码
+    PinFirst,
+    /// 只试密码
+    PasswordOnly,
+    /// 只试 PIN
+    PinOnly,
+}
+
+impl UnlockMethodPref {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PinFirst => "pinFirst",
+            Self::PasswordOnly => "passwordOnly",
+            Self::PinOnly => "pinOnly",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.trim() {
+            "auto" => Some(Self::Auto),
+            "pinFirst" => Some(Self::PinFirst),
+            "passwordOnly" => Some(Self::PasswordOnly),
+            "pinOnly" => Some(Self::PinOnly),
+            _ => None,
+        }
+    }
+}
+
 /// 进程启动时读到的配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -1109,7 +1146,7 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
             doc[key] = item.clone();
         }
     }
-    for key in ["paired", "relay", "device"] {
+    for key in ["paired", "relay", "device", "device_unlock"] {
         if let Some(item) = old.get(key).filter(|i| i.is_array_of_tables()) {
             doc[key] = item.clone();
         }
@@ -1851,6 +1888,43 @@ fn put_devices(doc: &mut DocumentMut, list: &[crate::devices::Device]) {
     }
 }
 
+/// 保存控制台的解锁设置（"我的设备"里改的）：整个 `[[device_unlock]]` 换成 `list`
+/// （[`crate::devices::merge_unlock`] 整理过的，`code`、密码和 PIN 已经加密）
+pub fn save_device_unlock(list: &[crate::devices::UnlockEntry]) -> Result<()> {
+    edit(|doc| {
+        put_device_unlock(doc, list);
+        Ok(())
+    })
+}
+
+fn put_device_unlock(doc: &mut DocumentMut, list: &[crate::devices::UnlockEntry]) {
+    let mut arr = toml_edit::ArrayOfTables::new();
+    for t in list
+        .iter()
+        .take(crate::devices::MAX_IN_FILE)
+        .filter_map(crate::devices::unlock_to_table)
+    {
+        arr.push(t);
+    }
+    if let Some(first) = arr.get_mut(0) {
+        first
+            .decor_mut()
+            .set_prefix(format!("\n{}", device_unlock_comment()));
+    }
+    doc.remove("device_unlock");
+    if !arr.is_empty() {
+        doc.insert("device_unlock", Item::ArrayOfTables(arr));
+    }
+}
+
+/// 写在第一项解锁设置前面的说明
+fn device_unlock_comment() -> String {
+    tr!(
+        "# 每台设备的远程解锁设置（控制端这边存的，用于 Windows 被控端的锁屏）：method 是试凭据的先后\n# （\"auto\" 先密码、\"pinFirst\" 先 PIN、\"passwordOnly\" / \"pinOnly\" 只试一种），auto 是发现锁屏时自动试一次。\n# code / password / pin 用你的 Windows 账户加密过，别的账户、别的电脑解不开。在\"我的设备\"里修改\n",
+        "# Per-device remote unlock settings (stored on the controller side, for the lock screen of Windows hosts): method is the order to try credentials\n# (\"auto\" password first, \"pinFirst\" PIN first, \"passwordOnly\" / \"pinOnly\" to try only one); auto tries once when a lock screen is found.\n# code / password / pin are encrypted with your Windows account; other accounts and computers can't read them. Changed in \"My devices\"\n"
+    )
+}
+
 // ───────────────────────────── 端到端加密的身份和配对 ─────────────────────────────
 
 pub use airhand_link::host::{Paired, PairingState};
@@ -2091,6 +2165,8 @@ pub(crate) mod secret {
         Pairing,
         /// 控制台的身份密钥（Windows：用户的 DPAPI）
         ControllerKey,
+        /// 控制端存的解锁凭据：密码 / PIN（Windows：保存它的用户的 DPAPI，见 `crate::devices`）
+        Unlock,
     }
 
     #[cfg(windows)]
@@ -2099,6 +2175,7 @@ pub(crate) mod secret {
             Kind::HostKey => b"airhand host identity v1",
             Kind::Pairing => b"airhand pairing code v1",
             Kind::ControllerKey => b"airhand console identity v1",
+            Kind::Unlock => b"airhand unlock credentials v1",
         }
     }
 

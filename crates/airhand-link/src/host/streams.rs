@@ -33,7 +33,7 @@ use tracing::{debug, info, warn};
 use super::Incoming;
 use super::clock::InputClock;
 use super::queue::{self, Outbox};
-use super::session::{Acks, MicSink, Request};
+use super::session::{Acks, MicSink, Request, UnlockRequest};
 use super::write::{FrameStreams, Writers, write_all};
 use crate::audio::Unbundler;
 use crate::direct;
@@ -316,6 +316,17 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::RemoveVirtualDisplay { index } => Request::RemoveVirtualDisplay(index),
         ControllerMsg::Terminal(Some(t)) => Request::Terminal(t),
         ControllerMsg::FilePanel(Some(p)) => Request::FilePanel(p),
+        ControllerMsg::Unlock {
+            method,
+            password,
+            pin,
+            order,
+        } => Request::Unlock(UnlockRequest {
+            method,
+            password,
+            pin,
+            order,
+        }),
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）；对方版本新增的消息跳过
         ControllerMsg::Direct(_)
         | ControllerMsg::Files(_)

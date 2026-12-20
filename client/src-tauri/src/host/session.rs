@@ -48,6 +48,8 @@ use super::input::InjectorThread;
 use super::mic::{self, MicInput, MicLease, MicSession};
 use super::pipeline::{self, Pipeline};
 use super::power::{self, Awake};
+#[cfg(windows)]
+use super::unlock::{self, UnlockState};
 use super::virtual_display::{self, Lease, Privacy, VirtualScreen};
 #[cfg(target_os = "linux")]
 use super::wayland;
@@ -79,6 +81,9 @@ const WAKE_WAIT: Duration = Duration::from_secs(3);
 const AWDL_CHECK: Duration = Duration::from_secs(5);
 /// 接不了手柄（缺驱动、没有权限）时隔多久再看一次，例如对方刚装好 usbip-win2
 const GAMEPAD_CHECK: Duration = Duration::from_secs(5);
+/// Windows：多久看一次锁屏状态（见 [`unlock`]）
+#[cfg(windows)]
+const LOCK_CHECK: Duration = unlock::POLL;
 
 /// 显示器列表变了之后，每一路画面看的显示器在新列表里的序号：按名字找（插拔别的显示器时序号可能变），
 /// 找不到（被拔掉了）的那一路不要了；一路都不剩就改看主显示器（新列表的第一个，见 [`resolve_view`]）。
@@ -396,6 +401,12 @@ struct Desktop {
     gamepad_sent: Option<gamepad::Status>,
     /// 接不了手柄（缺驱动、没有权限）时定时再看看
     gamepad_tick: Interval,
+    /// Windows：锁屏状态和远程解锁（见 [`unlock`]）
+    #[cfg(windows)]
+    unlock: UnlockState,
+    /// Windows：定时看锁屏状态（见 [`unlock`]）
+    #[cfg(windows)]
+    lock_tick: Interval,
 }
 
 /// 控制端的麦克风（见 [`super::mic`]）
@@ -455,6 +466,9 @@ enum Tick {
     GamepadCheck,
     /// "允许文件传输"变了（本机用户在托盘里关掉的：撤下开着的面板）
     FilePanel,
+    /// Windows：锁屏状态变了（见 [`unlock`]）
+    #[cfg(windows)]
+    Lock,
 }
 
 impl Desktop {
@@ -535,7 +549,22 @@ impl Desktop {
             }),
             awdl_told: false,
             presence,
+            #[cfg(windows)]
+            unlock: UnlockState::new(),
+            #[cfg(windows)]
+            lock_tick: ticker(LOCK_CHECK),
         }
+    }
+
+    /// 告诉控制端现在的锁屏状态（见 [`unlock`]）。只发一次（会话开始），之后由 `Tick::Lock` 接着报。
+    /// 解不解锁、按什么顺序、用什么凭据都由控制端决定（它按设备存着自己的设置），被控端不自动起解锁
+    #[cfg(windows)]
+    fn send_lock(&mut self) -> Result<()> {
+        let locked = crate::host::desktop::lock_screen();
+        self.unlock.sent = Some(locked);
+        // method 留给旧控制端（它们按被控端报的方式试）：新版被控端不猜，发 None
+        self.out.send(&HostMsg::Lock { locked, method: None })?;
+        Ok(())
     }
 
     /// 告诉控制端防窥模式现在怎么样（和上次说的一样就不说了；这个平台没有防窥模式就不说）
@@ -1095,6 +1124,9 @@ impl Platform for Desktop {
         if start.audio && !waiting {
             self.subscribe_audio()?;
         }
+        // Windows：开始就告诉控制端锁屏状态（锁着的话控制端马上显示"解锁"；之后状态变了 poll 再报）
+        #[cfg(windows)]
+        self.send_lock()?;
         if self.view_only {
             return Ok(());
         }
@@ -1206,6 +1238,9 @@ impl Platform for Desktop {
             Request::Input(_) if self.extension.is_some() && self.view.is_empty() => {}
             // 只有 ScreenCast 的会话只能看，手柄和麦克风也不能用来操作本机。
             Request::Input(_) | Request::Mic(_) if self.injector.is_none() => {}
+            // 解锁要注入按键：注入线程没起来（线程起不来、仅观看的会话到不了这里）就什么也不做
+            #[cfg(windows)]
+            Request::Unlock(_) if self.injector.is_none() => {}
             Request::Camera(_) | Request::CameraFrame { .. }
                 if self.injector.is_none() || self.view_only || self.extension.is_some() => {}
             Request::Camera(0) => self.camera = None,
@@ -1435,6 +1470,13 @@ impl Platform for Desktop {
                     }
                 }
             },
+            // 控制端请被控端解锁锁屏（见 super::unlock）：凭据和顺序随请求来（控制端自己存的），
+            // 锁屏状态由 poll 定时报，这里只管"解"。仅观看的会话到不了这里（airhand-link 不放行 Request::Unlock）
+            #[cfg(windows)]
+            Request::Unlock(req) => {
+                let displays = self.stream_displays();
+                self.unlock.request(&self.out, &displays, req);
+            }
             Request::Mic(enabled) => {
                 self.mic.wanted = enabled;
                 if enabled && self.mic.lease.is_none() {
@@ -1456,6 +1498,16 @@ impl Platform for Desktop {
             if let Some(sharing) = &mut self.sharing {
                 return Tick::Wayland(sharing.next().await);
             }
+            std::future::pending().await
+        };
+        // Windows：定时看锁屏状态（见 super::unlock）。别的平台没有这一项，永远不醒
+        let lock = async {
+            #[cfg(windows)]
+            {
+                self.lock_tick.tick().await;
+                Tick::Lock
+            }
+            #[cfg(not(windows))]
             std::future::pending().await
         };
         tokio::select! {
@@ -1485,6 +1537,9 @@ impl Platform for Desktop {
             _ = self.gamepad_tick.tick(), if self.gamepad_sent.as_ref().is_some_and(gamepad::missing) => {
                 Tick::GamepadCheck
             }
+            // 锁屏状态（见 super::unlock）。仅观看的会话也报（控制端要显示"被控端锁屏了"），
+            // 但注入了解不了锁：请求在 request() 里被拦下
+            event = lock => event,
         }
     }
 
@@ -1632,6 +1687,11 @@ impl Platform for Desktop {
             Tick::GamepadCheck => {
                 let _ = tokio::task::spawn_blocking(gamepad::probe).await;
             }
+            // 锁屏状态变了告诉控制端；解不解锁由控制端决定（见 super::unlock）
+            #[cfg(windows)]
+            Tick::Lock => {
+                self.unlock.poll(&self.out);
+            }
             // 插上 / 拔掉网线、暂停 / 恢复了 AWDL：提示控制端，或者撤下提示
             Tick::Awdl => {
                 let active = tokio::task::spawn_blocking(super::awdl_hint)
@@ -1675,6 +1735,9 @@ impl Platform for Desktop {
         if let Some(injector) = &mut self.injector {
             injector.cancel();
         }
+        // 解锁线程停下来，不再往下注入（见 super::unlock）
+        #[cfg(windows)]
+        self.unlock.cancel();
         #[cfg(target_os = "linux")]
         {
             self.sharing = None;

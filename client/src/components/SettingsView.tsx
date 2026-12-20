@@ -561,6 +561,60 @@ function HostPage({ host }: { host: HostState }) {
   );
 }
 
+// ───────────────────────── 远程解锁 ─────────────────────────
+
+/**
+ * 一条凭据（密码 / PIN）的录入行：失焦才发；"存没存"变了之后清空输入框。
+ * 远程解锁的设置在 DeviceUnlockDialog 里（控制端按设备存，见 lib/api.ts 的 DeviceUnlockItem）
+ */
+export function CredRow({ title, hint, stored, placeholderStored, placeholderNew, emptyLabel, numeric, disabled, onText }: {
+  title: string;
+  hint: string;
+  stored: boolean;
+  placeholderStored: string;
+  placeholderNew: string;
+  emptyLabel: string;
+  numeric?: boolean;
+  disabled?: boolean;
+  onText: (text: string) => void;
+}) {
+  const id = useId();
+  const [text, setText] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const edited = useRef(false);
+  // 发出去时的"存没存"。之后它变了（服务端确认收到）就把输入框清掉；没变（发失败）输入留着
+  const sentStored = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (sentStored.current !== null && sentStored.current !== stored) {
+      sentStored.current = null;
+      setDirty(false);
+      setText("");
+      edited.current = false;
+    }
+  }, [stored]);
+  return (
+    <Row title={title} desc={<span id={id}>{hint}</span>} stack>
+      <input
+        type="password" className="text-input" autoComplete="new-password"
+        inputMode={numeric ? "numeric" : undefined}
+        disabled={disabled}
+        value={text}
+        placeholder={stored ? placeholderStored : placeholderNew}
+        aria-describedby={id}
+        onChange={(e) => { edited.current = true; setText(e.target.value); }}
+        onBlur={() => {
+          if (!edited.current) return;
+          edited.current = false;
+          sentStored.current = stored;
+          setDirty(false);
+          onText(text);
+        }}
+      />
+      {!stored && !dirty && <div className="row-status">{emptyLabel}</div>}
+    </Row>
+  );
+}
+
 /** WebView 在当前用户下解码、缩小并去掉元数据。只把 RGBA8 PNG 交给被控端，不传路径。 */
 async function privacyImage(file: File): Promise<string> {
   const png = await localImage(file, "image/png");

@@ -361,6 +361,25 @@ pub enum HostMsg {
     /// 文件面板（见 [`crate::files`]）：开好了还是开不了。不认识的（对方版本新增的）是 `None`：跳过
     #[n(28)]
     FilePanel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FilePanelEvent>),
+    /// 被控端在不在锁屏 / 登录界面（Windows 的安全桌面）。会话开始发一次，之后状态变了再发。
+    /// `method`：旧版被控端按它自己保存的凭据给出打算用的方式。凭据现在存在控制端（按设备保存，
+    /// 随 [`ControllerMsg::Unlock`] 发来），被控端不知道方式，新版发 `None`；控制端按自己的设置定
+    #[n(29)]
+    Lock {
+        #[n(0)]
+        locked: bool,
+        #[cbor(n(1), skip_if = "Option::is_none")]
+        method: Option<UnlockMethod>,
+    },
+    /// 一次远程解锁的结果（自动的或控制端请求的，见 [`ControllerMsg::Unlock`]）。
+    /// `ok` 为 false 时凭据不对或者被控端中途锁了回去；`method` 是这次用的方式
+    #[n(30)]
+    UnlockResult {
+        #[n(0)]
+        ok: bool,
+        #[n(1)]
+        method: UnlockMethod,
+    },
 }
 
 open_enum! {
@@ -671,8 +690,24 @@ impl HostMsg {
             | HostMsg::Gamepad { .. }
             | HostMsg::Rumble { .. }
             | HostMsg::Terminal(_)
-            | HostMsg::FilePanel(_) => SessionLane::Control,
+            | HostMsg::FilePanel(_)
+            | HostMsg::Lock { .. }
+            | HostMsg::UnlockResult { .. } => SessionLane::Control,
         }
+    }
+}
+
+/// 解锁凭据（密码 / PIN）的长度上限（字符）：控制端和被控端都按它截，超长的当作没存
+pub const MAX_UNLOCK_CRED: usize = 256;
+
+open_enum! {
+    /// 解锁 Windows 锁屏用的方式（见 [`HostMsg::Lock`]、[`ControllerMsg::Unlock`]）。
+    /// 不认识的值（对方版本新增的）控制端当作不知道
+    pub enum UnlockMethod {
+        /// Windows 账户密码（登录界面的密码框）
+        Password = 0 => "password",
+        /// PIN（登录界面的数字框，很多机器只认小键盘的数字键）
+        Pin = 1 => "pin",
     }
 }
 
@@ -1184,6 +1219,24 @@ pub enum ControllerMsg {
     /// 文件面板的开和关（见 [`crate::files`]）。不认识的（对方版本新增的）是 `None`：跳过
     #[n(25)]
     FilePanel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FilePanelRequest>),
+    /// 请被控端解锁锁屏（见 [`HostMsg::Lock`]）。凭据存在控制端（按设备保存，Windows 上 DPAPI 加密），
+    /// 走端到端加密的会话随这条消息发来，被控端只用、不存。结果以 [`HostMsg::UnlockResult`] 回：
+    /// 不在锁屏、没带凭据时直接回结果。`order` 是要试的先后（控制端按它存的偏好和凭据排好）；
+    /// `method` 是旧版控制端的字段（指定的那一种），也是 `order` 的第一个（给旧版被控端看）
+    #[n(26)]
+    Unlock {
+        #[cbor(n(0), skip_if = "Option::is_none")]
+        method: Option<UnlockMethod>,
+        /// Windows 账户密码（明文，只在端到端加密的会话里走）
+        #[cbor(n(1), skip_if = "Option::is_none")]
+        password: Option<String>,
+        /// PIN（同上）
+        #[cbor(n(2), skip_if = "Option::is_none")]
+        pin: Option<String>,
+        /// 要试的先后（按控制端的偏好和存了的凭据排好；没有就不解）
+        #[cbor(n(3), skip_if = "Option::is_none")]
+        order: Option<Vec<UnlockMethod>>,
+    },
 }
 
 impl ControllerMsg {
@@ -1212,7 +1265,8 @@ impl ControllerMsg {
             | Self::AddVirtualDisplay
             | Self::RemoveVirtualDisplay { .. }
             | Self::Terminal(_)
-            | Self::FilePanel(_) => SessionLane::Control,
+            | Self::FilePanel(_)
+            | Self::Unlock { .. } => SessionLane::Control,
         }
     }
 }

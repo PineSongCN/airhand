@@ -96,6 +96,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
           : c.cmd === "annotate" ? [c.cmd, c.sid, c.generation, plain(c.action)]
           : c.cmd === "orientExtension" ? [c.cmd, c.sid, c.landscape]
           : c.cmd === "privacy" || c.cmd === "extend" || c.cmd === "hostMute" || c.cmd === "viewOnly" ? [c.cmd, c.sid, c.on]
+          : c.cmd === "unlock" ? [c.cmd, c.sid, c.order, c.password ?? null, c.pin ?? null]
           : c.cmd === "view" ? [c.cmd, c.sid, plain(c.streams)]
           : c.cmd === "application" ? [c.cmd, c.sid, c.window, ...(c.size ? [plain(c.size)] : [])]
           : [c.cmd, c.sid],
@@ -2463,4 +2464,73 @@ test("虚拟屏等待状态：上限以对方声明的能力为准，断开和�
   assert.equal(s.addingVirtualDisplay, false);
   s.addVirtualDisplay();
   assert.equal(added().length, 2, "到上限不该再发命令");
+});
+
+test("锁屏：连上后发现锁屏按设备设置自动试一次解锁，凭据随命令发来；失败不自动重试，解锁清掉后能再试", async () => {
+  const h = sessionHarness(async () => granted);
+  const s = h.create("desktop");
+  let creds: any = { auto: true, order: ["password"], password: "pw", pin: null };
+  h.sandbox.api.deviceUnlockCreds = async (server: string, code: string) => {
+    h.calls.push(["creds", server, code]);
+    return creds;
+  };
+  await s.start();
+  h.event(windowsHello);
+  s.state = "live";
+  assert.equal(s.sid, 7);
+  const unlocks = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "unlock");
+  // 锁屏出现：自动试一次，凭据按设备取（控制端这边存的），随命令发给被控端
+  h.event({ type: "lock", locked: true });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(s.locked, true);
+  assert.equal(s.unlocking, true, "还在等被控端的结果");
+  assert.ok(h.calls.some((c) => Array.isArray(c) && c[0] === "creds" && c[1] === "a:4433" && c[2] === "123456"));
+  assert.deepEqual(unlocks(), [["unlock", 7, ["password"], "pw", null]]);
+  // 失败：横幅里提示；同一轮锁屏再上报也不自动重试（连着输错会触发账户锁定策略）
+  h.event({ type: "unlockResult", ok: false });
+  assert.equal(s.unlocking, false);
+  assert.equal(s.unlockFailed, true);
+  h.event({ type: "lock", locked: true });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(unlocks().length, 1);
+  // 解锁清掉这一轮：失败提示、"试过了"都没了，再锁还能自动试
+  h.event({ type: "lock", locked: false });
+  assert.equal(s.unlockFailed, false);
+  assert.equal(s.unlocking, false);
+  h.event({ type: "lock", locked: true });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(unlocks().length, 2);
+  s.dispose();
+});
+
+test("解锁：设备没开自动解锁就不自作主张；手点的没存凭据时提示失败，自动试的安静退回", async () => {
+  const h = sessionHarness(async () => granted);
+  const s = h.create("desktop");
+  let creds: any = { auto: false, order: ["pin"], password: null, pin: "1234" };
+  h.sandbox.api.deviceUnlockCreds = async () => creds;
+  await s.start();
+  h.event(windowsHello);
+  s.state = "live";
+  const unlocks = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "unlock");
+  // 自动解锁关着：发现锁屏不动它
+  h.event({ type: "lock", locked: true });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(unlocks(), []);
+  assert.equal(s.unlocking, false);
+  assert.equal(s.unlockFailed, false);
+  // 手点的照发：顺序、凭据随命令来
+  await s.unlock();
+  assert.deepEqual(unlocks(), [["unlock", 7, ["pin"], null, "1234"]]);
+  // 没存过凭据：自动试的安静退回、不算失败（横幅里有设置入口），也不发命令
+  creds = null;
+  h.event({ type: "lock", locked: false });
+  h.event({ type: "lock", locked: true });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(unlocks().length, 1);
+  assert.equal(s.unlocking, false);
+  assert.equal(s.unlockFailed, false);
+  // 手点的告诉一声
+  await s.unlock();
+  assert.equal(s.unlockFailed, true);
+  s.dispose();
 });

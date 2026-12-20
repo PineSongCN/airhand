@@ -198,6 +198,23 @@ pub enum Request {
     /// 回答 `HostMsg::FilePanel`（[`airhand_proto::files::FilePanelEvent`] 的 Opened / Refused）。
     /// 仅观看时不允许（不在 [`Request::allowed_for_viewer`] 里）
     FilePanel(FilePanelRequest),
+    /// 请被控端解锁锁屏（见 `airhand_proto::session` 的"锁屏解锁"）：凭据存在控制端（按设备保存），
+    /// 随消息发来（[`UnlockRequest`]），被控端只用、不存。仅观看时不允许（不在 [`Request::allowed_for_viewer`] 里）
+    Unlock(UnlockRequest),
+}
+
+/// 一次远程解锁的请求（[`Request::Unlock`]）：控制端按它存的偏好和凭据排好 `order`，凭据明文随消息来
+/// （端到端加密的会话里走）。见 `airhand_proto::session` 的 [`airhand_proto::session::ControllerMsg::Unlock`]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UnlockRequest {
+    /// 控制端指定的方式（旧版字段；新版看 [`Self::order`]）
+    pub method: Option<airhand_proto::session::UnlockMethod>,
+    /// Windows 账户密码
+    pub password: Option<String>,
+    /// PIN
+    pub pin: Option<String>,
+    /// 要试的先后（没有就不解）
+    pub order: Option<Vec<airhand_proto::session::UnlockMethod>>,
 }
 
 impl Request {

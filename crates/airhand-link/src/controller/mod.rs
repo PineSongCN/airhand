@@ -99,7 +99,7 @@ use airhand_proto::handshake::{
 use airhand_proto::media;
 use airhand_proto::session::{
     Annotation, ControllerMsg, DeviceActionStatus, HostMsg, InputEvent, MAX_CLIPBOARD_TEXT,
-    QualitySettings, StreamView, VirtualDisplaySettings,
+    MAX_UNLOCK_CRED, QualitySettings, StreamView, UnlockMethod, VirtualDisplaySettings,
 };
 use airhand_proto::signal::{ClientMsg, ResumeToken, ServerMsg, SessionGrant, connect_outcome};
 use airhand_proto::terminal::{MAX_INPUT, Resume, TermRequest, TermSize};
@@ -362,6 +362,20 @@ pub enum Command {
     FilePanelClose {
         sid: u32,
     },
+    /// 请被控端解锁锁屏（见 [`SessionEvent::Lock`]）。凭据存在控制端（按设备保存），随消息发来：
+    /// `order` 是要试的先后，`password` / `pin` 是凭据（明文，只走端到端加密的会话）。
+    /// 结果以 [`SessionEvent::UnlockResult`] 来；不在锁屏、没带凭据时被控端直接回结果
+    Unlock {
+        sid: u32,
+        #[serde(default)]
+        method: Option<UnlockMethod>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        pin: Option<String>,
+        #[serde(default)]
+        order: Option<Vec<UnlockMethod>>,
+    },
 }
 
 /// 接回断线前的终端（[`Command::TerminalOpen`]）：`token` 是 [`SessionEvent::TerminalOpened`] 给的，
@@ -409,7 +423,8 @@ impl Command {
             | Command::TerminalAck { sid, .. }
             | Command::TerminalClose { sid, .. }
             | Command::FilePanelOpen { sid }
-            | Command::FilePanelClose { sid } => *sid,
+            | Command::FilePanelClose { sid }
+            | Command::Unlock { sid, .. } => *sid,
         }
     }
 }
@@ -1026,6 +1041,37 @@ impl ControllerService {
                     return Ok(());
                 }
                 return s.tx.send(ControllerMsg::FilePanel(Some(FilePanelRequest::Close)));
+            }
+            Command::Unlock {
+                sid,
+                method,
+                password,
+                pin,
+                order,
+            } => {
+                let sessions = self.inner.sessions.lock().unwrap();
+                let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                if s.tx.view_only() || s.terminal {
+                    return Ok(());
+                }
+                // 不认识的方式（界面的毛病）：当作没指定
+                let method = method.filter(|m| m.is_known());
+                // 凭据太长（界面的毛病）：当作没存
+                let cred = |c: Option<String>| {
+                    c.filter(|p| !p.is_empty() && p.chars().count() <= MAX_UNLOCK_CRED)
+                };
+                let order = order.map(|o| {
+                    o.into_iter()
+                        .filter(|m| m.is_known())
+                        .take(2)
+                        .collect::<Vec<_>>()
+                });
+                return s.tx.send(ControllerMsg::Unlock {
+                    method,
+                    password: cred(password),
+                    pin: cred(pin),
+                    order: order.filter(|o| !o.is_empty()),
+                });
             }
         };
         self.send(msg.0, msg.1)

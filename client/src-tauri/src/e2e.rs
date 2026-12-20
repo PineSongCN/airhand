@@ -468,6 +468,13 @@ async fn e2e_roundtrip() {
             }
             // 这个测试不插手柄，不会有震动
             HostMsg::Rumble { .. } => panic!("rumble without a gamepad"),
+            // 锁屏状态 / 远程解锁：这个测试不解锁（被控端锁着的话只报告状态）
+            HostMsg::Lock { locked, method } => {
+                println!("锁屏: {locked}, 打算用: {method:?}")
+            }
+            HostMsg::UnlockResult { ok, method } => {
+                println!("解锁结果: {ok}, 用的: {method:?}")
+            }
             // 桌面会话里不开终端
             HostMsg::Terminal(_) => panic!("a terminal message in a desktop session"),
             HostMsg::Applications { .. } => panic!("an app list in a desktop session"),

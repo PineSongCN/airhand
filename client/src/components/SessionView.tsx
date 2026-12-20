@@ -44,6 +44,7 @@ import {
   IconGamepad,
   IconGrid,
   IconKeyboard,
+  IconLock,
   IconMic,
   IconMicOff,
   IconMonitor,
@@ -64,6 +65,7 @@ import {
 } from "./Icons";
 import { Popover } from "./Popover";
 import { CustomShortcuts, KeyCaps } from "./CustomShortcuts";
+import { DeviceUnlockDialog } from "./DeviceUnlockDialog";
 
 import { RouteIndicator } from "./Route";
 import { SessionOverlay } from "./SessionOverlay";
@@ -178,6 +180,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const multi = useStore((st) => st.sessions.length > 1);
   const title = useSessionTitle(s);
   const [menu, setMenu] = useState<Menu>(null);
+  // 锁屏横幅里的"解锁设置"对话框（凭据按设备存在控制端，见 DeviceUnlockDialog）
+  const [unlockSettings, setUnlockSettings] = useState(false);
   // 键盘面板分两页：快捷键（发送动作）和设置（接管模式、修饰键映射）
   const [keysTab, setKeysTab] = useState<"shortcuts" | "settings">("shortcuts");
   // 标签条上左右方向键换页并移动焦点，Home / End 到首 / 末标签
@@ -914,6 +918,29 @@ export function SessionView({ s }: { s: RemoteSession }) {
             <IconWarn size={16} />
             <span role={s.privacyWarning ? "alert" : undefined}>{notice}</span>
           </button>
+        )}
+        {/* 被控端锁屏 / 登录界面（Windows 安全桌面）：自动解锁在跑就等着，否则给一个手动解锁的按钮。
+            仅观看、应用、扩展屏会话里被控端不接解锁命令，不给按钮；解锁设置（凭据存在控制端）横幅里也能改 */}
+        {live && !fileMode && s.locked && (
+          <div className="lock-banner" role="alert">
+            <IconLock size={16} />
+            <span>{s.unlocking ? t("session.unlocking") : t("session.lockedBanner")}</span>
+            {s.unlockFailed && <span className="unlock-failed">{t("session.unlockFailed")}</span>}
+            {!s.unlocking && !s.viewOnly && !s.application && !s.extension && (
+              <button type="button" className="primary-btn small" onClick={() => s.unlock()}>
+                {t("session.unlock")}
+              </button>
+            )}
+            {api.loadDeviceUnlocks && (
+              <button type="button" className="ghost-btn small" onClick={() => setUnlockSettings(true)}>
+                {t("session.unlockSettings")}
+              </button>
+            )}
+          </div>
+        )}
+        {unlockSettings && (
+          <DeviceUnlockDialog server={s.server} code={s.code} name={s.hostName || fmtCode(s.code)}
+            onClose={() => setUnlockSettings(false)} />
         )}
         {live && s.gamePaused && <div className="lock-hint">{t("session.clickToLock")}</div>}
         {s.remoteFiles && (

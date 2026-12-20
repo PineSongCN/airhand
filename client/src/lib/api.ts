@@ -424,6 +424,42 @@ export interface SavedDevice {
   hostKey: string | null;
 }
 
+/** 远程解锁锁屏时先试哪种凭据（与 Rust 端的 UnlockMethodPref、config.toml 的 `[[device_unlock]]` 对应） */
+export type UnlockMethodPref = "auto" | "pinFirst" | "passwordOnly" | "pinOnly";
+
+/**
+ * 一台设备的解锁设置（控制端这边存的，用于 Windows 被控端的锁屏；与 Rust 端 devices::DeviceUnlockView 对应）。
+ * 凭据本身不回传，只告诉界面存没存
+ */
+export interface DeviceUnlockView {
+  server: string;
+  code: string;
+  method: UnlockMethodPref;
+  /** 控制端连上、发现锁屏时自动试一次解锁 */
+  auto: boolean;
+  hasPassword: boolean;
+  hasPin: boolean;
+}
+
+/** 保存一项解锁设置（改一台设备的）。password / pin：没传（或 null）保持存了的，"" 去掉存的，文字换成它 */
+export interface DeviceUnlockItem {
+  server: string;
+  code: string;
+  method: UnlockMethodPref;
+  auto: boolean;
+  password?: string | null;
+  pin?: string | null;
+}
+
+/** 解锁一台设备要用的凭据（发解锁请求前按需取，只用、不存；与 Rust 端 devices::UnlockCreds 对应） */
+export interface UnlockCreds {
+  auto: boolean;
+  /** 试的先后（只列真的存了的凭据） */
+  order: UnlockMethod[];
+  password: string | null;
+  pin: string | null;
+}
+
 /**
  * 重连凭证（与 airhand_proto::signal::ResumeToken 对应，16 个字节）：连上时得到，会话断了之后重连时原样带上。
  * 带凭证的重连不会被服务器当成猜控制码而限速；对方不在线时回答 hostOffline，对方回来时通知 onHostOnline
@@ -605,6 +641,10 @@ export type SystemAction =
   | "volumeDown";
 
 export type CameraState = "unsupported" | "available" | "ready" | "streaming" | "busy" | "noDriver" | "noPermission" | "failed";
+
+/** 远程解锁锁屏用的方式（与 airhand_proto::session::UnlockMethod 对应）：Windows 账户密码 / PIN */
+export type UnlockMethod = "password" | "pin";
+
 /** 一笔是一条完整的折线。坐标相对单块显示器，两个轴分别为 0..65535。 */
 export type Annotation =
   | { type: "stroke"; display: number; color: number; width: number; points: [number, number][] }
@@ -661,6 +701,14 @@ export type SessionEvent =
   | { type: "hostMute"; on: boolean; failed: boolean }
   | { type: "annotation"; generation: number }
   | { type: "viewOnly"; on: boolean; locked: boolean }
+  /**
+   * 被控端在不在锁屏 / 登录界面（Windows 的安全桌面）：会话开始时一次，之后状态变了再来。
+   * method 是旧版被控端说的"打算用哪种方式解锁"，新版被控端一律不带（解锁由控制端决定）。
+   * 被控端不支持（版本旧、不是 Windows）时不会有
+   */
+  | { type: "lock"; locked: boolean; method: UnlockMethod | null }
+  /** 一次远程解锁的结果（自动的或界面请求的）：ok 为 false 时凭据不对或者被控端中途锁了回去 */
+  | { type: "unlockResult"; ok: boolean; method: UnlockMethod }
   | { type: "virtualDisplay"; status: VirtualDisplayStatus | null }
   /** 被控端的防窥模式：会话开始时一次，之后有变化再来；对方不支持（Linux、手机、版本旧）时没有。detail：没能打开的原因 */
   | { type: "privacy"; state: PrivacyState; detail: string | null }
@@ -754,6 +802,17 @@ export type Command =
   | { cmd: "hostMute"; sid: number; on: boolean }
   | { cmd: "annotate"; sid: number; generation: number; action: Annotation }
   | { cmd: "viewOnly"; sid: number; on: boolean }
+  /**
+   * 请被控端解锁锁屏（Windows 被控端）：凭据和先后由控制端存着（"我的设备"的解锁设置），随请求发来。
+   * order 是要试的凭据先后，password / pin 是对应的明文凭据（只在端到端加密的会话里传）
+   */
+  | {
+      cmd: "unlock";
+      sid: number;
+      order?: UnlockMethod[];
+      password?: string;
+      pin?: string;
+    }
   | { cmd: "orientExtension"; sid: number; landscape: boolean }
   | { cmd: "virtualDisplay"; sid: number; settings: VirtualDisplaySettings }
   /** 打开 / 关闭本机的麦克风（打开之后 Worker 把编好的声音包发给控制端服务，见 media.ts 的 micMessage） */
@@ -871,6 +930,15 @@ export interface Backend {
   loadDevices(): Promise<SavedDevice[] | null>;
   /** 保存整个列表 */
   saveDevices(devices: SavedDevice[]): Promise<void>;
+  /**
+   * 设备的解锁设置（桌面版：config.toml 的 `[[device_unlock]]` 里的，Windows 被控端的锁屏）。
+   * 网页版没有这项功能：方法是 undefined，界面里不显示解锁设置
+   */
+  loadDeviceUnlocks?(): Promise<DeviceUnlockView[]>;
+  /** 保存一台设备的解锁设置（改一项，凭据没动就不用传） */
+  saveDeviceUnlock?(item: DeviceUnlockItem): Promise<void>;
+  /** 解锁一台设备要用的凭据（发解锁请求前按需取；没存过是 null） */
+  deviceUnlockCreds?(server: string, code: string): Promise<UnlockCreds | null>;
   /**
    * 剪贴板里的文件（见 files.ts）。这里复制的文件（粘贴到画面上、拖到画面上的）公告给被控端，它粘贴时才来取
    * （由 `files` 读）；桌面版的本机剪贴板由 Rust 端自己同步，只有拖放走这里

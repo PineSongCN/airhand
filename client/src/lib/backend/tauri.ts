@@ -8,6 +8,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, Window as TauriWindow } from "@tauri-apps/api/window";
 import type {
   Backend,
+  DeviceUnlockItem,
+  DeviceUnlockView,
   HostState,
   LocalHost,
   PopoutFrames,
@@ -15,6 +17,7 @@ import type {
   ServerConfig,
   ServerSettings,
   TerminalChunk,
+  UnlockCreds,
   UpdateStatus,
   Updates,
   WindowFrame,
@@ -121,6 +124,18 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   saveDevices(devices: SavedDevice[]) {
     return invoke<void>("devices_save", { devices });
+  }
+
+  loadDeviceUnlocks() {
+    return invoke<DeviceUnlockView[]>("device_unlock_load");
+  }
+
+  saveDeviceUnlock(item: DeviceUnlockItem) {
+    return invoke<void>("device_unlock_save", { item });
+  }
+
+  deviceUnlockCreds(server: string, code: string) {
+    return invoke<UnlockCreds | null>("device_unlock_credentials", { server, code });
   }
 
   setLanguage(lang: Lang) {

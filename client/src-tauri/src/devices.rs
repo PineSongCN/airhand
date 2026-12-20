@@ -32,12 +32,20 @@
 //! * macOS / Linux：文件在用户自己的目录里，权限 600（见 [`crate::config`]），`code` 直接写 6 位数字。
 //!
 //! 手动添加时 `code` 写 6 位数字在所有平台上都可以。
+//!
+//! 每台设备的解锁设置（Windows 被控端的锁屏，见 `host::unlock`）存在 `[[device_unlock]]` 里，
+//! 和 `[[device]]` 分开：`[[device]]` 是整个列表换来换去的（存设备时重写），凭据混在里面容易被整列表覆盖掉。
+//! 密码和 PIN 同样用当前用户的 DPAPI 加密（见 [`crate::config::secret`]），解不开的（别的账户保存的）
+//! 原样保留、不显示（见 [`merge_unlock`]）。
 
-use airhand_proto::session::{Codec, QualitySettings, VirtualDisplaySettings};
+use airhand_proto::session::{
+    Codec, QualitySettings, UnlockMethod, VirtualDisplaySettings, MAX_UNLOCK_CRED,
+};
 use airhand_proto::signal::ResumeToken;
 use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use crate::config::UnlockMethodPref;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use toml_edit::{Datetime, InlineTable, Item, Table, Value};
@@ -51,6 +59,8 @@ pub const MAX_IN_FILE: usize = 200;
 const MAX_TEXT: usize = 200;
 /// 加密后的 `code` 的长度上限
 const MAX_CODE: usize = 1024;
+/// 密码 / PIN 的长度上限（字符，和解锁协议一致）
+const MAX_CRED: usize = MAX_UNLOCK_CRED;
 
 /// 一台设备。和控制台之间是 JSON（camelCase）；`code` 在内存里是 6 位数字，写进文件之前才加密（[`seal`]）
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -462,6 +472,411 @@ pub fn to_table(d: &Device) -> Option<Table> {
     }
     if let Some(k) = d.host_key.as_deref().and_then(host_key) {
         t["host_key"] = toml_edit::value(k);
+    }
+    Some(t)
+}
+
+// ───────────────────────────── 解锁设置（控制端，[[device_unlock]]） ─────────────────────────────
+
+/// 一台设备的解锁设置（控制端这边存的，用于 Windows 被控端的锁屏，见 `host::unlock`）。
+/// 内存里密码和 PIN 是明文：写进文件之前才加密（[`seal_unlock`]，Windows 用当前用户的 DPAPI），
+/// 发给被控端时随解锁请求走端到端加密的会话（[`UnlockCreds`]），界面拿到后只用、不存
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceUnlock {
+    /// 这台设备属于哪个中转服务器，空是本机配置的主服务器（同 [`Device`]）
+    #[serde(default)]
+    pub server: String,
+    /// 控制码（6 位数字）
+    pub code: String,
+    /// 先试哪种凭据
+    #[serde(default)]
+    pub method: UnlockMethodPref,
+    /// 控制端连上、发现锁屏时自动试一次解锁（关了就要手动点"解锁"）
+    #[serde(default)]
+    pub auto: bool,
+    /// Windows 账户密码
+    #[serde(default)]
+    pub password: Option<String>,
+    /// PIN
+    #[serde(default)]
+    pub pin: Option<String>,
+}
+
+/// 给界面看的：只说存没存凭据，不带凭据本身
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceUnlockView {
+    pub server: String,
+    pub code: String,
+    pub method: UnlockMethodPref,
+    pub auto: bool,
+    pub has_password: bool,
+    pub has_pin: bool,
+}
+
+/// 界面发来的一项保存请求（改一台设备的解锁设置）：`password` / `pin`
+/// `None` 保持存了的、`Some("")` 去掉存的、`Some(text)` 换成它（明文，写文件前加密）
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnlockItem {
+    pub server: String,
+    pub code: String,
+    pub method: UnlockMethodPref,
+    pub auto: bool,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub pin: Option<String>,
+}
+
+/// 解锁一台设备要用的凭据（发解锁请求前按需取，界面只用、不存）
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnlockCreds {
+    pub auto: bool,
+    /// 试的先后（只列真的存了的凭据）
+    pub order: Vec<UnlockMethod>,
+    pub password: Option<String>,
+    pub pin: Option<String>,
+}
+
+impl DeviceUnlock {
+    /// 试凭据的先后：只存了一种时就是那一种；都存了按偏好的顺序（`Auto` 先密码，`PinFirst` 先 PIN）
+    pub fn order(&self) -> Vec<UnlockMethod> {
+        use UnlockMethod::{Password, Pin};
+        let has_pw = self.password.as_deref().is_some_and(|p| !p.trim().is_empty());
+        let has_pin = self.pin.as_deref().is_some_and(|p| !p.trim().is_empty());
+        match self.method {
+            UnlockMethodPref::PasswordOnly => has_pw.then_some(Password).into_iter().collect(),
+            UnlockMethodPref::PinOnly => has_pin.then_some(Pin).into_iter().collect(),
+            UnlockMethodPref::PinFirst => {
+                let mut v = Vec::with_capacity(2);
+                if has_pin {
+                    v.push(Pin);
+                }
+                if has_pw {
+                    v.push(Password);
+                }
+                v
+            }
+            UnlockMethodPref::Auto => {
+                let mut v = Vec::with_capacity(2);
+                if has_pw {
+                    v.push(Password);
+                }
+                if has_pin {
+                    v.push(Pin);
+                }
+                v
+            }
+        }
+    }
+
+    /// 界面里显示的样子（不含凭据本身）
+    pub fn view(&self) -> DeviceUnlockView {
+        DeviceUnlockView {
+            server: self.server.clone(),
+            code: self.code.clone(),
+            method: self.method,
+            auto: self.auto,
+            has_password: self.password.as_deref().is_some_and(|p| !p.trim().is_empty()),
+            has_pin: self.pin.as_deref().is_some_and(|p| !p.trim().is_empty()),
+        }
+    }
+
+    /// 发解锁请求要用的凭据（明文的只用这一次）
+    pub fn creds(&self) -> UnlockCreds {
+        UnlockCreds {
+            auto: self.auto,
+            order: self.order(),
+            password: self.password.clone().filter(|p| !p.trim().is_empty()),
+            pin: self.pin.clone().filter(|p| !p.trim().is_empty()),
+        }
+    }
+}
+
+/// 配置文件里 `[[device_unlock]]` 的一项：`code`、`password`、`pin` 都是加密后的字符串。
+/// 服务模式里由控制台加密后经命名管道发给服务里的被控端，服务原样写进 config.toml
+/// （[`crate::config::save_device_unlock`]）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnlockEntry {
+    #[serde(default)]
+    pub server: String,
+    pub code: String,
+    /// [`UnlockMethodPref::code`]（"auto" / "pinFirst" / …）
+    pub method: String,
+    #[serde(default)]
+    pub auto: bool,
+    pub password: Option<String>,
+    pub pin: Option<String>,
+}
+
+impl UnlockEntry {
+    /// 解开 `code`、密码和 PIN。解不开（别的账户保存的、坏了的）返回 `None`：不显示，
+    /// 保存时原样留在文件里（见 [`merge_unlock`]）
+    fn open(self) -> Option<DeviceUnlock> {
+        let mut code = self.code;
+        if !valid_code(&code) {
+            code = crate::config::secret::open_device_code(&code).ok()?;
+            if !valid_code(&code) {
+                return None;
+            }
+        }
+        let password = match self.password.as_deref() {
+            Some(p) => Some(open_text(p).ok()?),
+            None => None,
+        };
+        let pin = match self.pin.as_deref() {
+            Some(p) => Some(open_text(p).ok()?),
+            None => None,
+        };
+        Some(DeviceUnlock {
+            server: self.server,
+            code,
+            method: UnlockMethodPref::from_code(&self.method).unwrap_or_default(),
+            auto: self.auto,
+            password,
+            pin,
+        })
+    }
+}
+
+fn open_text(s: &str) -> Result<String> {
+    Ok(String::from_utf8(crate::config::secret::open_bytes(
+        s,
+        crate::config::secret::Kind::Unlock,
+    )?)?)
+}
+
+/// 配置文件里本账户的解锁设置（文件不存在、没有设置时为空）
+pub fn load_unlock() -> Vec<DeviceUnlock> {
+    let Some(text) = crate::config::read_text() else {
+        return Vec::new();
+    };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        warn!("config.toml isn't valid TOML, can't read the saved unlock settings");
+        return Vec::new();
+    };
+    let mut list = Vec::new();
+    for e in unlock_entries(&doc) {
+        match e.clone().open() {
+            Some(mut u) => {
+                if u.server.is_empty() {
+                    u.server = crate::config::configured_server(&doc).to_owned();
+                }
+                list.push(u);
+            }
+            None => warn!(
+                server = %e.server,
+                "a saved unlock entry can't be opened: its credentials aren't for this account, or the entry is corrupted"
+            ),
+        }
+    }
+    normalize_unlock(list)
+}
+
+/// 文件里的所有解锁设置项（`code`、`password`、`pin` 还没解密）
+fn unlock_entries(doc: &toml_edit::DocumentMut) -> Vec<UnlockEntry> {
+    let Some(arr) = doc.get("device_unlock").and_then(Item::as_array_of_tables) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(unlock_from_table)
+        .take(MAX_IN_FILE)
+        .collect()
+}
+
+fn unlock_from_table(t: &Table) -> Option<UnlockEntry> {
+    let sealed = |k: &str| {
+        t.get(k)
+            .and_then(Item::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_CODE && !s.contains(['\n', '\r']))
+            .map(str::to_string)
+    };
+    let code = t.get("code")?.as_str()?.trim().to_string();
+    if code.is_empty() || code.len() > MAX_CODE {
+        return None;
+    }
+    Some(UnlockEntry {
+        server: match t.get("server") {
+            Some(item) => item.as_str()?.trim().to_owned(),
+            None => String::new(),
+        },
+        code,
+        method: t
+            .get("method")
+            .and_then(Item::as_str)
+            .unwrap_or("auto")
+            .trim()
+            .to_string(),
+        auto: t.get("auto").and_then(Item::as_bool) == Some(true),
+        password: sealed("password"),
+        pin: sealed("pin"),
+    })
+}
+
+/// 整理解锁设置：去掉 `code` 不像样的、重复的，最多 [`MAX`] 台；密码和 PIN 截到协议上限
+fn normalize_unlock(mut list: Vec<DeviceUnlock>) -> Vec<DeviceUnlock> {
+    list.retain(|u| valid_code(&u.code));
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|u| seen.insert((u.server.clone(), u.code.clone())));
+    list.truncate(MAX);
+    for u in &mut list {
+        u.password = u
+            .password
+            .as_deref()
+            .map(|p| p.trim().chars().take(MAX_CRED).collect::<String>())
+            .filter(|p| !p.is_empty());
+        u.pin = u
+            .pin
+            .as_deref()
+            .map(|p| p.trim().chars().take(MAX_CRED).collect::<String>())
+            .filter(|p| !p.is_empty());
+    }
+    list
+}
+
+/// 解锁一台设备要用的凭据（界面发解锁请求前按需取）。没存过、解不开：`None`
+pub fn unlock_creds(server: &str, code: &str) -> Option<UnlockCreds> {
+    let code = code.trim();
+    let server = server.trim();
+    load_unlock()
+        .into_iter()
+        .find(|u| u.code == code && (server.is_empty() || u.server == server))
+        .map(|u| u.creds())
+}
+
+/// 准备写进文件的完整列表：界面发来的项合并进本账户现有的解锁设置（`code`、密码和 PIN 加密后），
+/// 没动过的保持原样（重新加密），Windows 上文件里别的账户的（解不开的）原样保留
+pub fn merge_unlock(items: &[UnlockItem]) -> Result<Vec<UnlockEntry>> {
+    let doc = crate::config::read_text().and_then(|t| t.parse::<toml_edit::DocumentMut>().ok());
+    let primary = doc
+        .as_ref()
+        .map(|d| crate::config::configured_server(d).to_owned())
+        .unwrap_or_default();
+    // 文件里本账户解得开的（合并界面发来的）和解不开的（原样保留）
+    let mut mine: BTreeMap<(String, String), DeviceUnlock> = BTreeMap::new();
+    let mut raw = Vec::new();
+    if let Some(doc) = &doc {
+        for e in unlock_entries(doc) {
+            let server = if e.server.is_empty() {
+                primary.clone()
+            } else {
+                e.server.clone()
+            };
+            match e.clone().open() {
+                Some(mut u) => {
+                    u.server = server;
+                    mine.insert((u.server.clone(), u.code.clone()), u);
+                }
+                None => raw.push(e),
+            }
+        }
+    }
+    let mut out: Vec<UnlockEntry> = Vec::with_capacity(mine.len() + items.len());
+    for item in items {
+        let code = item.code.trim().to_string();
+        if !valid_code(&code) {
+            continue; // code 不像样：这项不要
+        }
+        let server = if item.server.trim().is_empty() {
+            primary.clone()
+        } else {
+            clip(&item.server)
+        };
+        let mut u = mine.remove(&(server.clone(), code.clone())).unwrap_or(DeviceUnlock {
+            server: String::new(),
+            code: String::new(),
+            method: item.method,
+            auto: item.auto,
+            password: None,
+            pin: None,
+        });
+        u.server = server;
+        u.code = code;
+        u.method = item.method;
+        u.auto = item.auto;
+        // None 保持存了的；空字符串去掉；非空的换上（截到协议上限）
+        let cred = |v: Option<&str>, old: Option<String>| {
+            match v {
+                None => old.filter(|s| !s.trim().is_empty()),
+                Some(s) => {
+                    let s = s.trim().chars().take(MAX_CRED).collect::<String>();
+                    (!s.is_empty()).then_some(s)
+                }
+            }
+        };
+        u.password = cred(item.password.as_deref(), u.password.take());
+        u.pin = cred(item.pin.as_deref(), u.pin.take());
+        out.push(seal_unlock(&u)?);
+    }
+    // 界面没动过的：保持原样（重新加密）；别的账户的解不开，原样保留
+    for (_, u) in mine {
+        out.push(seal_unlock(&u)?);
+    }
+    if !raw.is_empty() {
+        tracing::info!(kept = raw.len(), "keeping unlock entries this account can't open");
+        out.extend(raw);
+    }
+    let before = out.len();
+    out.truncate(MAX_IN_FILE);
+    if before > out.len() {
+        warn!(before, limit = MAX_IN_FILE, "too many unlock entries, the list was cut short");
+    }
+    Ok(out)
+}
+
+/// 加密 `code`、密码和 PIN，写进文件之前的样子
+fn seal_unlock(u: &DeviceUnlock) -> Result<UnlockEntry> {
+    let seal = |v: &Option<String>| -> Result<Option<String>> {
+        match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Ok(Some(crate::config::secret::seal_bytes(
+                s.as_bytes(),
+                crate::config::secret::Kind::Unlock,
+            )?)),
+            None => Ok(None),
+        }
+    };
+    Ok(UnlockEntry {
+        server: u.server.clone(),
+        code: crate::config::secret::seal_device_code(&u.code)?,
+        method: u.method.code().to_string(),
+        auto: u.auto,
+        password: seal(&u.password)?,
+        pin: seal(&u.pin)?,
+    })
+}
+
+/// 写进 config.toml 的一项。文字太长、`code` 不像样的直接丢掉（服务模式里这份列表来自命名管道，要再检查一遍）
+pub fn unlock_to_table(e: &UnlockEntry) -> Option<Table> {
+    let code = e.code.trim();
+    if code.is_empty() || code.len() > MAX_CODE || code.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut t = Table::new();
+    if !e.server.is_empty() {
+        if e.server.len() > 512 || e.server.chars().any(char::is_control) {
+            return None;
+        }
+        t["server"] = toml_edit::value(&e.server);
+    }
+    t["code"] = toml_edit::value(code);
+    let method = UnlockMethodPref::from_code(&e.method).unwrap_or_default();
+    if method != UnlockMethodPref::default() {
+        t["method"] = toml_edit::value(method.code());
+    }
+    if e.auto {
+        t["auto"] = toml_edit::value(true);
+    }
+    let sealed_ok = |s: Option<&str>| s.is_some_and(|s| !s.is_empty() && s.len() <= MAX_CODE);
+    if sealed_ok(e.password.as_deref()) {
+        t["password"] = toml_edit::value(e.password.as_deref().unwrap());
+    }
+    if sealed_ok(e.pin.as_deref()) {
+        t["pin"] = toml_edit::value(e.pin.as_deref().unwrap());
     }
     Some(t)
 }

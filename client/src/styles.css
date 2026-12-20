@@ -1875,6 +1875,11 @@ dialog::backdrop {
   gap: 10px;
   margin-top: 22px;
 }
+/* 解锁设置对话框（"我的设备"、会话锁屏横幅打开）：内容比确认对话框长，窗口矮时对话框内部滚动 */
+.dialog.device-unlock {
+  max-height: min(86vh, 760px);
+  overflow-y: auto;
+}
 
 /* 被控端提示 */
 .controllers {
@@ -2952,6 +2957,33 @@ html.os-mac .stage .remote-canvas.metal-ready { opacity: 0; }
 }
 .notice svg {
   flex-shrink: 0;
+}
+/* 被控端锁屏 / 登录界面：画面中间一条（比 .notice 的琥珀提示更显眼，带解锁按钮） */
+.lock-banner {
+  position: absolute;
+  left: 50%;
+  top: 64px;
+  transform: translateX(-50%);
+  max-width: min(720px, calc(100% - 40px));
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: var(--r-lg);
+  font-size: 13px;
+  line-height: 1.5;
+  z-index: 4;
+  box-shadow: var(--shadow-lg);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.lock-banner svg {
+  flex-shrink: 0;
+}
+/* 上一次解锁失败（凭据不对、或者对方中途锁了回去）：按钮旁跟一句红字 */
+.unlock-failed {
+  color: #b91c1c;
 }
 .toast {
   bottom: 22px;

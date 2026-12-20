@@ -964,6 +964,49 @@ async fn devices_save(
         .map_err(|e| Problem::failed(format!("{e:#}")))
 }
 
+/// 控制台的解锁设置（"我的设备"里存的，配置文件里本账户的）。界面里看到的是不含凭据的视图
+#[tauri::command]
+async fn device_unlock_load() -> Vec<devices::DeviceUnlockView> {
+    tauri::async_runtime::spawn_blocking(|| devices::load_unlock().into_iter().map(|u| u.view()).collect())
+        .await
+        .unwrap_or_default()
+}
+
+/// 保存一台设备的解锁设置（"我的设备"、会话锁屏横幅里改的）：和文件里已有的项合并后写进
+/// `[[device_unlock]]`。`password` / `pin` `None` 保持存了的、`Some("")` 去掉、`Some(text)` 换上
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn device_unlock_save(
+    state: tauri::State<'_, AppState>,
+    item: devices::UnlockItem,
+) -> Result<(), Problem> {
+    let list = tauri::async_runtime::spawn_blocking(move || devices::merge_unlock(&[item]))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))?;
+    // Windows 安装版：配置文件在安装目录里，由服务里的被控端维护（托盘没有写权限），经命名管道交给它写
+    #[cfg(windows)]
+    if state.service_mode {
+        return state.send_to_service(winsvc::ipc::ToAgent::SaveDeviceUnlock { entries: list });
+    }
+    tauri::async_runtime::spawn_blocking(move || config::save_device_unlock(&list))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+/// 解锁一台设备要用的凭据（界面发解锁请求前按需取，只用、不存）。没存过：`None`
+#[tauri::command]
+async fn device_unlock_credentials(
+    server: String,
+    code: String,
+) -> Option<devices::UnlockCreds> {
+    tauri::async_runtime::spawn_blocking(move || devices::unlock_creds(&server, &code))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// 中转服务器的设置（控制台的服务器详情里显示、修改）
 #[tauri::command]
 async fn server_config() -> Result<config::ServerConfig, Problem> {
@@ -1409,6 +1452,9 @@ pub fn run() {
             popout_app,
             devices_load,
             devices_save,
+            device_unlock_load,
+            device_unlock_save,
+            device_unlock_credentials,
             server_config,
             set_server_config,
             set_relays,

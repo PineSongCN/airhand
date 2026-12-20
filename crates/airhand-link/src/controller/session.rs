@@ -20,7 +20,7 @@ use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
     AppWindow, ApplicationState, ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer,
     DisplayInfo, ExtensionState, GamepadSupport, HostMsg, MAX_GAMEPADS, MicState, Notice, Platform,
-    PrivacyState, REPORT_EVERY, SystemAction, VideoReport, VirtualDisplayAction,
+    PrivacyState, REPORT_EVERY, SystemAction, UnlockMethod, VideoReport, VirtualDisplayAction,
     VirtualDisplayStatus,
 };
 use airhand_proto::terminal::{TermError, TermEvent};
@@ -348,6 +348,15 @@ pub enum SessionEvent {
     HostMute { on: bool, failed: bool },
     Annotation { generation: u32 },
     ViewOnly { on: bool, locked: bool },
+    /// 被控端在不在锁屏 / 登录界面（Windows 的安全桌面）：会话开始时一次，之后状态变了再来。
+    /// `method`：被控端打算用哪种方式解锁（按它保存的凭据定的；判断不了时没有）。
+    /// 被控端不支持（版本旧、不是 Windows）时不会有
+    Lock {
+        locked: bool,
+        method: Option<UnlockMethod>,
+    },
+    /// 一次远程解锁的结果（自动的或界面请求的）：`ok` 为 false 时凭据不对或者被控端中途锁了回去
+    UnlockResult { ok: bool, method: UnlockMethod },
     VirtualDisplay {
         status: Option<VirtualDisplayStatus>,
     },
@@ -1182,6 +1191,16 @@ pub(super) async fn run(
                 }
                 // 对方版本新增的终端消息：跳过
                 HostMsg::Terminal(None) => {}
+                HostMsg::Lock { locked, method } => {
+                    // 不认识的方式（对方版本新增的）：界面只能显示"已锁屏"，不知道打算怎么解
+                    let method = method.filter(|m| m.is_known());
+                    let _ = out.event(SessionEvent::Lock { locked, method });
+                }
+                HostMsg::UnlockResult { ok, method } => {
+                    if method.is_known() {
+                        let _ = out.event(SessionEvent::UnlockResult { ok, method });
+                    }
+                }
             }
         }
         #[allow(unreachable_code)]

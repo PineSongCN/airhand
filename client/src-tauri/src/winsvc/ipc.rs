@@ -137,6 +137,12 @@ pub enum ToAgent {
     SetClipboardImageMode {
         mode: crate::config::ClipboardImageMode,
     },
+    /// 控制台的解锁设置（"我的设备"里改的，见 `crate::devices`）：整个 `[[device_unlock]]` 列表写进
+    /// config.toml（托盘没有写安装目录的权限）。已经由托盘合并好、`code`、密码和 PIN 用那个用户的
+    /// DPAPI 加密过（见 [`crate::devices::merge_unlock`]），服务原样写进去
+    SaveDeviceUnlock {
+        entries: Vec<crate::devices::UnlockEntry>,
+    },
     SetViewOnly {
         on: bool,
     },
@@ -567,6 +573,18 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) -> Option<FromAgen
                 Ok(Ok(())) => info!(n, "saved the devices"),
                 Ok(Err(e)) => warn!("can't save the devices: {e:#}"),
                 Err(e) => warn!("can't save the devices: {e}"),
+            }
+        }
+        ToAgent::SaveDeviceUnlock { entries } => {
+            // 只改 [[device_unlock]]，每一项写之前再检查一遍（见 devices::unlock_to_table）
+            let n = entries.len();
+            let r =
+                tokio::task::spawn_blocking(move || crate::config::save_device_unlock(&entries))
+                    .await;
+            match r {
+                Ok(Ok(())) => info!(n, "saved the device unlock settings"),
+                Ok(Err(e)) => warn!("can't save the device unlock settings: {e:#}"),
+                Err(e) => warn!("can't save the device unlock settings: {e}"),
             }
         }
     }

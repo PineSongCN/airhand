@@ -95,6 +95,14 @@ pub fn input_is_secure() -> bool {
     }
 }
 
+/// 会话是不是在安全界面上（锁屏、登录界面、UAC）。
+///
+/// 别用"锁屏进程（LockApp）在不在"当判据：解锁之后 LockApp 照样常驻（2026-12-20 在本机和 803 实测），
+/// 进程在不代表锁着——曾经因此把正常桌面判成锁屏、朝桌面注入凭据"解锁"
+pub fn lock_screen() -> bool {
+    input_is_secure()
+}
+
 /// 把当前线程切到输入桌面。返回线程现在是否在输入桌面上（打不开输入桌面、切换失败时为 false）。
 pub fn follow() -> bool {
     unsafe {

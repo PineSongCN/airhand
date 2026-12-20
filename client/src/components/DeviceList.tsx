@@ -10,12 +10,13 @@ import { sessionStateText } from "../lib/messages";
 import { matchPreset, presetName, presetSettings } from "../lib/presets";
 import type { RemoteSession } from "../lib/session";
 import { isDesktop, selectedRelay, store, useSession, useStore, type Draft } from "../lib/store";
+import { DeviceUnlockDialog } from "./DeviceUnlockDialog";
 import { ToggleRow } from "./SettingsView";
 import devicesIllustration from "./devices.svg";
 import {
-  IconAndroid, IconApple, IconAppWindow, IconExtension, IconEye, IconFolder, IconHistory, IconLayers, IconLinux,
-  IconMonitor, IconMore, IconPencil, IconPlus, IconSearch, IconShield, IconTerminal, IconTrash, IconVolumeOff,
-  IconWindows,
+  IconAndroid, IconApple, IconAppWindow, IconExtension, IconEye, IconFolder, IconHistory, IconKey, IconLayers,
+  IconLinux, IconMonitor, IconMore, IconPencil, IconPlus, IconSearch, IconShield, IconTerminal, IconTrash,
+  IconVolumeOff, IconWindows,
 } from "./Icons";
 
 const DEVICE_ICONS = {
@@ -128,6 +129,7 @@ function DeviceItem({ device, session, disabled, onOpen, onForget }: {
   useSession(session);
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [unlockSettings, setUnlockSettings] = useState(false);
   const more = useRef<HTMLButtonElement>(null);
   const actions = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -285,9 +287,19 @@ function DeviceItem({ device, session, disabled, onOpen, onForget }: {
               />
             </div>
           )}
+          {/* 解锁设置只存在控制端（网页版没有这项功能）；只有 Windows 被控端有锁屏可解 */}
+          {platform === "windows" && api.loadDeviceUnlocks && (
+            <button type="button" onClick={() => setUnlockSettings(true)}>
+              <IconKey size={16} />{t("devices.unlockSettings")}
+            </button>
+          )}
           <button type="button" onClick={() => { setExpanded(false); setEditing(true); }}><IconPencil size={16} />{t("devices.rename")}</button>
           <button type="button" onClick={onForget}><IconTrash size={16} />{t("devices.forget")}</button>
         </div>
+      )}
+      {unlockSettings && (
+        <DeviceUnlockDialog server={device.server} code={device.code} name={deviceTitle(device)}
+          onClose={() => setUnlockSettings(false)} />
       )}
     </li>
   );

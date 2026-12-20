@@ -97,7 +97,10 @@ impl Place {
             // 终端的输出按顺序排队（排满了稍后再试，见 super::terminal）
             | HostMsg::Terminal(_)
             // 文件面板的开和关（面板公告本身走 Files，见 super::queue 的模块说明）
-            | HostMsg::FilePanel(_) => queued(None),
+            | HostMsg::FilePanel(_)
+            // 锁屏状态和解锁结果：很少变，按顺序发
+            | HostMsg::Lock { .. }
+            | HostMsg::UnlockResult { .. } => queued(None),
         }
     }
 

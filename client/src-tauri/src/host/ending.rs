@@ -327,7 +327,7 @@ mod imp {
         }
         // 它只是发起锁屏（异步的）：等输入桌面换成安全桌面
         let deadline = Instant::now() + SHOWN;
-        while !crate::host::desktop::input_is_secure() {
+        while !crate::host::desktop::lock_screen() {
             if Instant::now() >= deadline {
                 info!("the lock screen didn't show up in time");
                 return false;

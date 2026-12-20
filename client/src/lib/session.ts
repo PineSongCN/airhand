@@ -248,6 +248,14 @@ export class RemoteSession implements GamepadTarget {
   stats = initialStats();
   /** 画面上方的提示（显示时才变成文字，见 messages.ts） */
   notice: SessionNotice | null = null;
+  /** 被控端在不在锁屏 / 登录界面（Windows 安全桌面）；null = 对方没说（旧版本、非 Windows） */
+  locked: boolean | null = null;
+  /** 正在等解锁结果（unlock() 发出后到 unlockResult 事件为止） */
+  unlocking = false;
+  /** 上一次解锁失败过（横幅给重试提示；锁屏解除或重连时清掉） */
+  unlockFailed = false;
+  /** 这次锁屏自动解锁试过了（连上发现锁屏时按设备设置自动试一次；失败不自动重试，解锁或重连时清掉） */
+  private autoUnlockTried = false;
   /** 切换前后台或重连时，对方可能会再次上报同一问题。 */
   private readonly dismissedTips = new Set<TipKind>();
   /** 被控端为什么采集不到声音（英文技术信息）；正常、或者没开声音时为 null */
@@ -623,6 +631,11 @@ export class RemoteSession implements GamepadTarget {
     this.cursorSlots.clear();
     // 在连接之前清掉旧提示：被控端紧跟在 Hello 后面发的提示可能比 connect 的返回值先到
     this.notice = null;
+    // 锁屏状态也是对方说的：新的会话从头开始（被控端连上后会重发一次当前状态）
+    this.locked = null;
+    this.unlocking = false;
+    this.unlockFailed = false;
+    this.autoUnlockTried = false;
     this.audioError = null;
     this.hostMute = null;
     this.hostMuteFailed = false;
@@ -977,6 +990,28 @@ export class RemoteSession implements GamepadTarget {
         this.viewOnlyLocked = ev.locked || this.hostPlatform === "ios";
         this.viewOnlyPending = false;
         this.applyViewOnly(ev.on || this.viewOnlyLocked);
+        break;
+      case "lock": {
+        this.locked = ev.locked;
+        // 锁屏解除了：上一轮的失败提示和自动解锁的"试过了"跟着清掉（正在等的结果由 unlockResult 收尾）
+        if (!ev.locked) {
+          this.unlockFailed = false;
+          this.unlocking = false;
+          this.autoUnlockTried = false;
+        } else if (!this.autoUnlockTried && this.state === "live" && !this.viewOnly
+          && !this.application && !this.extension) {
+          // 锁屏出现了：这台设备开着自动解锁的话试一次。失败不自动重试——连着输错会触发账户锁定策略，
+          // 把本机用户也锁在外面；重试由用户在横幅上点（凭据没存过时也不打扰：横幅里有设置入口）
+          this.autoUnlockTried = true;
+          void this.unlock(true);
+        }
+        this.emit();
+        break;
+      }
+      case "unlockResult":
+        this.unlocking = false;
+        this.unlockFailed = !ev.ok;
+        this.emit();
         break;
       case "annotation":
         if (this.mode !== "desktop") return;
@@ -2537,12 +2572,56 @@ export class RemoteSession implements GamepadTarget {
     this.emit();
   }
 
+  /** 请被控端解锁锁屏（Windows）：凭据和先后是控制端按设备存着的（"我的设备"的解锁设置），随请求发来。
+   *  结果以 "unlockResult" 事件来；正在等、没连上、仅观看、文件模式时不重发。
+   *  `auto`：锁屏出现时自动试的那次——凭据没存过就不提示失败（用户可能根本没设置） */
+  async unlock(auto = false) {
+    if (this.unlocking || this.state !== "live" || this.sid === null || this.disposed
+      || this.viewOnly || this.application || this.extension) return;
+    this.unlocking = true;
+    this.unlockFailed = false;
+    this.emit();
+    const creds = api.deviceUnlockCreds
+      ? await api.deviceUnlockCreds(this.server, this.code).catch(() => null)
+      : null;
+    // 等凭据的工夫会话可能变了：变了就当作没发过
+    if (this.disposed || this.sid === null || this.state !== "live" || this.viewOnly
+      || this.application || this.extension) {
+      this.unlocking = false;
+      this.emit();
+      return;
+    }
+    if (!creds || creds.order.length === 0) {
+      // 没存过凭据：解不了。手点的告诉一声（横幅里有"解锁设置"的入口），自动试的安静退回
+      this.unlocking = false;
+      if (!auto) this.unlockFailed = true;
+      this.emit();
+      return;
+    }
+    // 自动那次还得这台设备开着"自动解锁"（按设备存在控制端）；手点的照发
+    if (auto && !creds.auto) {
+      this.unlocking = false;
+      this.emit();
+      return;
+    }
+    this.command({
+      cmd: "unlock",
+      sid: this.sid,
+      order: creds.order,
+      password: creds.password ?? undefined,
+      pin: creds.pin ?? undefined,
+    });
+    this.emit();
+  }
+
   private applyViewOnly(on: boolean) {
     if (on === this.viewOnly) return;
     this.mode = on ? "viewOnly" : "desktop";
     if (on) {
       this.annotationGeneration = 0;
       this.annotating = false;
+      // 仅观看的连接发不了解锁命令（被控端直接丢掉）：还在等结果的当作没发过
+      this.unlocking = false;
       if (this.cameraEnabled) this.setCameraEnabled(false);
       this.cameraState = this.cameraError = null;
       for (const input of this.inputs) input.reset();
