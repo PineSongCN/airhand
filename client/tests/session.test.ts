@@ -1426,6 +1426,23 @@ test("两个服务器分配相同控制码、sid：切换主页不迁移标签�
   assert.equal(store.get().recent.length, 1, "移除服务器后不能把它的最近连接转给主服务器");
 });
 
+test("连上后只清表单自己用过的控制码和配对码；模式标签跟着表单的选择走", () => {
+  const { store } = storeHarness();
+  const desktop = { id: "s1", kind: "desktop", code: "654321", mode: "desktop", setVisible() {}, setForeground() {} };
+  // 从设备列表发起：表单自己的模式选择和填的内容，连上后都原样保留
+  store.patchDraft({ mode: "file", code: "111111", pairing: "987654" });
+  store.add(desktop);
+  assert.equal(store.get().draft.mode, "file", "模式标签跟着表单的选择走，不被会话切走");
+  assert.equal(store.get().draft.code, "111111", "控制码和会话的不同，是表单里填的，不清");
+  assert.equal(store.get().draft.pairing, "987654", "本次连接没带配对码，不清表单里的");
+  // 从表单发起：控制码是表单填的、配对码是本次尝试用的，连上都清掉
+  store.patchDraft({ mode: "desktop", code: "654321", pairing: "123123" });
+  store.add({ ...desktop, id: "s2" }, true);
+  assert.equal(store.get().draft.code, "");
+  assert.equal(store.get().draft.pairing, "");
+  assert.equal(store.get().draft.mode, "desktop");
+});
+
 test("控制台最小化时暂停视频，不切换前台会话；恢复到总览时恢复各自画质并要关键帧", () => {
   const { store } = storeHarness();
   const a = sessionHarness(), b = sessionHarness();

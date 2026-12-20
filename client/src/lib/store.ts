@@ -473,13 +473,14 @@ export const store = {
     const ok = back === "grid" ? showGrid(state) : state.sessions.some((s) => s.id === back);
     set({ view: ok ? back : "home" });
   },
-  /** 连上了：清空控制码，保留画质。连续打开仅观看会话时不能自动切回控制。 */
-  add: (s: Session) =>
+  /** 连上了：清掉用过的控制码和配对码，保留画质和模式标签；只清表单自己这次用过的——设备列表开的连接不碰表单里填的内容。 */
+  add: (s: Session, pairingUsed = false) =>
     set({
       sessions: [...state.sessions, s],
       view: s.id,
-      draft: { ...emptyDraft(), preset: state.draft.preset, resolution: state.draft.resolution,
-        mode: isDesktop(s) && (s.initialMode === "viewOnly" || s.extension || s.initialMode === "file") ? s.initialMode : "desktop" },
+      draft: { ...emptyDraft(), preset: state.draft.preset, resolution: state.draft.resolution, mode: state.draft.mode,
+        code: state.draft.code === s.code ? "" : state.draft.code,
+        pairing: pairingUsed ? "" : state.draft.pairing },
       recent: state.recent.filter((r) => !sameDevice(r, s) || r.mode !== sessionMode(s)),
     }),
   /** 关闭会话标签（断开连接）。和浏览器一样，关掉当前标签后显示右边的，没有就显示左边的 */

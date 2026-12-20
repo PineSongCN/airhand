@@ -183,7 +183,6 @@ export class RemoteSession implements GamepadTarget {
   readonly kind = "desktop" as const;
   /** 当前生效的模式。重连沿用它；应用和扩展屏不参与切换。 */
   mode: DesktopMode;
-  readonly initialMode: DesktopMode;
   /** null：尚未收到权限或对方是旧版本。 */
   viewOnlyLocked: boolean | null = null;
   viewOnlyPending = false;
@@ -465,7 +464,7 @@ export class RemoteSession implements GamepadTarget {
   ) {
     this.server = target.server;
     this.link = target.link;
-    this.initialMode = this.mode = mode;
+    this.mode = mode;
     // 文件传输模式不传画面：握手时就按暂停报，省得被控端先传一阵子
     if (this.fileMode) {
       this.mainVideo = "paused";

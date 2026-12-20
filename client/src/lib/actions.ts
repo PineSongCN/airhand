@@ -12,7 +12,7 @@ import type { TerminalSession } from "./terminal";
 export { fmtCode } from "./devices";
 
 /** 终端模块还在加载时也允许取消。每次尝试有独立标识，旧结果不能覆盖新草稿。 */
-type Pending = { session?: Session };
+type Pending = { session?: Session; pairing?: string | null };
 let pending: Pending | null = null;
 
 /**
@@ -68,11 +68,12 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   // 从主页发起新连接，不沿用旧标签里临时切换的播放、被控端静音或防窥。标签内重连仍保留本次选择。
   if (dup) store.remove(dup.id);
   if (st.view !== "home") store.setView("home");
-  store.patchDraft({ code, pairing: opts.pairing ?? "", busy: true, error: null, mode });
-  // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
+  // 只报忙碌：设备列表这些入口开连接，不改右侧表单的控制码、配对码和模式标签——两边互不联动。
+  store.patchDraft({ busy: true, error: null });
+  // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错）；
   // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）
   const saved = st.devices.find((d) => devices.sameDevice(d, id));
-  const attempt: Pending = {};
+  const attempt: Pending = { pairing: opts.pairing };
   pending = attempt;
   let s: RemoteSession;
   try {
@@ -85,7 +86,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   }
   if (pending !== attempt) return;
   pending = null;
-  store.add(s);
+  store.add(s, !!opts.pairing);
   // 等对方上线的会话在连上时再记。
   if (s.sid !== null) rememberSession(s);
   s.onConnected = rememberSession;
@@ -104,11 +105,12 @@ export async function openTerminal(code: string, opts: OpenOptions = {}): Promis
   const st = store.get();
   if (st.draft.busy) return;
   if (st.view !== "home") store.setView("home");
-  store.patchDraft({ code, pairing: opts.pairing ?? "", busy: true, error: null, mode: "terminal" });
+  // 同 openSession：开连接只报忙碌，不动右侧表单。
+  store.patchDraft({ busy: true, error: null });
   // 和桌面会话一样：我的设备里有的带着上次的重连凭证、只认记着的对方公钥
   const saved = st.devices.find((d) => devices.sameDevice(d, { server: target.server, code }));
   // 终端（xterm.js）用到时才加载：不开终端的不用多下载它
-  const attempt: Pending = {};
+  const attempt: Pending = { pairing: opts.pairing };
   pending = attempt;
   let s: TerminalSession;
   try {
@@ -123,25 +125,27 @@ export async function openTerminal(code: string, opts: OpenOptions = {}): Promis
   }
   if (pending !== attempt) return;
   pending = null;
-  store.add(s);
+  store.add(s, !!opts.pairing);
   if (s.sid !== null) rememberTerminal(s);
   s.onConnected = rememberTerminal;
 }
 
 function failConnect(e: unknown) {
   const error = toProblem(e);
+  // 这次尝试自带配对码才清：列表这类没带配对码的入口失败时，不能清掉用户在表单里填的。
+  const clearPairing = !!pending?.pairing;
   pending?.session?.dispose();
   pending = null;
-  store.patchDraft({ busy: false, error, pairing: "" });
+  store.patchDraft(clearPairing ? { busy: false, error, pairing: "" } : { busy: false, error });
 }
 
 /** 放弃主页上正在进行的连接 */
 export function cancelConnect() {
   if (!pending) return;
-  const { session } = pending;
+  const { session, pairing } = pending;
   pending = null;
   session?.dispose();
-  store.patchDraft({ busy: false, error: null, pairing: "" });
+  store.patchDraft(pairing ? { busy: false, error: null, pairing: "" } : { busy: false, error: null });
 }
 
 /** 关闭标签：会话标签 = 断开连接（主页、多屏总览不能关） */
