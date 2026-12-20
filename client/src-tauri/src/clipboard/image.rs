@@ -6,9 +6,10 @@ use std::sync::atomic::AtomicU64;
 
 use airhand_link::controller::Clip;
 use airhand_link::files::{RemoteFile, RemoteOffer};
-use airhand_proto::files::MAX_CLIPBOARD_PNG;
+use airhand_proto::files::{FileEntry, FileKind, MAX_CLIPBOARD_PNG};
 use arboard::ImageData;
 use tokio::sync::watch;
+use tracing::warn;
 
 use super::{POLL, hash, retry_write, sequence, with_clipboard};
 
@@ -55,24 +56,72 @@ pub(crate) fn decode(data: &[u8]) -> Option<ImageData<'static>> {
         png::Decoder::new_with_limits(Cursor::new(data), png::Limits { bytes: 16 << 20 });
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
+    // 截图可能是 RGB / 调色板 / 16 位 / 低位深；让解码器统一归一化成 8 位带 alpha，再交给 arboard。
+    decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::STRIP_16);
     let info = decoder.read_header_info().ok()?;
     let (width, height) = (info.width as usize, info.height as usize);
-    let n = rgba_len(width, height)?;
-    if (info.color_type, info.bit_depth) != (png::ColorType::Rgba, png::BitDepth::Eight) {
-        return None;
-    }
+    // 维度边界 + RGBA 上限（4 字节/像素）；灰度图展开前也按这个上限卡住分配。
+    rgba_len(width, height)?;
     let mut reader = decoder.read_info().ok()?;
-    if reader.info().animation_control.is_some() || reader.output_buffer_size()? != n {
+    if reader.info().animation_control.is_some() {
         return None;
     }
-    let mut rgba = vec![0; n];
-    reader.next_frame(&mut rgba).ok()?;
+    // ALPHA|STRIP_16 之后只可能是 Rgba（4 通道）或 GrayscaleAlpha（2 通道），都是 8 位。
+    let (color, depth) = reader.output_color_type();
+    if depth != png::BitDepth::Eight {
+        return None;
+    }
+    let channels = match color {
+        png::ColorType::Rgba => 4,
+        png::ColorType::GrayscaleAlpha => 2,
+        _ => return None,
+    };
+    let expect = width.checked_mul(height)?.checked_mul(channels)?;
+    if reader.output_buffer_size()? != expect {
+        return None;
+    }
+    let mut buf = vec![0; expect];
+    reader.next_frame(&mut buf).ok()?;
     reader.finish().ok()?;
+    let bytes: Vec<u8> = if channels == 4 {
+        buf
+    } else {
+        // GrayscaleAlpha -> RGBA：[g, a] -> [g, g, g, a]
+        let pixels = width * height;
+        let mut rgba = Vec::with_capacity(pixels * 4);
+        for i in 0..pixels {
+            let g = buf[i * 2];
+            let a = buf[i * 2 + 1];
+            rgba.extend_from_slice(&[g, g, g, a]);
+        }
+        rgba
+    };
     Some(ImageData {
         width,
         height,
-        bytes: rgba.into(),
+        bytes: bytes.into(),
     })
+}
+
+/// 图片模式下，收到的公告是不是单个 PNG 图片文件：是的话读回来解码成位图，能粘贴进图片软件
+/// （见 `crate::clipboard` 的 `apply_files`）。其它公告仍由 [`crate::clipfiles`] 投放、粘贴时才传。
+///
+/// 预筛只看名字和大小，所以"名字像 PNG 却解不出像素"的也会走到这里（APNG、改名的 JPEG、损坏的）：
+/// 那种情况解码失败，剪贴板保持原样、文件也不会被投放，只记一条警告（见 [`Incoming::write`]）。
+pub(super) fn sniff_single_png(offer: &RemoteOffer) -> Option<RemoteFile> {
+    let [file] = offer.items() else { return None };
+    looks_like_png_file(file).then(|| offer.open(file.path.clone(), file.size, file.mtime))
+}
+
+/// 这一项像不像 PNG 图片文件：是文件、大小在限内、名字以 `.png` 结尾（不分大小写）。
+/// 解码时还会再卡一次尺寸和格式（见 [`decode`]），这里只是便宜的预筛
+fn looks_like_png_file(file: &FileEntry) -> bool {
+    file.kind == FileKind::File
+        && (1..=MAX_CLIPBOARD_PNG as u64).contains(&file.size)
+        && std::path::Path::new(file.name())
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
 }
 
 /// 队列里、正在取、解码或写入的一张图片。无论成功、放不了还是中途被新内容取代，都解除对方的粘贴键等待。
@@ -98,10 +147,19 @@ impl Incoming {
         // 在前一项写完之后记下序号，否则会把我们自己的前一次写入当作更新的本机复制。
         let seq = sequence();
         let current = || synced.strong_count() != 0 && offer.is_current() && sequence() == seq;
-        let data = offer
+        let Some(data) = offer
             .runtime()
-            .block_on(while_current(read_png(file), changed, current))?;
-        let image = decode(&data)?;
+            .block_on(while_current(read_png(file), changed, current))
+        else {
+            // 被本机新复制的内容打断、或者读失败：不是解码的问题，不打警告
+            return None;
+        };
+        let Some(image) = decode(&data) else {
+            // 名字像 PNG 却解不出像素：剪贴板保持原样，图片模式下也不回退成文件掉落，
+            // 记一条警告免得整个链路都静默（对方那边已经收到"放好了"）
+            warn!(file = file.name(), "clipboard image did not decode");
+            return None;
+        };
         drop(data);
         let fingerprint = pixel_hash(&image);
         retry_write(
@@ -253,5 +311,118 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    /// 用指定颜色类型 / 位深编码一张小图，给 decode 喂非 RGBA8 的输入（截图常见 RGB / 调色板 / 16 位）。
+    fn encode_raw(
+        color: png::ColorType,
+        depth: png::BitDepth,
+        w: u32,
+        h: u32,
+        pixels: &[u8],
+    ) -> Vec<u8> {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, w, h);
+        encoder.set_color(color);
+        encoder.set_depth(depth);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(pixels).unwrap();
+        writer.finish().unwrap();
+        png
+    }
+
+    #[test]
+    fn decodes_rgb_to_rgba_with_opaque_alpha() {
+        // 截图常见的 RGB 8 位：(10,20,30) (40,50,60) -> 补不透明 alpha
+        let png = encode_raw(
+            png::ColorType::Rgb,
+            png::BitDepth::Eight,
+            2,
+            1,
+            &[10, 20, 30, 40, 50, 60],
+        );
+        let img = decode(&png).unwrap();
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(img.bytes.as_ref(), &[10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn expands_grayscale_alpha_to_rgba() {
+        // 灰度带 alpha：[g, a] -> [g, g, g, a]
+        let png = encode_raw(
+            png::ColorType::GrayscaleAlpha,
+            png::BitDepth::Eight,
+            2,
+            1,
+            &[10, 200, 30, 100],
+        );
+        let img = decode(&png).unwrap();
+        assert_eq!(img.bytes.as_ref(), &[10, 10, 10, 200, 30, 30, 30, 100]);
+    }
+
+    #[test]
+    fn strips_16bit_rgb_to_8bit_rgba() {
+        // 16 位 RGB 取高字节，再补不透明 alpha
+        let png = encode_raw(
+            png::ColorType::Rgb,
+            png::BitDepth::Sixteen,
+            2,
+            1,
+            &[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44],
+        );
+        let img = decode(&png).unwrap();
+        assert_eq!(
+            img.bytes.as_ref(),
+            &[0x12, 0x56, 0x9a, 255, 0xde, 0x11, 0x33, 255]
+        );
+    }
+
+    /// 造一项公告：路径只有一段（名称），和接收侧滤过的一样（见 `airhand_link` 的 `files::fetch::offered`）
+    fn entry(name: &str, kind: FileKind, size: u64) -> FileEntry {
+        FileEntry {
+            path: vec![name.to_string()],
+            kind,
+            size,
+            mtime: None,
+            target: None,
+        }
+    }
+
+    /// 预筛决定图片模式走解码还是走文件掉落，所以名字、大小、类型的边界都要卡住
+    #[test]
+    fn png_pre_filter_accepts_only_png_files() {
+        // 名字：.png 不分大小写；别的扩展名、没有扩展名、多重扩展名都不算
+        assert!(looks_like_png_file(&entry("a.png", FileKind::File, 10)));
+        assert!(looks_like_png_file(&entry("A.PNG", FileKind::File, 10)));
+        assert!(looks_like_png_file(&entry("截图.PnG", FileKind::File, 10)));
+        assert!(!looks_like_png_file(&entry("a.jpg", FileKind::File, 10)));
+        assert!(!looks_like_png_file(&entry("a.txt", FileKind::File, 10)));
+        assert!(!looks_like_png_file(&entry("a", FileKind::File, 10)));
+        assert!(!looks_like_png_file(&entry(".png", FileKind::File, 10)));
+        assert!(!looks_like_png_file(&entry("a.png.exe", FileKind::File, 10)));
+        assert!(!looks_like_png_file(&entry("a.png.tar", FileKind::File, 10)));
+        // 大小：0 和超过上限都不要，正好等于上限要
+        assert!(!looks_like_png_file(&entry("a.png", FileKind::File, 0)));
+        assert!(looks_like_png_file(&entry(
+            "a.png",
+            FileKind::File,
+            MAX_CLIPBOARD_PNG as u64
+        )));
+        assert!(!looks_like_png_file(&entry(
+            "a.png",
+            FileKind::File,
+            MAX_CLIPBOARD_PNG as u64 + 1
+        )));
+        // 只有文件算：目录、链接即使名字像也不要
+        assert!(!looks_like_png_file(&entry("a.png", FileKind::Dir, 10)));
+        assert!(!looks_like_png_file(&entry("a.png", FileKind::Link, 10)));
+        // 空路径：名称取不到就是空串，不 panic（接收侧本来也滤掉了路径为空的一项）
+        assert!(!looks_like_png_file(&FileEntry {
+            path: vec![],
+            kind: FileKind::File,
+            size: 10,
+            mtime: None,
+            target: None
+        }));
     }
 }

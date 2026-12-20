@@ -135,6 +135,21 @@ pub(crate) fn set_lock_on_end(hub: &StatusHub, on: bool) {
     hub.send_modify(|s| s.host.lock_on_end = Some(on));
 }
 
+/// 设置 → 本机里切换"收到图片文件怎么处理"（见 [`crate::config::ClipboardImageMode`]）：写进 config.toml，
+/// 马上生效，界面跟着变。写不进去就不改（理由同 [`set_lock_on_end`]）。要写文件：不在主线程、异步任务里调用
+pub(crate) fn set_clipboard_image_mode(hub: &StatusHub, mode: config::ClipboardImageMode) {
+    match config::save_clipboard_image_mode(mode) {
+        Ok(()) => {
+            config::set_clipboard_image_mode(mode);
+            info!(mode = mode.code(), "clipboard image mode: changed");
+        }
+        Err(e) => warn!("can't change the clipboard image mode: {e:#}"),
+    }
+    // 没改成也要按现在的刷新一次
+    let mode = config::clipboard_image_mode();
+    hub.send_modify(|s| s.host.clipboard_image_mode = Some(mode));
+}
+
 /// 同时控制桌面的会话共用键鼠。只在创建新的一套时读取，不在改设置时插拔设备。
 #[cfg(windows)]
 static USB_KEYBOARD_MOUSE: std::sync::LazyLock<Mutex<bool>> =
@@ -230,6 +245,7 @@ impl HostService {
         // SYSTEM 服务里的文件面板交给托盘执行（见 winsvc::panel）：开关照样公告，
         // 托盘里切了经 ToAgent 存进被控端的 config.toml（见 winsvc::ipc）
         let file_transfer = Some(file_panel::allowed());
+        let clipboard_image_mode = Some(config::clipboard_image_mode());
         #[cfg(windows)]
         let usb_keyboard_mouse = Some(usb_keyboard_mouse());
         #[cfg(not(windows))]
@@ -248,6 +264,7 @@ impl HostService {
                 || s.host.prevent_sleep != prevent_sleep
                 || s.host.remote_terminal != remote_terminal
                 || s.host.file_transfer != file_transfer
+                || s.host.clipboard_image_mode != clipboard_image_mode
                 || s.host.usb_keyboard_mouse != usb_keyboard_mouse
                 || s.host.virtual_display_gpu != virtual_display_gpu
                 || s.host.privacy_settings != privacy_settings;
@@ -255,6 +272,7 @@ impl HostService {
             s.host.prevent_sleep = prevent_sleep;
             s.host.remote_terminal = remote_terminal;
             s.host.file_transfer = file_transfer;
+            s.host.clipboard_image_mode = clipboard_image_mode;
             s.host.usb_keyboard_mouse = usb_keyboard_mouse;
             s.host.virtual_display_gpu = virtual_display_gpu;
             s.host.privacy_settings = privacy_settings;

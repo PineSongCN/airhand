@@ -239,7 +239,8 @@ impl RemoteOffer {
         &self.items
     }
 
-    /// 图片公告才自动读取；即使是名叫 clipboard.png 的普通文件也必须等用户粘贴。
+    /// 图片公告才自动读取；名叫 clipboard.png 的普通文件默认也要等用户粘贴
+    /// （调用方可以自己做预筛、把它当图片取回，见客户端 `clipboard::ClipSync::apply_files`）。
     pub fn image(&self) -> Option<RemoteFile> {
         use airhand_proto::files::{FileKind, MAX_CLIPBOARD_PNG};
         let [file] = self.items() else { return None };

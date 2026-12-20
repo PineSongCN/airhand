@@ -133,6 +133,10 @@ pub enum ToAgent {
     SetFileTransfer {
         on: bool,
     },
+    /// 被控端收到图片文件时怎么处理（见 `crate::config::ClipboardImageMode`）：写进 config.toml，马上生效
+    SetClipboardImageMode {
+        mode: crate::config::ClipboardImageMode,
+    },
     SetViewOnly {
         on: bool,
     },
@@ -456,6 +460,13 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) -> Option<FromAgen
             let hub = hub.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 crate::host::file_panel::save_allowed(&hub, on)
+            })
+            .await;
+        }
+        ToAgent::SetClipboardImageMode { mode } => {
+            let hub = hub.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::host::set_clipboard_image_mode(&hub, mode)
             })
             .await;
         }

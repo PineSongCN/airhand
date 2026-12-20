@@ -253,6 +253,8 @@ export interface HostState {
   remoteTerminal: boolean | null;
   /** 本机允不允许文件传输（被控端文件面板的开关，见 host/file_panel.rs；agent 模式、旧版服务没有此项） */
   fileTransfer: boolean | null;
+  /** 本机收到对方的图片文件时怎么处理：picture（把单个 PNG 解码成位图，粘贴进图片软件）/ file（原样投放成文件，粘贴进资源管理器）。旧版服务没有此项 */
+  clipboardImageMode: "picture" | "file" | null;
   /** 本机强制仅观看；旧版服务未提供此设置。 */
   viewOnly: boolean | null;
   waylandMode?: "portal" | "remember" | "wlr" | null;
@@ -293,6 +295,7 @@ export type HostAction =
   | { cmd: "setLockOnEnd"; on: boolean }
   | { cmd: "setRemoteTerminal"; on: boolean }
   | { cmd: "setFileTransfer"; on: boolean }
+  | { cmd: "setClipboardImageMode"; mode: NonNullable<HostState["clipboardImageMode"]> }
   | { cmd: "setViewOnly"; on: boolean }
   | { cmd: "setWaylandMode"; mode: NonNullable<HostState["waylandMode"]> }
   | { cmd: "endTerminal"; number: number }

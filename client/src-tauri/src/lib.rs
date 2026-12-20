@@ -201,6 +201,22 @@ impl Hosting {
         }
     }
 
+    /// 设置 → 本机里切换"收到图片文件怎么处理"（见 `config::ClipboardImageMode`）。`hub`：本进程里的被控端用的状态（就是托盘的）
+    fn set_clipboard_image_mode(&self, hub: &StatusHub, mode: config::ClipboardImageMode) {
+        match self {
+            Hosting::InProcess(_) => {
+                let hub = hub.clone();
+                // 要写配置文件，不在主线程上做
+                std::thread::spawn(move || host::set_clipboard_image_mode(&hub, mode));
+            }
+            // 服务里的被控端是 SYSTEM：config.toml 由它维护，开关经它写进去，状态经 AgentStatus 流回来
+            #[cfg(windows)]
+            Hosting::Service(link) => {
+                link.send(winsvc::ipc::ToAgent::SetClipboardImageMode { mode })
+            }
+        }
+    }
+
     /// 菜单里切换"不自动睡眠"（macOS，见 `host::power`）。`hub`：本进程里的被控端用的状态（就是托盘的）
     fn set_prevent_sleep(&self, hub: &StatusHub, on: bool) {
         match self {
@@ -571,6 +587,10 @@ enum Action {
     SetFileTransfer {
         on: bool,
     },
+    /// 被控端收到图片文件时怎么处理（解码成位图 / 原样投放，见 `config::ClipboardImageMode`）
+    SetClipboardImageMode {
+        mode: config::ClipboardImageMode,
+    },
     #[cfg(target_os = "linux")]
     SetWaylandMode {
         mode: config::wayland::Mode,
@@ -677,6 +697,11 @@ fn do_action(app: &AppHandle, action: Action) {
         Action::SetFileTransfer { on } => {
             if let Some(h) = &state.services.lock().unwrap().host {
                 h.set_file_transfer(&state.hub, on);
+            }
+        }
+        Action::SetClipboardImageMode { mode } => {
+            if let Some(h) = &state.services.lock().unwrap().host {
+                h.set_clipboard_image_mode(&state.hub, mode);
             }
         }
         #[cfg(target_os = "linux")]

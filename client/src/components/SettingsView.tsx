@@ -359,6 +359,7 @@ function HostPage({ host }: { host: HostState }) {
   const awdl = host.pauseAwdl;
   const autostart = host.autostart;
   const waylandHint = useId();
+  const clipImageHint = useId();
   const running = host.runtime === "running";
   // macOS 的登录项也能在系统设置里改。只在进入本页、切回本页时查，不在后台轮询。
   useEffect(() => {
@@ -400,7 +401,7 @@ function HostPage({ host }: { host: HostState }) {
         </Group>
       )}
 
-      {(host.viewOnly != null || host.lockOnEnd !== null || host.remoteTerminal !== null || host.fileTransfer !== null || host.waylandMode || host.usbKeyboardMouse != null || host.virtualDisplayGpu != null || host.preventSleep !== null || awdl) && (
+      {(host.viewOnly != null || host.lockOnEnd !== null || host.remoteTerminal !== null || host.fileTransfer !== null || host.clipboardImageMode != null || host.waylandMode || host.usbKeyboardMouse != null || host.virtualDisplayGpu != null || host.preventSleep !== null || awdl) && (
         <Group title={t("settings.remote")}>
           {host.viewOnly != null && <AccessToggle viewOnly={host.viewOnly} />}
           {host.lockOnEnd !== null && (
@@ -427,6 +428,32 @@ function HostPage({ host }: { host: HostState }) {
               checked={host.fileTransfer}
               onChange={(on) => hostAction({ cmd: "setFileTransfer", on })}
             />
+          )}
+          {host.clipboardImageMode != null && (
+            <Row
+              title={t("clipboardImageMode.title")}
+              desc={<span id={clipImageHint}>{t("clipboardImageMode.hint")}</span>}
+              stack
+            >
+              <div
+                className="segmented wrap"
+                role="group"
+                aria-label={t("clipboardImageMode.title")}
+                aria-describedby={clipImageHint}
+              >
+                {(["picture", "file"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={host.clipboardImageMode === mode ? "active" : ""}
+                    aria-pressed={host.clipboardImageMode === mode}
+                    onClick={() => hostAction({ cmd: "setClipboardImageMode", mode })}
+                  >
+                    {t(`clipboardImageMode.${mode}`)}
+                  </button>
+                ))}
+              </div>
+            </Row>
           )}
           {host.waylandMode && (
             <Row title={t("wayland.title")} desc={<span id={waylandHint}>{t("wayland.hint")}</span>} stack>

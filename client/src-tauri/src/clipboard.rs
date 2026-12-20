@@ -9,7 +9,7 @@
 
 mod image;
 
-// Windows 隐私屏保接收的也是不可信的 RGBA8 PNG，复用尺寸、分配和格式检查。
+// Windows 隐私屏保接收的也是不可信的 PNG，复用尺寸、分配和解码检查（decode 会把各种 PNG 归一化成 RGBA）。
 #[cfg(windows)]
 pub(crate) use image::decode as decode_png;
 
@@ -483,10 +483,23 @@ impl ClipSync {
     }
 
     /// 只有带位图标记的公告才取回像素；普通文件仍由 [`crate::clipfiles`] 放置、粘贴时才传。
+    /// 图片模式（默认）下，收到的单个 PNG 图片文件也立刻取回来解码成位图，能粘贴进图片软件
+    /// （见 [`crate::config::ClipboardImageMode`]）；文件模式下原样投放。
+    ///
+    /// 图片模式的两点代价：① 公告一到就下载整个文件，不等用户粘贴，比 [`crate::clipfiles`] 的惰性投放费带宽；
+    /// ② 预筛只看名字和大小（见 `image::sniff_single_png`），名字像 PNG 却解码失败的（APNG、改名的 JPEG、
+    /// 损坏的）不会被投放，剪贴板保持原样，只记一条警告。
     pub fn apply_files(&self, offer: RemoteOffer) {
         // 之后本机再复制同样的东西也要同步过去
         self.synced.store(0, Ordering::Release);
         if let Some(file) = offer.image() {
+            self.withdraw_mac_files();
+            self.queue(Write::Image(Box::new(image::Incoming { offer, file })));
+            return;
+        }
+        if crate::config::clipboard_image_mode() == crate::config::ClipboardImageMode::Picture
+            && let Some(file) = image::sniff_single_png(&offer)
+        {
             self.withdraw_mac_files();
             self.queue(Write::Image(Box::new(image::Incoming { offer, file })));
             return;

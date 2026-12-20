@@ -163,6 +163,35 @@ impl PrivacyPolicy {
     }
 }
 
+/// 被控端收到对方的图片文件时怎么处理（`clipboard_image_mode`）。模板里没有它：在设置 → 本机里切换时写入
+/// （[`save_clipboard_image_mode`]，马上生效）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClipboardImageMode {
+    /// 把收到的单个 PNG 图片解码成位图，能粘贴进图片软件（默认）
+    #[default]
+    Picture,
+    /// 收到的文件原样投放（在资源管理器里粘贴成文件）
+    File,
+}
+
+impl ClipboardImageMode {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Picture => "picture",
+            Self::File => "file",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "picture" => Some(Self::Picture),
+            "file" => Some(Self::File),
+            _ => None,
+        }
+    }
+}
+
 /// 进程启动时读到的配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -203,6 +232,9 @@ pub struct Settings {
     /// 允许文件传输（`file_transfer`，被控端的文件面板，见 `host::file_panel`）。模板里没有它：在托盘菜单里切换时写入
     /// （[`save_file_transfer`]，马上生效）
     pub file_transfer: bool,
+    /// 被控端收到对方的图片文件时怎么处理（`clipboard_image_mode`，见 [`ClipboardImageMode`]）。模板里没有它：
+    /// 在设置 → 本机里切换时写入（[`save_clipboard_image_mode`]，马上生效）
+    pub clipboard_image_mode: ClipboardImageMode,
     /// 本机仅允许观看。优先于远程终端等单项授权。
     pub host_view_only: bool,
     /// 远程终端里跑什么 shell（`terminal_shell`，模板里没有它）：Windows 是一整条命令行（例如
@@ -254,6 +286,7 @@ impl Default for Settings {
             lock_on_end: false,
             remote_terminal: true,
             file_transfer: true,
+            clipboard_image_mode: ClipboardImageMode::default(),
             host_view_only: false,
             terminal_shell: None,
             prevent_sleep: false,
@@ -407,6 +440,12 @@ fn parse(text: &str) -> Result<Settings> {
     if let Some(v) = doc.get("file_transfer").and_then(|v| v.as_bool()) {
         s.file_transfer = v;
     }
+    if let Some(v) = doc.get("clipboard_image_mode").and_then(Item::as_str) {
+        match ClipboardImageMode::from_code(v) {
+            Some(m) => s.clipboard_image_mode = m,
+            None => warn!("config.toml: unknown clipboard_image_mode {v:?}, using the default"),
+        }
+    }
     if let Some(v) = doc.get("host_view_only").and_then(Item::as_bool) {
         s.host_view_only = v;
     }
@@ -474,6 +513,21 @@ fn parse(text: &str) -> Result<Settings> {
         }
     }
     Ok(s)
+}
+
+/// 现在用的"收到图片文件怎么处理"：启动时按配置文件，之后在设置 → 本机里改了就换掉（[`set_clipboard_image_mode`]）。
+/// 被控端的剪贴板同步按它决定把收到的图片解码成位图还是原样投放（见 `crate::clipboard`）
+static CLIPBOARD_IMAGE_MODE: LazyLock<watch::Sender<ClipboardImageMode>> =
+    LazyLock::new(|| watch::Sender::new(settings().clipboard_image_mode));
+
+/// 被控端现在收到图片文件时怎么处理（见 [`ClipboardImageMode`]）
+pub fn clipboard_image_mode() -> ClipboardImageMode {
+    *CLIPBOARD_IMAGE_MODE.borrow()
+}
+
+/// 换掉现在用的"收到图片文件怎么处理"：马上生效，不用重新启动
+pub fn set_clipboard_image_mode(mode: ClipboardImageMode) {
+    CLIPBOARD_IMAGE_MODE.send_replace(mode);
 }
 
 /// 现在用的中转服务器设置：启动时按配置文件，之后在控制台里改了就换掉（[`set_server`]、[`apply_server`]）
@@ -963,6 +1017,13 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     }
     if let Some(on) = old.get("file_transfer").and_then(Item::as_bool) {
         put_file_transfer(&mut doc, on);
+    }
+    if let Some(m) = old
+        .get("clipboard_image_mode")
+        .and_then(Item::as_str)
+        .and_then(ClipboardImageMode::from_code)
+    {
+        put_clipboard_image_mode(&mut doc, m);
     }
     if let Some(on) = old.get("host_view_only").and_then(Item::as_bool) {
         put_host_view_only(&mut doc, on);
@@ -1517,6 +1578,32 @@ fn file_transfer_note() -> String {
     tr!(
         "# 允许文件传输：配对过的控制端可以浏览这台电脑的文件，上传、下载（会话里的文件面板）。在托盘菜单里切换时记下\n",
         "# Allow file transfer: paired controllers can browse this computer's files and upload and download them (the file panel in a session). Saved when you switch it in the tray menu\n"
+    )
+}
+
+/// 保存"收到图片文件怎么处理"（设置 → 本机里切换的）
+pub fn save_clipboard_image_mode(mode: ClipboardImageMode) -> Result<()> {
+    edit(|doc| {
+        put_clipboard_image_mode(doc, mode);
+        Ok(())
+    })
+}
+
+/// 写入 `clipboard_image_mode`（模板里没有：默认解码成位图。加上时带一段说明）
+fn put_clipboard_image_mode(doc: &mut DocumentMut, mode: ClipboardImageMode) {
+    put_setting(
+        doc,
+        "clipboard_image_mode",
+        toml_edit::value(mode.code()),
+        clipboard_image_mode_note,
+    );
+}
+
+/// `clipboard_image_mode` 前面的说明
+fn clipboard_image_mode_note() -> String {
+    tr!(
+        "# 收到图片文件时：\"picture\"（默认，把单个 PNG 解码成位图，能粘贴进图片软件）或 \"file\"（原样投放成文件，能粘贴进资源管理器）。在设置 → 本机里切换时记下\n",
+        "# When receiving an image file: \"picture\" (default, decodes a single PNG into a bitmap so it pastes into image apps) or \"file\" (drops it as a file so it pastes into Explorer). Saved when you switch it in Settings → This device\n"
     )
 }
 
@@ -2425,6 +2512,42 @@ mod tests {
         put_file_transfer(&mut doc, false);
         let again = regenerate(Some(&doc.to_string())).unwrap().to_string();
         assert!(!parse(&again).unwrap().file_transfer);
+    }
+
+    /// 收到图片文件默认解码成位图（模板里没有这一项）；在设置里换成"文件"时记下，带一段说明；
+    /// 文件被删掉重新生成时接着用
+    #[test]
+    fn clipboard_image_mode_is_saved() {
+        let tpl = template();
+        assert!(!tpl.contains("clipboard_image_mode"));
+        assert_eq!(
+            parse(&tpl).unwrap().clipboard_image_mode,
+            ClipboardImageMode::Picture
+        );
+
+        let mut doc: DocumentMut = tpl.parse().unwrap();
+        put_clipboard_image_mode(&mut doc, ClipboardImageMode::File);
+        let text = doc.to_string();
+        let note = clipboard_image_mode_note();
+        let note = note.lines().next().unwrap();
+        let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
+        assert!(at(note) < at("clipboard_image_mode = \"file\""));
+        assert_eq!(
+            parse(&text).unwrap().clipboard_image_mode,
+            ClipboardImageMode::File
+        );
+        put_clipboard_image_mode(&mut doc, ClipboardImageMode::Picture);
+        assert_eq!(
+            doc.to_string().matches("clipboard_image_mode = ").count(),
+            1
+        );
+
+        put_clipboard_image_mode(&mut doc, ClipboardImageMode::File);
+        let again = regenerate(Some(&doc.to_string())).unwrap().to_string();
+        assert_eq!(
+            parse(&again).unwrap().clipboard_image_mode,
+            ClipboardImageMode::File
+        );
     }
 
     /// 不自动睡眠默认关（模板里没有这一项）；在菜单里打开时记下，带一段说明，之后只改值；
