@@ -564,7 +564,7 @@ function HostPage({ host }: { host: HostState }) {
 // ───────────────────────── 远程解锁 ─────────────────────────
 
 /**
- * 一条凭据（密码 / PIN）的录入行：失焦才发；"存没存"变了之后清空输入框。
+ * 一条凭据（密码 / PIN）的录入行：失焦或按回车才发；"存没存"变了之后清空输入框。
  * 存着的时候给一个"移除"（发空串，合并层按删除算）。`flushRef` 给宿主用：
  * 对话框关闭前来不及失焦（Esc 关闭时输入框随对话框卸载，blur 不触发）就调它把没发的补上
  */
@@ -619,6 +619,11 @@ export function CredRow({ title, hint, stored, placeholderStored, placeholderNew
         aria-describedby={id}
         onChange={(e) => { edited.current = true; setText(e.target.value); }}
         onBlur={submit}
+        // 打完凭据按回车就当"存好了"：和失焦同一口径（输入法组字中的回车不算）
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+          submit();
+        }}
       />
       {!dirty && (stored ? (
         <div className="row-status">

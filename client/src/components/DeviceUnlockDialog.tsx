@@ -2,7 +2,7 @@
 //
 // 凭据只用当前用户的 DPAPI 加密存在控制端的 config.toml（[[device_unlock]]，见 Rust 端 devices.rs），
 // 发解锁请求时才随端到端加密的会话送到被控端（见 lib/session.ts 的 unlock()）——被控端不存。
-// 改动都是即时保存的：顺序、自动解锁点了就发，凭据失焦才发、关闭前把没赶失焦的补发
+// 改动都是即时保存的：顺序、自动解锁点了就发，凭据失焦或回车才发、关闭前把没发的补上
 // （CredRow 的口径：没动保持、"移除"清空、文字替换）。
 import { useEffect, useId, useRef, useState } from "react";
 import { api, type DeviceUnlockItem, type UnlockMethodPref } from "../lib/api";
@@ -90,6 +90,8 @@ export function DeviceUnlockDialog({ server, code, name, onClose }: {
       ref={ref}
       className="dialog device-unlock"
       aria-labelledby="device-unlock-title"
+      // 读取已存设置期间控件都禁用，告诉读屏软件先别念内容
+      aria-busy={phase === "loading"}
       // 点对话框外面也关掉（还不支持 closedby 的浏览器里 Esc 照样能关）
       {...({ closedby: "any" } as object)}
       onClose={close}
@@ -157,7 +159,8 @@ export function DeviceUnlockDialog({ server, code, name, onClose }: {
       {phase === "failed" && <p className="field-error" role="alert">{t("unlock.loadFailed")}</p>}
       {saveFailed && <p className="field-error" role="alert">{t("unlock.saveFailed")}</p>}
       <div className="dialog-actions">
-        <button className="primary-btn" autoFocus onClick={close}>{t("unlock.done")}</button>
+        {/* 不抢焦点：showModal 后焦点在对话框上，打开就直接按回车不至于误关；Esc 照常能关 */}
+        <button className="primary-btn" onClick={close}>{t("unlock.done")}</button>
       </div>
     </dialog>
   );
