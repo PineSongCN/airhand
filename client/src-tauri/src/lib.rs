@@ -997,10 +997,11 @@ async fn device_unlock_save(
     if state.service_mode {
         state.send_to_service(winsvc::ipc::ToAgent::SaveDeviceUnlock { entries: list.clone() })?;
         // 管道只是把消息排进队列：等服务真的把这份列表写进文件再放锁，
-        // 下一次合并才读得到这一次的结果
+        // 下一次合并才读得到这一次的结果。等不到就报错：界面要告诉用户这次没存上，不能假装存好了
         tauri::async_runtime::spawn_blocking(move || wait_unlock_written(&list))
             .await
-            .map_err(Problem::failed)?;
+            .map_err(Problem::failed)?
+            .map_err(|e| Problem::failed(format!("{e:#}")))?;
         return Ok(());
     }
     tauri::async_runtime::spawn_blocking(move || config::save_device_unlock(&list))
@@ -1010,15 +1011,18 @@ async fn device_unlock_save(
 }
 
 /// 等 `list` 落进 config.toml：逐项看这次发出去的加密串在不在文件里（服务用临时文件+改名整体替换，
-/// 在就一定是写完的）。10 秒还不在就不等了（退回串行前的行为，总比卡死好）
+/// 在就一定是写完的）。10 秒还不在就报错——这次保存没有落盘，下一次合并会读不到、界面也要显示失败
 #[cfg(windows)]
-fn wait_unlock_written(list: &[devices::UnlockEntry]) {
+fn wait_unlock_written(list: &[devices::UnlockEntry]) -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let written = config::read_text()
             .is_some_and(|text| list.iter().all(|e| text.contains(e.code.as_str())));
-        if written || std::time::Instant::now() > deadline {
-            return;
+        if written {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            anyhow::bail!("the service didn't write the unlock settings into the config within 10 s");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
