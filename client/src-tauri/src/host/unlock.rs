@@ -77,9 +77,8 @@ impl UnlockState {
     /// 锁屏状态定时检查（会话的 `Tick::Lock`）：状态变了告诉控制端，解锁线程的结果有就处理掉。
     /// 解不解锁由控制端决定（它有自己的设置和凭据），被控端不自动起解锁
     pub(super) fn poll(&mut self, out: &Outbox) {
-        let attempted = self.attempting;
-        if let Some((ok, _)) = self.take_result() {
-            let method = attempted.unwrap_or(UnlockMethod::Password);
+        // 用解锁线程报的"实际用了哪种凭据"（顺序里可能是第二种试成的），不是起线程时猜的那个
+        if let Some((ok, method)) = self.take_result() {
             info!(ok, ?method, "remote unlock finished");
             if let Err(e) = out.send(&HostMsg::UnlockResult { ok, method }) {
                 warn!("can't tell the controller the unlock result: {e:#}");
