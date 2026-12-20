@@ -939,7 +939,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </div>
         )}
         {unlockSettings && (
-          <DeviceUnlockDialog server={s.server} code={s.code} name={s.hostName || fmtCode(s.code)}
+          <DeviceUnlockDialog server={s.server} code={s.code} name={s.hostName || fmtCode(s.code)} os={s.hostOs}
             onClose={() => setUnlockSettings(false)} />
         )}
         {live && s.gamePaused && <div className="lock-hint">{t("session.clickToLock")}</div>}

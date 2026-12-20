@@ -37,6 +37,21 @@ export const IconMore = (p: P) => base(p, <path strokeWidth="3" d="M4 12h.01m7.9
 export const IconEye = (p: P) =>
   base(p, <><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" /></>);
 
+export const IconEyeOff = (p: P) =>
+  base(p, <>
+    <path d="M4 4l16 16" />
+    <path d="M10.6 5.2A10.4 10.4 0 0 1 12 5c6.5 0 10 7 10 7a17.9 17.9 0 0 1-3 3.9M6.7 7C4 8.8 2 12 2 12s3.5 7 10 7a10 10 0 0 0 3.4-.6" />
+    <path d="M10 10.2a3 3 0 0 0 4 4.2" />
+  </>);
+
+export const IconKeypad = (p: P) =>
+  base(p, <>
+    <rect x="4" y="3" width="16" height="18" rx="3" />
+    <circle cx="8.5" cy="8" r=".7" /><circle cx="12" cy="8" r=".7" /><circle cx="15.5" cy="8" r=".7" />
+    <circle cx="8.5" cy="12" r=".7" /><circle cx="12" cy="12" r=".7" /><circle cx="15.5" cy="12" r=".7" />
+    <circle cx="8.5" cy="16" r=".7" /><circle cx="12" cy="16" r=".7" /><circle cx="15.5" cy="16" r=".7" />
+  </>);
+
 export const IconAppWindow = (p: P) =>
   base(p, <><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M3 9h18M6 6.5h.5M9 6.5h.5" /></>);
 /** 终端（远程终端：不传画面，只开命令行） */

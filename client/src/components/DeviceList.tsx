@@ -298,7 +298,7 @@ function DeviceItem({ device, session, disabled, onOpen, onForget }: {
         </div>
       )}
       {unlockSettings && (
-        <DeviceUnlockDialog server={device.server} code={device.code} name={deviceTitle(device)}
+        <DeviceUnlockDialog server={device.server} code={device.code} name={deviceTitle(device)} os={device.os}
           onClose={() => setUnlockSettings(false)} />
       )}
     </li>
