@@ -13,7 +13,7 @@ use bytes::Bytes;
 use quinn::{ReadError, RecvStream, VarInt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::Inner;
 use crate::lanes::LaneStreams;
@@ -491,19 +491,37 @@ impl RemoteFile {
                 Some(Delivery::Error(e)) => e,
             };
             self.cancel();
-            // 连接出了问题（直连断了）、对方忙：从这里再取
-            let retry = matches!(error, FileError::Closed | FileError::Busy)
+            // 连接出了问题（直连断了）、对方忙、读的时候出错了：从这里再取。
+            // Io 也在内——被控端是 Windows 服务时，读文件要经命名管道委托给托盘，
+            // 那一层本来就会偶发抖动（托盘重连、回答丢失），一次抖动不该直接判死
+            let retry = matches!(error, FileError::Closed | FileError::Busy | FileError::Io)
                 && self.retries < RETRIES
                 && !self.inner.is_closed();
             if !retry {
-                debug!(
-                    name = self.name(),
-                    ?error,
-                    "reading a clipboard file failed"
-                );
+                // 放弃时才打 warn：重试过程中的每次失败只打 debug，避免日志洪水
+                if self.retries > 0 {
+                    debug!(
+                        name = self.name(),
+                        ?error,
+                        retries = self.retries,
+                        "reading a clipboard file failed, giving up"
+                    );
+                } else {
+                    warn!(
+                        name = self.name(),
+                        ?error,
+                        "reading a clipboard file failed"
+                    );
+                }
                 self.inner.notice(self.name(), error);
                 return Err(error);
             }
+            debug!(
+                name = self.name(),
+                ?error,
+                retry = self.retries + 1,
+                "reading a clipboard file failed, retrying"
+            );
             self.retries += 1;
             tokio::time::sleep(Duration::from_millis(300 * u64::from(self.retries))).await;
         }

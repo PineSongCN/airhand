@@ -20,7 +20,7 @@ use bytes::Bytes;
 use quinn::{SendStream, VarInt, WriteError};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::{Inner, Provider, matches_offered_root};
 use crate::lanes::open_lane;
@@ -555,7 +555,7 @@ async fn serve_one(
             }
         }
         Err(Stop::Failed(error)) => {
-            debug!(fetch, ?error, "can't send a clipboard file");
+            warn!(fetch, ?error, "can't send a clipboard file");
             // 原因先发（控制通道优先级高，多半比 reset 先到），取的一方就知道为什么
             inner.send(FileMsg::Failed { fetch, error });
             if let Some(s) = &mut stream {
@@ -571,10 +571,17 @@ async fn serve_one(
             });
             inner.notice(&name, FileError::TooLarge);
         }
+        // 写不下去、连接断了：取的一方收不到任何解释，只会一直干等——原因也要发过去
         Err(Stop::Stopped(_) | Stop::Broken) => {
+            warn!(fetch, ?r, "a clipboard file transfer broke");
+            inner.send(FileMsg::Failed {
+                fetch,
+                error: FileError::Closed,
+            });
             if let Some(s) = &mut stream {
                 let _ = s.reset(code(0));
             }
+            inner.notice(&name, FileError::Closed);
         }
     }
     inner.local.lock().unwrap().serving.remove(&fetch);
@@ -624,10 +631,19 @@ async fn send_file(
             inner.paths.relay().clone()
         }
     };
+    // 开流失败时 stream 还没建立，落到"断了"的分支连 reset 都没有——取的一方完全无感。
+    // 这里直接当成给不了，把原因发过去
     let s = stream.insert(
         open_lane(&conn, inner.session_id, SessionLane::File)
             .await
-            .map_err(|_| Stop::Broken)?,
+            .map_err(|e| {
+                warn!(
+                    fetch = req.fetch,
+                    ?e,
+                    "can't open a file lane to serve a file"
+                );
+                Stop::Failed(FileError::Closed)
+            })?,
     );
     write(s, Bytes::copy_from_slice(&req.fetch.to_le_bytes())).await?;
     let mut sealer = inner.keys.sealer(req.fetch);
@@ -652,6 +668,12 @@ async fn send_file(
                 // 比复制时短了
                 std::io::ErrorKind::UnexpectedEof => FileError::Changed,
                 std::io::ErrorKind::PermissionDenied => FileError::Denied,
+                // 被控端是 Windows 服务时读文件要经托盘（winsvc/panel.rs 的 TrayReader）：
+                // 托盘重连过会把 Expired/Closed 映射成 WouldBlock 送过来，
+                // 这里必须接住变成 Busy，否则取的一方（files::fetch 的 RemoteFile::read）
+                // 的重试就失效了——两处是一根链，改任何一头都要看另一头
+                std::io::ErrorKind::WouldBlock => FileError::Busy,
+                std::io::ErrorKind::NotFound => FileError::NotFound,
                 _ => FileError::Io,
             })
         })?;

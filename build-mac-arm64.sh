@@ -14,6 +14,19 @@ for cmd in node npm npx python3 rustup rustc cargo git curl hdiutil; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "[ERROR] 缺少命令: $cmd" >&2; exit 1; }
 done
 
+# 自签名证书签名：让 TCC 授权（屏幕录制/麦克风/辅助功能等）跨重编译持久。
+# ad-hoc 签名（codesign -s -）的 designated requirement 钉在二进制 cdhash 上，
+# 每次重编译哈希都变，macOS 视为新 app，授权全部失效。
+# 自签名证书把 requirement 钉在 identifier + certificate leaf 上，跨构建恒定。
+# 机器上没有证书时回退 ad-hoc（tauri.macos.conf.json 里的默认值）。
+CERT_NAME="Airhand Local Signing"
+if security find-identity -v -p codesigning 2>/dev/null | grep -q "$CERT_NAME"; then
+  echo "[INFO] 使用自签名证书签名: ${CERT_NAME}（TCC 授权可持久）"
+else
+  echo "[WARN] 未找到证书 '${CERT_NAME}'，回退 ad-hoc 签名（每次重编译 TCC 授权会重置）"
+  echo "[WARN] 创建方法：运行 scripts/macos-selfsign-cert.sh"
+fi
+
 # Rust 需要 1.85+（项目使用 edition 2024）。
 rust_minor="$(rustc -V | awk '{print $2}' | cut -d. -f2)"
 if (( rust_minor < 85 )); then
@@ -46,14 +59,16 @@ trap cleanup EXIT
 echo "[INFO] 安装前端依赖"
 npm ci --no-audit --no-fund --prefix client
 
-# GitHub 代理不通时，codeload 直连通常仍可用：把 airhand-dock v0.3.0
+# GitHub 代理不通时，codeload 直连通常仍可用：把 airhand-dock v0.5.0
 # 下载到本地，用临时 CARGO_HOME 里的 patch 替换 git 依赖，不改仓库文件。
-DOCK_DIR="${TMPDIR:-/tmp}/airhand-dock-v0.3.0"
+# 版本必须与 client/src-tauri/Cargo.toml 里 airhand-dock 的 tag 保持一致。
+DOCK_TAG="v0.5.0"
+DOCK_DIR="${TMPDIR:-/tmp}/airhand-dock-${DOCK_TAG}"
 if [[ ! -f "$DOCK_DIR/Cargo.toml" ]]; then
-  echo "[INFO] 下载 airhand-dock v0.3.0 源码"
+  echo "[INFO] 下载 airhand-dock ${DOCK_TAG} 源码"
   mkdir -p "$DOCK_DIR"
   curl --noproxy '*' -fsSL \
-    https://codeload.github.com/sqlpxc/airhand-dock/tar.gz/refs/tags/v0.3.0 \
+    "https://codeload.github.com/sqlpxc/airhand-dock/tar.gz/refs/tags/${DOCK_TAG}" \
     -o "$DOCK_DIR.tar.gz"
   tar -xzf "$DOCK_DIR.tar.gz" -C "$DOCK_DIR" --strip-components=1
 fi
@@ -75,14 +90,16 @@ echo "[INFO] 构建 Tauri 应用（$VERSION, arm64）"
 # 只让 Tauri 生成并签名 .app：它的 create-dmg 在本机要么 grep 正则报错，
 # 要么 Finder AppleScript 超时（-1712），都只是 DMG 美化步骤，跳过即可。
 rm -f "$DMG"
+# 构建前清掉旧产物，防止编译失败时误用上次构建的 Airhand.app 打出假成功的 DMG。
+rm -rf "$APP_DIR/Airhand.app"
 set +e
 ( cd client && npx tauri build --bundles app --target aarch64-apple-darwin )
 build_rc=$?
 set -e
 
-if [[ ! -x "$APP_DIR/Airhand.app/Contents/MacOS/airhand" ]]; then
-  echo "[ERROR] 编译失败，未生成 Airhand.app" >&2
-  exit "$build_rc"
+if (( build_rc != 0 )) || [[ ! -x "$APP_DIR/Airhand.app/Contents/MacOS/airhand" ]]; then
+  echo "[ERROR] 编译失败（exit=$build_rc），未生成 Airhand.app；不产出 DMG" >&2
+  exit "${build_rc:-1}"
 fi
 
 # 先卸载可能残留的临时卷，避免反复运行后堆积。

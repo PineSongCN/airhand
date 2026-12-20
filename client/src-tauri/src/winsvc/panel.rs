@@ -395,11 +395,33 @@ impl Read for TrayReader {
                 Ok(n)
             }
             Msg::Data {
-                error: Some(FileError::Denied),
-                ..
-            } => Err(std::io::ErrorKind::PermissionDenied.into()),
-            _ => Err(std::io::Error::other("reading through the tray failed")),
+                error: Some(e), ..
+            } => {
+                // 别把托盘回的原因都塌缩成"io 错误"：取的一方靠它决定要不要重试
+                warn!(file, err = ?e, "the tray failed to read a file");
+                Err(tray_read_error(e))
+            }
         }
+    }
+}
+
+/// 托盘读文件失败时回给 [`TrayReader`] 的 io 错误。
+///
+/// 映射刻意保留"可重试"的信号：`Expired`/`Closed` 多半是托盘重连过
+/// （每次连接都是一个新的 [`TraySide`]，之前打开的文件都没了），转成
+/// [`std::io::ErrorKind::WouldBlock`]，被控端 [`airhand_link::files::serve`]
+/// 的 kind 映射会把它变成 [`FileError::Busy`]，取的一方
+/// （`airhand_link::files::fetch` 的 `RemoteFile::read`）就会重试。
+/// 改动这条链路的任何一环之前，先看这三处是不是还连着。
+fn tray_read_error(e: FileError) -> std::io::Error {
+    match e {
+        FileError::Denied => std::io::ErrorKind::PermissionDenied.into(),
+        FileError::NotFound => std::io::ErrorKind::NotFound.into(),
+        FileError::Expired | FileError::Closed => std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            e.name().unwrap_or("the tray went away"),
+        ),
+        other => std::io::Error::other(other.name().unwrap_or("io")),
     }
 }
 
@@ -1001,5 +1023,37 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// 托盘读文件失败的映射：可重试的信号（WouldBlock）不能被塌缩成硬失败。
+    /// 这条链路连着被控端 `airhand_link::files::serve` 的 kind 映射和
+    /// `airhand_link::files::fetch` 的 RemoteFile::read 重试，改动时先看这里。
+    #[test]
+    fn tray_read_errors_keep_their_retry_signals() {
+        // 没权限、文件不在了：如实映射，不重试
+        assert_eq!(
+            tray_read_error(FileError::Denied).kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            tray_read_error(FileError::NotFound).kind(),
+            std::io::ErrorKind::NotFound
+        );
+        // 托盘重连过（reader 没了）：可重试，被控端会把它变成 Busy
+        assert_eq!(
+            tray_read_error(FileError::Expired).kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            tray_read_error(FileError::Closed).kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        // 其余（含对方版本新增的 Unknown）：普通 io 错误，消息里带上原因的名字
+        assert_eq!(tray_read_error(FileError::Io).kind(), std::io::ErrorKind::Other);
+        assert_eq!(
+            tray_read_error(FileError::Unknown(99)).kind(),
+            std::io::ErrorKind::Other
+        );
+        assert!(tray_read_error(FileError::Io).to_string().contains("io"));
     }
 }
