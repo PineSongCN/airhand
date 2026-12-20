@@ -386,6 +386,9 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
     }
 }
 
+/// `[[device_unlock]]` 的写串行化：读改整个文件，并发写会互相覆盖（见 [`handle`] 的 `SaveDeviceUnlock` 分支）
+static SAVE_UNLOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) -> Option<FromAgent> {
     let (cmds, autostart) = (&agent.cmds, &agent.autostart);
     match msg {
@@ -576,10 +579,14 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) -> Option<FromAgen
             }
         }
         ToAgent::SaveDeviceUnlock { entries } => {
-            // 只改 [[device_unlock]]，每一项写之前再检查一遍（见 devices::unlock_to_table）
+            // 只改 [[device_unlock]]，每一项写之前再检查一遍（见 devices::unlock_to_table）。
+            // 多个控制台连接可能同时发：读改整个文件，串行写才不会互相覆盖
             let n = entries.len();
             let r =
-                tokio::task::spawn_blocking(move || crate::config::save_device_unlock(&entries))
+                tokio::task::spawn_blocking(move || {
+                    let _guard = SAVE_UNLOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::config::save_device_unlock(&entries)
+                })
                     .await;
             match r {
                 Ok(Ok(())) => info!(n, "saved the device unlock settings"),

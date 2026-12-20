@@ -972,6 +972,12 @@ async fn device_unlock_load() -> Vec<devices::DeviceUnlockView> {
         .unwrap_or_default()
 }
 
+/// 解锁设置的保存一次只做一个：合并要读 config.toml，而上一次保存经命名管道交给服务写、
+/// 还没落盘时再合并会读到旧状态，把刚存进去的凭据和设置整个覆盖掉（丢更新）。
+/// 锁一直持有到这一次写落盘（见 [`wait_unlock_written`]）
+#[cfg(windows)]
+static UNLOCK_SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 保存一台设备的解锁设置（"我的设备"、会话锁屏横幅里改的）：和文件里已有的项合并后写进
 /// `[[device_unlock]]`。`password` / `pin` `None` 保持存了的、`Some("")` 去掉、`Some(text)` 换上
 #[tauri::command]
@@ -980,6 +986,8 @@ async fn device_unlock_save(
     state: tauri::State<'_, AppState>,
     item: devices::UnlockItem,
 ) -> Result<(), Problem> {
+    #[cfg(windows)]
+    let _guard = UNLOCK_SAVE.lock().await;
     let list = tauri::async_runtime::spawn_blocking(move || devices::merge_unlock(&[item]))
         .await
         .map_err(Problem::failed)?
@@ -987,12 +995,33 @@ async fn device_unlock_save(
     // Windows 安装版：配置文件在安装目录里，由服务里的被控端维护（托盘没有写权限），经命名管道交给它写
     #[cfg(windows)]
     if state.service_mode {
-        return state.send_to_service(winsvc::ipc::ToAgent::SaveDeviceUnlock { entries: list });
+        state.send_to_service(winsvc::ipc::ToAgent::SaveDeviceUnlock { entries: list.clone() })?;
+        // 管道只是把消息排进队列：等服务真的把这份列表写进文件再放锁，
+        // 下一次合并才读得到这一次的结果
+        tauri::async_runtime::spawn_blocking(move || wait_unlock_written(&list))
+            .await
+            .map_err(Problem::failed)?;
+        return Ok(());
     }
     tauri::async_runtime::spawn_blocking(move || config::save_device_unlock(&list))
         .await
         .map_err(Problem::failed)?
         .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+/// 等 `list` 落进 config.toml：逐项看这次发出去的加密串在不在文件里（服务用临时文件+改名整体替换，
+/// 在就一定是写完的）。10 秒还不在就不等了（退回串行前的行为，总比卡死好）
+#[cfg(windows)]
+fn wait_unlock_written(list: &[devices::UnlockEntry]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let written = config::read_text()
+            .is_some_and(|text| list.iter().all(|e| text.contains(e.code.as_str())));
+        if written || std::time::Instant::now() > deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// 解锁一台设备要用的凭据（界面发解锁请求前按需取，只用、不存）。没存过：`None`
