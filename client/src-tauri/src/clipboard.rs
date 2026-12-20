@@ -488,20 +488,23 @@ impl ClipSync {
     ///
     /// 图片模式的两点代价：① 公告一到就下载整个文件，不等用户粘贴，比 [`crate::clipfiles`] 的惰性投放费带宽；
     /// ② 预筛只看名字和大小（见 `image::sniff_single_png`），名字像 PNG 却解码失败的（APNG、改名的 JPEG、
-    /// 损坏的）不会被投放，剪贴板保持原样，只记一条警告。
+    /// 损坏的）会退回文件掉落，用户至少粘得到文件而不是旧内容（见 `image::Incoming::write`）。
     pub fn apply_files(&self, offer: RemoteOffer) {
         // 之后本机再复制同样的东西也要同步过去
         self.synced.store(0, Ordering::Release);
-        if let Some(file) = offer.image() {
+        let png = offer.image().or_else(|| {
+            if crate::config::clipboard_image_mode() == crate::config::ClipboardImageMode::Picture {
+                image::sniff_single_png(&offer)
+            } else {
+                None
+            }
+        });
+        if let Some(file) = png {
             self.withdraw_mac_files();
-            self.queue(Write::Image(Box::new(image::Incoming { offer, file })));
-            return;
-        }
-        if crate::config::clipboard_image_mode() == crate::config::ClipboardImageMode::Picture
-            && let Some(file) = image::sniff_single_png(&offer)
-        {
-            self.withdraw_mac_files();
-            self.queue(Write::Image(Box::new(image::Incoming { offer, file })));
+            // 解码失败会退回文件掉落，所以先记进 applied，会话结束时才撤得掉；
+            // 位图写成功时 withdraw 对不上编号和剪贴板序号，是空操作
+            *self.applied.lock().unwrap() = Some(offer.clone());
+            self.queue(Write::Image(Box::new(image::Incoming::new(offer, file))));
             return;
         }
         writer().supersede();

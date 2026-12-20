@@ -107,7 +107,7 @@ pub(crate) fn decode(data: &[u8]) -> Option<ImageData<'static>> {
 /// （见 `crate::clipboard` 的 `apply_files`）。其它公告仍由 [`crate::clipfiles`] 投放、粘贴时才传。
 ///
 /// 预筛只看名字和大小，所以"名字像 PNG 却解不出像素"的也会走到这里（APNG、改名的 JPEG、损坏的）：
-/// 那种情况解码失败，剪贴板保持原样、文件也不会被投放，只记一条警告（见 [`Incoming::write`]）。
+/// 那种情况解码失败，退回文件掉落，用户至少粘得到文件而不是旧内容（见 [`Incoming::write`]）。
 pub(super) fn sniff_single_png(offer: &RemoteOffer) -> Option<RemoteFile> {
     let [file] = offer.items() else { return None };
     looks_like_png_file(file).then(|| offer.open(file.path.clone(), file.size, file.mtime))
@@ -124,26 +124,43 @@ fn looks_like_png_file(file: &FileEntry) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("png"))
 }
 
-/// 队列里、正在取、解码或写入的一张图片。无论成功、放不了还是中途被新内容取代，都解除对方的粘贴键等待。
+/// 队列里、正在取、解码或写入的一张图片。无论成功、放不了还是中途被新内容取代，都解除对方的粘贴键等待；
+/// 例外是解码失败退回文件掉落（[`Incoming::write`]）：那时由 [`crate::clipfiles`] 放好了再答，别抢在它前面。
 pub(super) struct Incoming {
     pub offer: RemoteOffer,
     pub file: RemoteFile,
+    /// 已经交给 [`crate::clipfiles::apply`] 去放了：回答对方的事归它（Windows 服务里是托盘）
+    handed_off: bool,
 }
 
 impl Drop for Incoming {
     fn drop(&mut self) {
-        self.offer.ready();
+        if !self.handed_off {
+            self.offer.ready();
+        }
     }
 }
 
 impl Incoming {
+    pub(super) fn new(offer: RemoteOffer, file: RemoteFile) -> Self {
+        Self {
+            offer,
+            file,
+            handed_off: false,
+        }
+    }
+
     /// 在唯一的阻塞写任务上取图、解码、写入。新写入可立即打断网络等待；本机在传输时又复制了东西也不覆盖它。
     pub fn write(
         &mut self,
         changed: &mut watch::Receiver<()>,
         synced: &Weak<AtomicU64>,
     ) -> Option<u64> {
-        let Self { offer, file } = self;
+        let Self {
+            offer,
+            file,
+            handed_off,
+        } = self;
         // 在前一项写完之后记下序号，否则会把我们自己的前一次写入当作更新的本机复制。
         let seq = sequence();
         let current = || synced.strong_count() != 0 && offer.is_current() && sequence() == seq;
@@ -155,9 +172,20 @@ impl Incoming {
             return None;
         };
         let Some(image) = decode(&data) else {
-            // 名字像 PNG 却解不出像素：剪贴板保持原样，图片模式下也不回退成文件掉落，
-            // 记一条警告免得整个链路都静默（对方那边已经收到"放好了"）
-            warn!(file = file.name(), "clipboard image did not decode");
+            // 名字像 PNG 却解不出像素（APNG、改名的 JPEG、损坏的）：图片模式承诺过能粘贴，退回文件掉落，
+            // 别让用户粘到旧内容；applied 已经在 apply_files 里记好，会话结束时撤得掉。
+            // 掉落是异步放的，可能晚于排队中更新的内容才落到剪贴板上、把它盖掉，所以只在没有更新的
+            // 内容排队时才退（和下面写位图的判断一样）。真交出去才标 handed_off，应答归掉落那条路，
+            // 没交出去就照常由 Drop 解除对方的粘贴键等待
+            if current() && !changed.has_changed().unwrap_or(true) {
+                *handed_off = true;
+                let offer = offer.clone();
+                warn!(
+                    file = file.name(),
+                    "clipboard image did not decode, dropping it as a file instead"
+                );
+                crate::clipfiles::apply(offer);
+            }
             return None;
         };
         drop(data);
@@ -368,7 +396,9 @@ mod tests {
             png::BitDepth::Sixteen,
             2,
             1,
-            &[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44],
+            &[
+                0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44,
+            ],
         );
         let img = decode(&png).unwrap();
         assert_eq!(
@@ -399,8 +429,16 @@ mod tests {
         assert!(!looks_like_png_file(&entry("a.txt", FileKind::File, 10)));
         assert!(!looks_like_png_file(&entry("a", FileKind::File, 10)));
         assert!(!looks_like_png_file(&entry(".png", FileKind::File, 10)));
-        assert!(!looks_like_png_file(&entry("a.png.exe", FileKind::File, 10)));
-        assert!(!looks_like_png_file(&entry("a.png.tar", FileKind::File, 10)));
+        assert!(!looks_like_png_file(&entry(
+            "a.png.exe",
+            FileKind::File,
+            10
+        )));
+        assert!(!looks_like_png_file(&entry(
+            "a.png.tar",
+            FileKind::File,
+            10
+        )));
         // 大小：0 和超过上限都不要，正好等于上限要
         assert!(!looks_like_png_file(&entry("a.png", FileKind::File, 0)));
         assert!(looks_like_png_file(&entry(
