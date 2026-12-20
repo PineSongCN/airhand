@@ -6,6 +6,8 @@
 // 关闭按钮 / Esc 直接关（草稿随卸载丢掉）。存了的凭据打码显示，按眼睛图标按需取明文
 // （deviceUnlockCreds，与解锁流程同源）展示。
 import { Fragment, useEffect, useRef, useState } from "react";
+import { OverlayScrollbarsComponent } from "overlayscrollbars-react";
+import "overlayscrollbars/styles/overlayscrollbars.css";
 import { api, type DeviceUnlockItem, type UnlockMethodPref } from "../lib/api";
 import { type MsgKey, useT } from "../lib/i18n";
 import {
@@ -13,6 +15,9 @@ import {
   IconLock, IconPencil, IconPlus, IconRefresh, IconTrash,
 } from "./Icons";
 import { ToggleRow } from "./SettingsView";
+
+// 模块级常量：引用稳定，免得每次渲染都触发组件里的 options 重设
+const osOptions = { scrollbars: { theme: "os-theme-light", autoHide: "leave", autoHideDelay: 100 } } as const;
 
 const METHODS: Array<{ key: UnlockMethodPref; label: MsgKey; icon: typeof IconKey; order: MsgKey }> = [
   { key: "auto", label: "unlock.auto.method", icon: IconRefresh, order: "unlock.order.auto" },
@@ -220,10 +225,10 @@ export function DeviceUnlockDialog({ server, code, name, os, onClose }: {
           <div className="unlock-confirm">
             <p className="unlock-confirm-text">{t("unlock.confirmRemove", { name: label })}</p>
             <div className="unlock-confirm-actions">
-              <button type="button" className="ghost-btn small" disabled={saving} onClick={() => setConfirming(null)}>
+              <button type="button" className="unlock-mini ghost" disabled={saving} onClick={() => setConfirming(null)}>
                 {t("unlock.cancel")}
               </button>
-              <button type="button" className="danger-btn" disabled={saving} onClick={() => doRemove(kind)}>
+              <button type="button" className="unlock-mini solid" disabled={saving} onClick={() => doRemove(kind)}>
                 {t("unlock.confirmRemoveBtn")}
               </button>
             </div>
@@ -288,7 +293,7 @@ export function DeviceUnlockDialog({ server, code, name, os, onClose }: {
         ) : (
           <div className="unlock-cred-empty">
             <p className="unlock-empty-text">{t("unlock.emptyHint", { name: label })}</p>
-            <button type="button" className="unlock-add" disabled={saving} onClick={() => startEdit(kind)}>
+            <button type="button" className="unlock-mini primary" disabled={saving} onClick={() => startEdit(kind)}>
               <IconPlus size={14} />{t("unlock.add", { name: label })}
             </button>
           </div>
@@ -321,103 +326,106 @@ export function DeviceUnlockDialog({ server, code, name, os, onClose }: {
           <IconClose size={18} />
         </button>
       </header>
-      <div className="unlock-body">
-        {phase === "failed" ? (
-          <p className="field-error" role="alert">{t("unlock.loadFailed")}</p>
-        ) : (
-          <>
-            <section className="unlock-card">
-              <ToggleRow
-                title={t("unlock.auto")}
-                desc={t("unlock.autoHint")}
-                checked={auto}
-                disabled={!ready}
-                onChange={(on) => setAuto(on)}
-              />
-              {auto && (
-                <div className="unlock-auto-detail">
-                  <div className="unlock-chips">
-                    <span className="unlock-chip">{t("unlock.autoChipConnect")}</span>
-                    <span className="unlock-chip">{t("unlock.autoChipLock")}</span>
-                  </div>
-                  <p className="unlock-state-banner">{t("unlock.autoStateOn")}</p>
-                </div>
-              )}
-            </section>
-            <section className="unlock-card">
-              <h2 className="unlock-card-title">{t("unlock.method")}</h2>
-              <p className="unlock-card-desc">{t("unlock.orderDesc")}</p>
-              <div className="unlock-seg" role="group" aria-label={t("unlock.method")}>
-                <span
-                  className="unlock-seg-thumb"
-                  style={{ transform: `translateX(${METHODS.findIndex((m) => m.key === method) * 100}%)` }}
+      <OverlayScrollbarsComponent className="unlock-body" options={osOptions}>
+        {/* OS 会把内边距/宽度写死在它的滚动视口上（内联样式），列布局和内边距放在自己包的这层里 */}
+        <div className="unlock-body-inner">
+          {phase === "failed" ? (
+            <p className="field-error" role="alert">{t("unlock.loadFailed")}</p>
+          ) : (
+            <>
+              <section className="unlock-card">
+                <ToggleRow
+                  title={t("unlock.auto")}
+                  desc={t("unlock.autoHint")}
+                  checked={auto}
+                  disabled={!ready}
+                  onChange={(on) => setAuto(on)}
                 />
-                {METHODS.map((m) => (
-                  <button
-                    key={m.key}
-                    type="button"
-                    disabled={!ready}
-                    className={method === m.key ? "active" : ""}
-                    aria-pressed={method === m.key}
-                    onClick={() => setMethod(m.key)}
-                  >
-                    <m.icon size={15} />
-                    {t(m.label)}
-                  </button>
-                ))}
-              </div>
-              <div className="unlock-order-box">
-                <p className="unlock-order-explain">
-                  {t(METHODS.find((m) => m.key === method)?.order ?? "unlock.order.auto")}
-                </p>
-                <div className="unlock-flow" aria-hidden="true">
-                  {flow.map((k, i) => (
-                    <Fragment key={k}>
-                      {i > 0 && arrowLabel && (
-                        <span className="unlock-flow-arrow">
-                          <span className="unlock-flow-line" />
-                          <em>{arrowLabel}</em>
-                          <IconArrowRight size={13} />
-                        </span>
-                      )}
-                      <span className={`unlock-node ${k}`}>
-                        <i className="unlock-node-dot" />
-                        {k === "password" ? t("unlock.password") : t("unlock.pin")}
-                      </span>
-                    </Fragment>
+                {auto && (
+                  <div className="unlock-auto-detail">
+                    <div className="unlock-chips">
+                      <span className="unlock-chip">{t("unlock.autoChipConnect")}</span>
+                      <span className="unlock-chip">{t("unlock.autoChipLock")}</span>
+                    </div>
+                    <p className="unlock-state-banner">{t("unlock.autoStateOn")}</p>
+                  </div>
+                )}
+              </section>
+              <section className="unlock-card">
+                <h2 className="unlock-card-title">{t("unlock.method")}</h2>
+                <p className="unlock-card-desc">{t("unlock.orderDesc")}</p>
+                <div className="unlock-seg" role="group" aria-label={t("unlock.method")}>
+                  <span
+                    className="unlock-seg-thumb"
+                    style={{ transform: `translateX(${METHODS.findIndex((m) => m.key === method) * 100}%)` }}
+                  />
+                  {METHODS.map((m) => (
+                    <button
+                      key={m.key}
+                      type="button"
+                      disabled={!ready}
+                      className={method === m.key ? "active" : ""}
+                      aria-pressed={method === m.key}
+                      onClick={() => setMethod(m.key)}
+                    >
+                      <m.icon size={15} />
+                      {t(m.label)}
+                    </button>
                   ))}
                 </div>
-              </div>
-            </section>
-            <section className="unlock-card">
-              <div className="unlock-card-head">
-                <h2 className="unlock-card-title">{t("unlock.creds")}</h2>
-                <span className="unlock-badge">{t("unlock.credsBadge")}</span>
-              </div>
-              {renderCred("password")}
-              {renderCred("pin")}
-            </section>
-            <section className="unlock-notice">
-              <h2 className="unlock-notice-title"><IconInfo size={14} />{t("unlock.noticeTitle")}</h2>
-              <ul className="unlock-notice-list">
-                <li>{t("unlock.notice1")}</li>
-                <li>{t("unlock.notice2")}</li>
-                <li>{t("unlock.notice3")}</li>
-              </ul>
-            </section>
-          </>
-        )}
-      </div>
+                <div className="unlock-order-box">
+                  <p className="unlock-order-explain">
+                    {t(METHODS.find((m) => m.key === method)?.order ?? "unlock.order.auto")}
+                  </p>
+                  <div className="unlock-flow" aria-hidden="true">
+                    {flow.map((k, i) => (
+                      <Fragment key={k}>
+                        {i > 0 && arrowLabel && (
+                          <span className="unlock-flow-arrow">
+                            <span className="unlock-flow-line" />
+                            <em>{arrowLabel}</em>
+                            <IconArrowRight size={13} />
+                          </span>
+                        )}
+                        <span className={`unlock-node ${k}`}>
+                          <i className="unlock-node-dot" />
+                          {k === "password" ? t("unlock.password") : t("unlock.pin")}
+                        </span>
+                      </Fragment>
+                    ))}
+                  </div>
+                </div>
+              </section>
+              <section className="unlock-card">
+                <div className="unlock-card-head">
+                  <h2 className="unlock-card-title">{t("unlock.creds")}</h2>
+                  <span className="unlock-badge">{t("unlock.credsBadge")}</span>
+                </div>
+                {renderCred("password")}
+                {renderCred("pin")}
+              </section>
+              <section className="unlock-notice">
+                <h2 className="unlock-notice-title"><IconInfo size={14} />{t("unlock.noticeTitle")}</h2>
+                <ul className="unlock-notice-list">
+                  <li>{t("unlock.notice1")}</li>
+                  <li>{t("unlock.notice2")}</li>
+                  <li>{t("unlock.notice3")}</li>
+                </ul>
+              </section>
+            </>
+          )}
+        </div>
+      </OverlayScrollbarsComponent>
       <footer className="unlock-foot">
         <span className={`unlock-dirty${dirty ? "" : " clean"}`} role="status">
           <i className="unlock-dirty-dot" />
           {dirty ? t("unlock.dirty") : t("unlock.clean")}
         </span>
         <span className="unlock-foot-actions">
-          <button type="button" className="unlock-mini" disabled={!ready || saving || !dirty} onClick={revert}>
+          <button type="button" className="unlock-foot-btn ghost" disabled={!ready || saving || !dirty} onClick={revert}>
             {t("unlock.cancel")}
           </button>
-          <button type="button" className="unlock-done" disabled={!ready || saving} onClick={done}>
+          <button type="button" className="unlock-foot-btn unlock-done" disabled={!ready || saving} onClick={done}>
             {saving && <span className="spinner" />}
             {t("unlock.done")}
           </button>
