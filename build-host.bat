@@ -67,7 +67,7 @@ if defined GCC_BIN (
   for %%F in ("%GCC_BIN%lib*.dll") do if exist "%%F" copy /Y "%%F" "%CLIENT%\src-tauri\windows\mingw\" >nul
 )
 
-if not defined AIRHAND_SERVER set "AIRHAND_SERVER=111.229.181.38:4433"
+if not defined AIRHAND_SERVER set "AIRHAND_SERVER=rd.aie.10000.wiki:4433"
 echo [INFO] Relay: %AIRHAND_SERVER%
 
 rem Update source: check for new versions in this repo's GitHub Releases (v2 branch

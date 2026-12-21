@@ -8,7 +8,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-export AIRHAND_SERVER="${AIRHAND_SERVER:-111.229.181.38:4433}"
+export AIRHAND_SERVER="${AIRHAND_SERVER:-rd.aie.10000.wiki:4433}"
 export AIRHAND_UPDATE_REPO="${AIRHAND_UPDATE_REPO:-PineSongCN/airhand}"
 export PATH="$HOME/.local/bin:$PATH"
 

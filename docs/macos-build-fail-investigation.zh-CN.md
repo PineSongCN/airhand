@@ -36,6 +36,7 @@ macOS 上门控掉之后 match 缺 `Unlock` 分支，直接 E0004。Windows x64 
 | 50715193256 | macOS Build 失败 | 版本号方案隐患一并修复：semver 下 `0.5.3-rc.N < 0.5.3`，客户端 `pick()` 用 `v <= current` 跳过，开发版永远检测不到 → base 改为 max(最近 tag, 源码版本) 且源码不领先时 patch +1（0.5.3 → `0.5.4-rc.N`，commit 11c68df）。macOS 失败原因当时误判为签名 |
 | 50716683782 | macOS Build 失败 | 已加 ad-hoc 签名覆盖（commit 2de96e9）仍失败 → 签名假设排除（覆盖保留：发布说明本就承诺 ad-hoc signed） |
 | 50722079658 | macOS Build 失败 | Build step 用 `tee` + 失败时 `::error::` 回传日志尾部（commit 7c1aebb）拿到真错误：上面的 E0004 |
+| 50729522200 | 进行中 | 解耦后首次运行（commit 2114701）：macos job `continue-on-error`、Publish `needs: [prepare, windows]`、Release notes 按实际产物生成。预期发 Windows-only `v0.5.4-rc.N` Pre-release；macOS 仍卡 E0004 |
 
 Windows x64 job 自 50715193256 起稳定成功。Publish job `needs: [prepare, windows, macos]`，
 macOS 不过则 Publish 被 skip，**至今没有任何 Release 发布**，更新检测测试仍未开始。
@@ -51,12 +52,36 @@ macOS 不过则 Publish 被 skip，**至今没有任何 Release 发布**，更�
 - 未认证 GitHub API 限 60 次/小时/IP：轮询脚本间隔 ≥2 分钟，且对响应做 `Array.isArray` 保护
   （限流时返回对象，`.find` 会炸）。
 
+## GitHub 打包限制与调试手段（2026-12-21 补充）
+
+**限制现状**（本 fork 是公开仓库）：
+
+- 公共仓库 + 标准 GitHub 托管 runner：分钟数**免费且不计量**，CI 失败重跑不消耗付费额度；用量在 Settings → Billing → GitHub Actions 查看（按仓库/系统细分）。
+- Free 计划的 2000 分钟/月只计量**私有仓库**（Pro/Team 3000、Enterprise 50000）。
+- 实际会碰到的限制：Free 并发 20 个 job（macOS job 最多同时 5 个）；单 job 最长 6 小时；workflow 文件 ≤500KB；未认证 API 60 次/小时（影响轮询脚本，见上节）。
+- macOS runner 费率是 Linux 的 10 倍（$0.08/min），但公共仓库仍然免费。
+
+**调试打包的方式**（按成本从低到高）：
+
+1. **本地复现（最便宜）**：Rust 编译错误（如本次 E0004）在 Mac 上 `cargo check` 秒级复现，不用碰 CI。
+2. **workflow_dispatch 手动触发**：给 dev-release.yml 加 `workflow_dispatch:` 后可在 Actions 页面点 "Run workflow" 调试构建，不用推提交。（尚未加；加的时候注意别造成两个 run 并行、同时发布两个 rc Release。）
+3. **self-hosted runner（官方"不限量调试"的答案）**：自托管运行器**不计量分钟数、无配额限制**。可把调试用的 Mac 注册成 self-hosted runner（自定义 label），macOS job 直接在自己机器上跑。注意公共仓库上自托管 runner 有安全含义（任何能触发 workflow 的代码都会在你机器上跑）；本 fork 无外部 PR，风险可控。
+4. **详细日志与 CLI**：Secrets 配 `ACTIONS_STEP_DEBUG=true` / `ACTIONS_RUNNER_DEBUG=true` 输出详细日志；`gh run view --log`、`gh run rerun --failed`、`gh run watch`。
+5. **act**（本地 Docker 跑 workflow）不适合本项目：跑不了 macOS job。
+
 ## 仓库现状备忘
 
 - 分支 `v2`；相关提交：ec6cfba（dev-release.yml 初版）、11c68df（版本推导 + pipefail）、
   2de96e9（macOS ad-hoc 覆盖）、7c1aebb（日志回传）。
-- fork 仓库 Actions Variables 已配：`AIRHAND_SERVER=111.229.181.38:4433`、
-  `AIRHAND_SERVER_FP=<64 位 hex 证书指纹>`（指纹取自客户端 `config.toml` 的 trust 记录 `fp = ...`）。
+- fork 仓库 Actions Variables：`AIRHAND_SERVER` 2026-12-21 起改为 `rd.aie.10000.wiki:4433`
+  （域名解析到同一台机器 111.229.181.38；QUIC 地址格式是 `host:port`，**不能带 `http://` 前缀**），
+  `AIRHAND_SERVER_FP=<64 位 hex 证书指纹>` 不变（同一台服务器、同一张证书、指纹不变；指纹取自客户端
+  `config.toml` 的 trust 记录 `fp = ...`）。
+- 中转地址 2026-12-21 起统一为 `rd.aie.10000.wiki:4433`：CI Variables、`build-host.bat` /
+  `build-mac-arm64.sh` 默认值、`docs/building*.md`、仓库外的 `airhand-deploy.md` /
+  `airhand-build-pitfalls.md`（含 grep 自检模式）都已更新。
+  **注意**：`config.toml` 里 `[[device]]` / `[[device_unlock]]` 的 `server` 字段按地址字符串匹配归属，
+  改地址时必须把文件里**所有** `server = "..."` 出现处一起替换，否则已有配对/解锁记录会被当成属于旧服务器。
 - `client/src-tauri/tauri.macos.conf.json` 的 `signingIdentity` 是本地自签名证书名
   `Airhand Local Signing`（commit defc0b4，为 TCC 授权跨重编译持久）；CI 上由 workflow 覆盖为 `-`，
   本地 Mac 构建不受影响。**同样的隐患在 `release.yml` / `build-mac.yml` 的 macOS job 里还在**（没有覆盖），

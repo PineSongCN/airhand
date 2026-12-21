@@ -10,7 +10,7 @@
 #
 # 编译进 AIRHAND_UPDATE_REPO = 这个仓库（fork 自己），装出来的客户端从 fork 的 Releases 检查更新。
 # 需要仓库 Settings → Secrets and variables → Actions 里配置 Variables（和 release.yml 相同）：
-#   AIRHAND_SERVER     中转服务器地址，如 111.229.181.38:4433
+#   AIRHAND_SERVER     中转服务器地址（host:port，不带 http:// 前缀），如 rd.aie.10000.wiki:4433
 #   AIRHAND_SERVER_FP  服务器证书的 SHA-256 指纹（64 位十六进制）
 #
 # 发布的文件：
