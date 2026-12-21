@@ -70,6 +70,13 @@ if defined GCC_BIN (
 if not defined AIRHAND_SERVER set "AIRHAND_SERVER=111.229.181.38:4433"
 echo [INFO] Relay: %AIRHAND_SERVER%
 
+rem Update source: check for new versions in this repo's GitHub Releases (v2 branch
+rem dev builds are published there by .github/workflows/dev-release.yml). Builds made
+rem here can then auto-update from the fork's releases; set AIRHAND_UPDATE_REPO to
+rem another owner/repo before running to use a different source.
+if not defined AIRHAND_UPDATE_REPO set "AIRHAND_UPDATE_REPO=PineSongCN/airhand"
+echo [INFO] Update repo: %AIRHAND_UPDATE_REPO%
+
 rem 不能在括号块里用 %RC%：这里禁用了 delayed expansion，%RC% 会在解析时
 rem 就展开成旧值（通常是空的），npm ci 成功后也会误判成失败。改用标号跳转，
 rem 让 %ERRORLEVEL% 在执行时展开。

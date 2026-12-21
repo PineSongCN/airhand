@@ -1,0 +1,264 @@
+# v2 分支的开发版发布：v2 每次有新提交就编译 Windows x64 和 macOS arm64，发布成 GitHub Pre-release。
+# 正式发版（全平台、正式版）仍走 release.yml（tag 触发），两者互不影响。
+#
+# 版本号：取最近一个 vX.Y.Z tag 的 base（如 v0.5.3 → 0.5.3），加运行序号生成 0.5.3-rc.<运行序号>。
+# 序号用 github.run_number（仓库内单调递增），保证每次提交版本号都不同、且比上一次大——客户端的
+# 更新检查按 semver 比较、只升不降，版本号不递增就永远提示"已是最新"。
+# 注意：带 -rc 后缀的版本客户端一律当预发布版，默认 stable 通道看不到；要收到更新提示，
+# 客户端设置 → 更新 → 通道切到"预发布"。
+#
+# 编译进 AIRHAND_UPDATE_REPO = 这个仓库（fork 自己），装出来的客户端从 fork 的 Releases 检查更新。
+# 需要仓库 Settings → Secrets and variables → Actions 里配置 Variables（和 release.yml 相同）：
+#   AIRHAND_SERVER     中转服务器地址，如 111.229.181.38:4433
+#   AIRHAND_SERVER_FP  服务器证书的 SHA-256 指纹（64 位十六进制）
+#
+# 发布的文件：
+#   Airhand_V_windows-x64-setup.exe
+#   Airhand_V_macos-arm64.dmg
+#   SHA256SUMS.txt
+#
+# 清理：每次发布后只保留最近 5 个 v<base>-rc.<N> 的开发版 Release（连同附件），更早的自动删除。
+# 只匹配这个模式，release.yml 发的正式版和 rc 版不会被误删。
+name: Dev release (v2)
+
+on:
+  push:
+    branches:
+      - v2
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dev-release-v2
+  # 新的提交取消还在跑的旧构建，省 CI 时间；被取消的发布如果留下了半成品 Release，
+  # 下一次成功发布的清理步骤会把它删掉（tag 对不上就删）
+  cancel-in-progress: true
+
+env:
+  AIRHAND_SERVER: ${{ vars.AIRHAND_SERVER }}
+  AIRHAND_SERVER_FP: ${{ vars.AIRHAND_SERVER_FP }}
+  # 自动更新从这个仓库的 Releases 取新版本
+  AIRHAND_UPDATE_REPO: ${{ github.repository }}
+  CARGO_TERM_COLOR: always
+  # macOS 用的 Xcode（xcode-27 机器上装着的版本之一），和 release.yml / build-mac.yml 一致
+  XCODE_VERSION: "27.2"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      base: ${{ steps.meta.outputs.base }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Derive version, check variables
+        id: meta
+        run: |
+          # 最近一个 vX.Y.Z tag 的 base 版本号（没有 tag 时兜底 0.0.0）
+          base="$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)"
+          base="${base#v}"
+          [ -n "$base" ] || base="0.0.0"
+          version="${base}-rc.${GITHUB_RUN_NUMBER}"
+
+          if [ -z "$AIRHAND_SERVER" ]; then
+            echo "::error::Repository variable AIRHAND_SERVER is not set (Settings → Secrets and variables → Actions → Variables)"
+            exit 1
+          fi
+          # 与客户端编译时的检查相同：64 位十六进制，允许 ':' 和空白
+          fp_digits="$(printf '%s' "$AIRHAND_SERVER_FP" | tr -d ' :\t\r\n')"
+          if [[ ! "$fp_digits" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+            echo "::error::Repository variable AIRHAND_SERVER_FP must be the server certificate's SHA-256 fingerprint (64 hex digits)"
+            exit 1
+          fi
+
+          src="$(node -p 'require("./client/src-tauri/tauri.conf.json").version')"
+          if [ "$src" != "$base" ]; then
+            echo "::warning::The source still says version $src; this dev build is $version (base $base from the latest tag)"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Airhand dev $version"
+            echo "- Commit: \`${GITHUB_SHA:0:7}\`（分支 v2）"
+            echo "- Version base: \`$base\`（最近一个正式版 tag），运行序号 \`$GITHUB_RUN_NUMBER\`"
+            echo "- Server: \`$AIRHAND_SERVER\`"
+            echo "- Updates from: \`$AIRHAND_UPDATE_REPO\`（预发布通道）"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: Windows x64
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # OpenH264 的 x86 汇编优化（软件编码回退时用）；装不上只是少了汇编，不影响构建
+      - name: Install NASM
+        run: |
+          if choco install nasm -y --no-progress; then
+            echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          else
+            echo "::warning::NASM is unavailable: OpenH264 is built without assembly"
+          fi
+
+      - name: Set version
+        run: node .github/scripts/set-version.mjs "$VERSION"
+
+      # usbip-win2 驱动由 beforeBundleCommand 下载（和 release.yml 相同），CI 里下载不了就失败
+      - name: Build
+        working-directory: client
+        run: |
+          npm ci --no-audit --no-fund
+          npx tauri build
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp client/src-tauri/target/release/bundle/nsis/*-setup.exe "dist/Airhand_${VERSION}_windows-x64-setup.exe"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64
+    needs: prepare
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          xcodebuild -version
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Set version
+        run: node .github/scripts/set-version.mjs "$VERSION"
+
+      # CI=true 时 Tauri 打 dmg 跳过 Finder 排版（CI 里没有图形会话）
+      - name: Build
+        working-directory: client
+        run: |
+          npm ci --no-audit --no-fund
+          npx tauri build --target aarch64-apple-darwin
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp client/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg "dist/Airhand_${VERSION}_macos-arm64.dmg"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish
+    needs: [prepare, windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      BASE: ${{ needs.prepare.outputs.base }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Release notes
+        run: |
+          v="$VERSION"
+          url="https://github.com/$GH_REPO/releases/download/$TAG"
+          link() { echo "[$1]($url/$1)"; }
+          cat > notes.md <<EOF
+          开发版（v2 分支自动发布，提交 \`${GITHUB_SHA:0:7}\`）。基于 \`$BASE\`，版本号 \`$v\`。
+
+          | Platform | File |
+          |---|---|
+          | Windows 10 / 11 (x64) | $(link "Airhand_${v}_windows-x64-setup.exe") |
+          | macOS 13+ (Apple silicon) | $(link "Airhand_${v}_macos-arm64.dmg") |
+
+          - 自动更新：客户端设置 → 更新 → 通道切到**预发布**才能收到开发版提示（默认 stable 通道只认正式版）
+          - **macOS**: ad-hoc signed, not notarized. After dragging Airhand into Applications, run: \`xattr -dr com.apple.quarantine /Applications/Airhand.app\`
+          - Checksums: $(link SHA256SUMS.txt)
+
+          EOF
+          cat notes.md
+
+      # 先建草稿、传完文件再公开；tag 已存在（比如上次运行被取消后重跑）就覆盖
+      - name: Publish
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --prerelease \
+              --title "Airhand $TAG (dev)" --notes-file notes.md
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false --prerelease=true
+
+      - name: Cleanup old dev releases
+        run: |
+          # 只保留最近 5 个 v<base>-rc.<N>（精确匹配这个模式，正式版和别的 tag 不碰）
+          keep=5
+          mapfile -t tags < <(gh release list --limit 200 --json tagName,createdAt \
+            --jq ".[] | select(.tagName | test(\"^v${BASE//./\\.}-rc\\\\.[0-9]+\$\")) | .tagName")
+          if [ "${#tags[@]}" -gt "$keep" ]; then
+            for t in "${tags[@]:$keep}"; do
+              echo "deleting old dev release $t"
+              gh release delete "$t" --cleanup-tag --yes
+            done
+          else
+            echo "dev releases: ${#tags[@]} (keep $keep), nothing to delete"
+          fi

@@ -2,12 +2,14 @@
 # 在本机 Apple Silicon 上打包 Airhand 的 macOS arm64 DMG。
 # 用法：./build-mac-arm64.sh
 # 可用 AIRHAND_SERVER / AIRHAND_SERVER_FP 覆盖默认的服务器地址与证书指纹。
+# 更新源默认 PineSongCN/airhand（v2 分支的自动开发版发布在它的 Releases），可用 AIRHAND_UPDATE_REPO 覆盖。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
 export AIRHAND_SERVER="${AIRHAND_SERVER:-111.229.181.38:4433}"
+export AIRHAND_UPDATE_REPO="${AIRHAND_UPDATE_REPO:-PineSongCN/airhand}"
 export PATH="$HOME/.local/bin:$PATH"
 
 for cmd in node npm npx python3 rustup rustc cargo git curl hdiutil; do
