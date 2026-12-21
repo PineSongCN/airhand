@@ -1,9 +1,10 @@
 # v2 分支的开发版发布：v2 每次有新提交就编译 Windows x64 和 macOS arm64，发布成 GitHub Pre-release。
 # 正式发版（全平台、正式版）仍走 release.yml（tag 触发），两者互不影响。
 #
-# 版本号：取最近一个 vX.Y.Z tag 的 base（如 v0.5.3 → 0.5.3），加运行序号生成 0.5.3-rc.<运行序号>。
-# 序号用 github.run_number（仓库内单调递增），保证每次提交版本号都不同、且比上一次大——客户端的
-# 更新检查按 semver 比较、只升不降，版本号不递增就永远提示"已是最新"。
+# 版本号：取"最近一个 vX.Y.Z tag"与"源码版本（tauri.conf.json）"里较大的一个、patch 加 1，
+# 再加运行序号，如 0.5.3 → 0.5.4-rc.<运行序号>。必须严格大于任何已安装版本（正式版或源码构建）：
+# 客户端按 semver 比较且只升不降，0.5.3-rc.N 会被判为 <= 0.5.3 而永远不提示更新。
+# 序号用 github.run_number（仓库内单调递增），保证每次提交版本号都不同、且比上一次大。
 # 注意：带 -rc 后缀的版本客户端一律当预发布版，默认 stable 通道看不到；要收到更新提示，
 # 客户端设置 → 更新 → 通道切到"预发布"。
 #
@@ -66,10 +67,20 @@ jobs:
       - name: Derive version, check variables
         id: meta
         run: |
-          # 最近一个 vX.Y.Z tag 的 base 版本号（没有 tag 时兜底 0.0.0）
-          base="$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)"
-          base="${base#v}"
-          [ -n "$base" ] || base="0.0.0"
+          src="$(node -p 'require("./client/src-tauri/tauri.conf.json").version')"
+          # grep 无匹配会返回 1，在 bash -eo pipefail 下会直接杀死本 step，必须 || true
+          tag="$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)"
+          tag="${tag#v}"
+          # 开发版必须严格大于任何已安装版本，否则客户端 semver 比较判为"不更新"：
+          # 源码版本已领先最后一个正式版 tag 时直接用源码版本当 base（如源码 0.5.4、tag 0.5.3 → 0.5.4-rc.N）；
+          # 其余情况（源码 == tag、源码落后 tag、仓库没有 tag）取两者较大值 patch 加 1（0.5.3 → 0.5.4-rc.N）。
+          if [ -n "$tag" ] && [ "$src" != "$tag" ] && [ "$(printf '%s\n%s\n' "$src" "$tag" | sort -V | head -1)" = "$tag" ]; then
+            base="$src"
+          else
+            newest="$( [ -z "$tag" ] && printf '%s' "$src" || printf '%s\n%s\n' "$src" "$tag" | sort -V | tail -1 )"
+            IFS=. read -r maj min pat <<< "$newest"
+            base="${maj}.${min}.$((pat + 1))"
+          fi
           version="${base}-rc.${GITHUB_RUN_NUMBER}"
 
           if [ -z "$AIRHAND_SERVER" ]; then
@@ -83,18 +94,13 @@ jobs:
             exit 1
           fi
 
-          src="$(node -p 'require("./client/src-tauri/tauri.conf.json").version')"
-          if [ "$src" != "$base" ]; then
-            echo "::warning::The source still says version $src; this dev build is $version (base $base from the latest tag)"
-          fi
-
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           {
             echo "### Airhand dev $version"
             echo "- Commit: \`${GITHUB_SHA:0:7}\`（分支 v2）"
-            echo "- Version base: \`$base\`（最近一个正式版 tag），运行序号 \`$GITHUB_RUN_NUMBER\`"
+            echo "- Version base: \`$base\`（源码版本与最近正式版 tag 推导），运行序号 \`$GITHUB_RUN_NUMBER\`"
             echo "- Server: \`$AIRHAND_SERVER\`"
             echo "- Updates from: \`$AIRHAND_UPDATE_REPO\`（预发布通道）"
           } >> "$GITHUB_STEP_SUMMARY"
