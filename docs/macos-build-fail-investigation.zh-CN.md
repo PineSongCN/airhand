@@ -40,7 +40,18 @@ macOS 上门控掉之后 match 缺 `Unlock` 分支，直接 E0004。Windows x64 
 | 50731758225 | 成功 | 修复后首次运行（commit 2266638）：**`v0.5.4-rc.9` Pre-release 发布成功**（Windows 安装包 + SHA256SUMS.txt；macOS 按预期缺失，Release notes 已注明）。tag 重指验证通过（v0.5.4-rc.9 → 2266638）。修复内容：Publish 去掉 `--target`、每条 gh 命令加 `::error::` 注解（无日志权限时也能定位失败命令）、发布后用 API 把 tag 重指到构建提交（best-effort，失败仅 warning）；顺带修了 Cleanup 的 jq 转义 bug（原 `test()` 正则经 bash 展开出 `\.` 进 jq 字符串字面量属非法转义 → jq 解析失败，进程替换静默给空列表，清理从未生效；改为 `startswith("v<base>-rc.")` 前缀匹配 + 按 createdAt 排序） |
 
 Windows x64 job 自 50715193256 起稳定成功。Publish job 自 2114701 起 `needs: [prepare, windows]`
-（macos `continue-on-error`），首个成功发布为 `v0.5.4-rc.9`（run 50731758225）。更新检测测试进行中。
+（macos `continue-on-error`），首个成功发布为 `v0.5.4-rc.9`（run 50731758225）。
+
+**更新功能测试已完成（2026-12-21，本机）**：预发布通道检测到 rc.9（app.log
+`a new version is available version="0.5.4-rc.9"`，设置→更新页同步显示更新卡片）→
+界面点"更新" → 下载（31,519,012 字节，与 Release 资产一致）→ 校验 → 静默安装
+（本机 ConsentPromptBehaviorAdmin=0，无 UAC 弹窗）→ 应用退出、安装器替换文件后自动重开。
+装后核对：`airhand.exe` 文件版本 0.5.4-rc.9、服务 RUNNING、`config.toml` 配对/信任/通道
+配置原样保留、中转经域名重连（被控端会话由对端自动恢复）。一点环境因素：装后首次自检与
+手动"检查更新"恰好撞上匿名 GitHub API 限流（`X-RateLimit-Remaining: 0`——本会话 CI 轮询
+与客户端更新检查共用同一 IP 的 60 次/小时配额），UI 正确显示"连不上 GitHub（403 rate
+limited）"错误态，失败路径等于顺带验证；"已是最新"路径由安装前的 `Airhand is up to date`
+日志与 `pick()` 的 `v <= current` 比较逻辑覆盖。
 
 ### 发布相关的两个硬性教训（别再踩）
 
@@ -59,8 +70,10 @@ Windows x64 job 自 50715193256 起稳定成功。Publish job 自 2114701 起 `n
   只能看到 `::error::`/`::warning::` 工作流命令产生的注解。
 - 因此 workflow 里排错步骤用 `2>&1 | tee <file>`，失败分支把 `tail -c 3000 <file> | tr '\n\r' '  '`
   塞进 `::error::` 回传（见 dev-release.yml macOS Build step）。
-- 未认证 GitHub API 限 60 次/小时/IP：轮询脚本间隔 ≥2 分钟，且对响应做 `Array.isArray` 保护
-  （限流时返回对象，`.find` 会炸）。
+- 未认证 GitHub API 限 60 次/小时/IP，**客户端更新检查共用同一 IP 配额**：轮询把配额耗尽后
+  客户端"检查更新"会报 403 rate limited，属环境因素不是产品缺陷（用 `/rate_limit` 接口核对
+  `X-RateLimit-Remaining`）。轮询脚本间隔 ≥2 分钟；list 类端点响应是 `{total_count, ...}`
+  对象而非数组、限流时是 HTTP 403——别把正常对象响应当成解析失败（2026-12-21 踩过）。
 
 ## GitHub 打包限制与调试手段（2026-12-21 补充）
 
