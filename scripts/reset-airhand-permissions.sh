@@ -6,7 +6,7 @@
 # 本脚本清除旧授权、退出并重启 App，重新触发授权，最后自动校验绑定哈希。
 #
 # 注意：macOS 不允许命令行静默授予 TCC 权限，弹窗里的「允许」必须手动点击。
-# 用法：./reset-airhand-permissions.sh
+# 用法：./scripts/reset-airhand-permissions.sh（仓库根执行）
 set -euo pipefail
 
 BUNDLE_ID="app.airhand.client"
