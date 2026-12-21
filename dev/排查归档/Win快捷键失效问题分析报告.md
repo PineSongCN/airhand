@@ -6,6 +6,8 @@
 > 分支：`v2`，HEAD `ea98cd4`
 > 报告日期：2026-12-20
 > 状态：**根因未定**。调用链已逐段核查并确认"代码层面不丢 Win 键"，剩余嫌疑集中在被控端 C 的注入状态机。
+>
+> 核对注记（2026-12-21，HEAD `10d723d`）：本报告为历史快照，行号以 `ea98cd4` 为准；其后 `749b6fa`（hover 快捷键接管模式）等提交使 input.ts / session.ts 等行号漂移，§7.1 所述问题已被处理——见该节末尾注记。状态描述保留分析时点原样。
 
 ---
 
@@ -209,7 +211,7 @@ enqueue(events: InputEvent[], urgent: boolean) {
 
 - `crates/airhand-proto/src/session.rs:1591` `coalesce`：只合并 `MouseMove` / `MouseDelta` / `Gamepad`，其余事件（含 `Key`）**逐个 push，原样保留**。
 - `crates/airhand-proto/src/session.rs:1621` `understood`：`Key` 命中 `_ => true` 分支，不会被判为"不支持"而丢弃。
-- `crates/airhand-link/src/host/streams.rs`：`MAX_CONTROL_MSG` 预算只影响**批次大小**，4 个按键事件远小于预算。
+- `MAX_CONTROL_MSG` 定义在 `crates/airhand-proto/src/lib.rs:66`（使用处 `crates/airhand-link/src/controller/queue.rs`），预算只影响**批次大小**，4 个按键事件远小于预算。
 
 ### 2.5 被控端 C：注入线程
 
@@ -726,7 +728,7 @@ tracing::warn!(?key, sessions = held.sessions, usb = held.usb, "key already held
 2. **无人引用**：全仓库 grep `keygrab|KeyGrab|grab_keys|setGrab`，命中**只在 keygrab.rs 自己内部**。
 3. **打开就编译不过**：`keygrab.rs:219` 调用 `crate::host::code_for(k.scanCode as u16, ...)`，而 `code_for` 在 `client/src-tauri/src/host/input/keymap.rs` 和 `client/src-tauri/src/host/input/mod.rs` 里**都不存在**。
 
-**来历**：据 `.workbuddy/memory/2026-12-04.md`，这套东西原本是配套交付的——Tauri 命令 `grab_keys(owner, on)`、前端 `api.keyGrab` / `KeyGrab`、`RemoteInput.setGrab` 全都有，现在**全部丢失**，很可能是在 v2 的两次合并 `500aef9` / `66412ec` 中掉的。
+**来历**：据 `.workbuddy/memory/2026-12-04.md`（本地记录，不在 git 仓库内），这套东西原本是配套交付的——Tauri 命令 `grab_keys(owner, on)`、前端 `api.keyGrab` / `KeyGrab`、`RemoteInput.setGrab` 全都有，现在**全部丢失**，很可能是在 v2 的两次合并 `500aef9` / `66412ec` 中掉的。
 
 **影响**：
 - **不影响本 bug**——面板点击是程序化发送 `InputEvent`，与键盘钩子无关（见 §3 的 R9）。
@@ -743,6 +745,8 @@ private syncLock() {
 其中 `this.windowed` 只在 `mode === "focus"` 时通过 `activate` 回调设置（`keyboard-lock.ts:131-143`，赋值点在 `:137`），且 `activate` 里还要求 `doc.documentElement.requestFullscreen` 存在，否则 `report("failed")`（`:136`）。
 
 **建议**：要么把 `keygrab` 模块补全（修掉 `code_for` 的引用、恢复 Tauri 命令与前端 API），要么彻底删掉这个文件，避免后人误以为它生效了。
+
+> **后续（2026-12-21 核对）**：上述建议已由 `749b6fa` 落实——`lib.rs:36` 已有 `mod keygrab;`（参与编译），`host/input/mod.rs:12` 补上 `pub(crate) use keymap::code as code_for;`，前端键盘接管 API 已恢复（`input.ts:256/259` 的 `setGrab`、`session.ts:595` 的 `setGrabArmed`）。影响段提到的"窗口模式下物理键盘 Win / Alt+Tab 发不到远端"也由 hover 模式的原生低级键盘钩子接管解决。正文保留 `ea98cd4` 时点的诊断状态。
 
 ### 7.2 `keygrab.rs:229` 的钩子过滤条件值得留意
 
