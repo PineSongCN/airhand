@@ -2413,11 +2413,29 @@ dialog::backdrop {
   background: var(--warn-dot);
 }
 .unlock-dirty.clean .unlock-dirty-dot { background: var(--text-3); }
+/* 未保存状态放标题栏（关闭按钮旁）：不缩不换行，窄屏也不挤掉标题 */
+.unlock-head .unlock-dirty { flex-shrink: 0; white-space: nowrap; }
 .unlock-foot-actions {
   display: flex;
   align-items: center;
   gap: 8px;
 }
+/* 还原：左下角纯文字链接（弱化），与右侧主操作组拉开距离 */
+.unlock-revert-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 2px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-3);
+  transition: color 0.12s;
+}
+.unlock-revert-link:hover:not(:disabled) { color: var(--primary); }
+.unlock-revert-link:disabled { opacity: 0.45; cursor: not-allowed; }
 /* 底脚按钮：和 demo 的 foot-btn 一个口径——13.5px/600、10px 22px 内边距、11px 圆角 */
 .unlock-foot-btn {
   display: inline-flex;

@@ -890,7 +890,9 @@ impl MfEncoder {
         }
     }
 
-    fn pump(&mut self, deadline: Instant) -> Result<()> {
+    /// 等一次事件。`Ok(false)`：截止时间到了还没有事件；`Ok(true)`：处理了一个事件，
+    /// 或还没有事件但没到截止时间（睡了一小会儿，调用方继续等）。MFT 报的错误状态照旧是 Err
+    fn pump(&mut self, deadline: Instant) -> Result<bool> {
         let ev = self.events.as_ref().expect("async");
         match unsafe { ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
             Ok(e) => {
@@ -904,16 +906,37 @@ impl MfEncoder {
                 {
                     bail!("the hardware encoder reported an error: {status:?}");
                 }
-                Ok(())
+                Ok(true)
             }
             Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
                 if Instant::now() > deadline {
-                    bail!("the hardware encoder didn't respond in time");
+                    return Ok(false);
                 }
                 std::thread::sleep(Duration::from_micros(250));
-                Ok(())
+                Ok(true)
             }
             Err(e) => Err(anyhow!("GetEvent: {e}")),
+        }
+    }
+
+    /// 等一次事件，带宽限：第一次超时不马上报错让管线拆掉编码器。混合显卡笔记本上
+    /// 硬件编码器（MFT）从休眠醒来可能反应慢，拆了重建要花几秒、还照样要等它醒来，
+    /// 多等一会儿通常直接过去；宽限后仍不应答才报错（管线丢弃重建编码器）
+    fn pump_event(&mut self, deadline: &mut Instant, grace: &mut bool) -> Result<()> {
+        const STALL_GRACE: Duration = Duration::from_millis(3000);
+        loop {
+            if self.pump(*deadline)? {
+                return Ok(());
+            }
+            if *grace {
+                bail!("the hardware encoder didn't respond in time");
+            }
+            *grace = true;
+            *deadline = Instant::now() + STALL_GRACE;
+            tracing::info!(
+                grace_ms = STALL_GRACE.as_millis() as u64,
+                "the hardware encoder didn't respond in time, waiting a bit longer"
+            );
         }
     }
 
@@ -1017,16 +1040,17 @@ impl MfEncoder {
             return self.pull();
         }
 
-        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut deadline = Instant::now() + Duration::from_millis(1500);
+        let mut grace = false;
         while self.need_input == 0 {
-            self.pump(deadline)?;
+            self.pump_event(&mut deadline, &mut grace)?;
         }
         unsafe { self.transform.ProcessInput(0, &sample, 0) }.context("ProcessInput")?;
         self.need_input -= 1;
         // 低延迟模式下每输入一帧都会立即输出一帧
         loop {
             while self.have_output == 0 {
-                self.pump(deadline)?;
+                self.pump_event(&mut deadline, &mut grace)?;
             }
             self.have_output -= 1;
             if let Some(f) = self.pull()? {

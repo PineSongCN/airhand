@@ -612,6 +612,13 @@ impl Source {
 /// 连续打开失败这么多次（每次间隔 250 ms）才算采集失败
 const REPORT_AFTER: u32 = 4;
 
+/// 拓扑防抖（见 [`capture_loop`]）：显示器列表保持这个时长不变才算稳定；等了这么久还在变
+/// 就照开（宁可短暂采错屏，也不能一直不开：没画面也没有失败上报）
+#[cfg(windows)]
+const TOPOLOGY_STABILIZE: Duration = Duration::from_millis(750);
+#[cfg(windows)]
+const TOPOLOGY_MAX_WAIT: Duration = Duration::from_millis(3000);
+
 fn capture_loop(shared: Arc<CaptureShared>, source: Source) {
     let (index, max_short, system_cursor, _) = shared.key;
     info!(screen = index, max_short, system_cursor, "capture started");
@@ -627,14 +634,61 @@ fn capture_loop(shared: Arc<CaptureShared>, source: Source) {
     let mut pool = FramePool::default();
     let mut cap: Option<Box<dyn Capturer>> = None;
     let mut failures = 0u32;
+    // 拓扑防抖用的状态：上次过闸门时的显示器列表、列表最近一次变化、首次发现变化的时刻
+    #[cfg(windows)]
+    let mut last_list: Option<Vec<DisplayInfo>> = None;
+    #[cfg(windows)]
+    let mut changed_at: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut first_changed_at: Option<Instant> = None;
     let mut fps = shared.max_fps();
     let mut pacer = Pacer::new(fps);
     while !shared.stop.load(Ordering::Acquire) {
+        // 拓扑防抖（Windows 系统显示器）：模式切换、热插拔、虚拟显示器增删期间显示器的
+        // 编号会瞬时错位，这时重开采集要么打不开（显示器不存在）要么短暂采到错屏。
+        // 列表和上次不一样就先等它稳定；UAC/锁屏的桌面切换不改列表，照旧节奏重试
+        #[cfg(windows)]
+        if cap.is_none()
+            && matches!(source, Source::Display(_))
+            && let Some(current) = try_displays()
+        {
+            let now = Instant::now();
+            match &last_list {
+                // 第一次过闸门只记基线、不算"变化"：会话开头的第一帧不用多等
+                None => last_list = Some(current),
+                Some(last) if last != &current => {
+                    last_list = Some(current);
+                    changed_at = Some(now);
+                    if first_changed_at.is_none() {
+                        first_changed_at = Some(now);
+                    }
+                }
+                Some(_) => {}
+            }
+            let settled = changed_at.is_none_or(|t| now.duration_since(t) >= TOPOLOGY_STABILIZE);
+            let timed_out =
+                first_changed_at.is_some_and(|t| now.duration_since(t) >= TOPOLOGY_MAX_WAIT);
+            if !settled && !timed_out {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            changed_at = None;
+            first_changed_at = None;
+        }
         let c = match cap.as_mut() {
             Some(c) => c,
             None => match source.open(shared.max_fps(), max_short, system_cursor) {
                 Ok(c) => {
                     failures = 0;
+                    // 打开了：防抖基线刷成现在的列表（下次中断时才有得比）
+                    #[cfg(windows)]
+                    if matches!(source, Source::Display(_))
+                        && let Some(current) = try_displays()
+                    {
+                        last_list = Some(current);
+                        changed_at = None;
+                        first_changed_at = None;
+                    }
                     fps = shared.max_fps();
                     pacer.set_fps(fps);
                     cap.insert(c)

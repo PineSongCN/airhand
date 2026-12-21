@@ -322,6 +322,11 @@ export function DeviceUnlockDialog({ server, code, name, os, onClose }: {
             {os ? t("unlock.subtitle", { name, os }) : t("unlock.subtitleName", { name })}
           </p>
         </div>
+        {/* 未保存状态放标题栏（关闭按钮旁），底脚左侧让给还原文字链接 */}
+        <span className={`unlock-dirty${dirty ? "" : " clean"}`} role="status">
+          <i className="unlock-dirty-dot" />
+          {dirty ? t("unlock.dirty") : t("unlock.clean")}
+        </span>
         <button type="button" className="icon-btn unlock-close" aria-label={t("session.close")} onClick={onClose}>
           <IconClose size={18} />
         </button>
@@ -417,15 +422,13 @@ export function DeviceUnlockDialog({ server, code, name, os, onClose }: {
         </div>
       </OverlayScrollbarsComponent>
       <footer className="unlock-foot">
-        <span className={`unlock-dirty${dirty ? "" : " clean"}`} role="status">
-          <i className="unlock-dirty-dot" />
-          {dirty ? t("unlock.dirty") : t("unlock.clean")}
-        </span>
+        {/* 还原弱化成纯文字链接放左下角：把草稿恢复到上次保存的样子、留在对话框里；
+            右侧取消 / 完成是主操作组（取消：关闭对话框、丢弃草稿，同右上角 × / Esc） */}
+        <button type="button" className="unlock-revert-link" disabled={!ready || saving || !dirty} onClick={revert}>
+          <IconRefresh size={13} />
+          {t("unlock.revert")}
+        </button>
         <span className="unlock-foot-actions">
-          {/* 还原：把草稿恢复到上次保存的样子，留在对话框里；取消：关闭对话框、丢弃草稿（同右上角 × / Esc） */}
-          <button type="button" className="unlock-foot-btn ghost" disabled={!ready || saving || !dirty} onClick={revert}>
-            {t("unlock.revert")}
-          </button>
           <button type="button" className="unlock-foot-btn ghost" disabled={saving} onClick={onClose}>
             {t("unlock.cancel")}
           </button>

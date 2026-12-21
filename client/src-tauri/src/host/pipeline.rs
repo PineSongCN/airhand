@@ -440,6 +440,9 @@ fn run(
         }
         match e.encode(&frame, force) {
             Ok(Some(ef)) => {
+                // 编出帧了：连续失败计数清零，之后重建编码器时重新尝试硬件编码（见声明处）
+                hw_failures = 0;
+                gpu_failures = 0;
                 if ctrl.stop.load(Ordering::Acquire) {
                     break;
                 }
