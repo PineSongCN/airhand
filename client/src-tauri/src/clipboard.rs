@@ -169,19 +169,49 @@ fn read_clip() -> Result<Option<Clip>, arboard::Error> {
     unreachable!()
 }
 
+/// 写入最多重试这么久：剪贴板常被别的程序短暂占用，本进程的轮询读也算（读和写各自打开剪贴板，
+/// 撞在一起时 arboard 只重试几十毫秒就放弃）。窗口太短会把一次正常写入判死丢掉：
+/// 2026-12-21 被控端同步主控端的图片间歇失败，就是读和写抢剪贴板
+const WRITE_RETRY: Duration = Duration::from_secs(2);
+/// 两次重试之间的起始间隔，之后逐次翻倍，不超过 [`WRITE_RETRY`] 剩下的部分
+const WRITE_RETRY_FIRST: Duration = Duration::from_millis(40);
+/// 等在途的读最多这么久：读一般毫秒级完成，一个轮询周期足够。等读不能把 [`WRITE_RETRY`] 整个吃光，
+/// 否则卡读时写本来也必失败，白等还会让本机剪贴板的轮询多抑制几个周期
+const READS_WAIT: Duration = POLL;
+/// 等的时候多久看一眼
+const READS_WAIT_TICK: Duration = Duration::from_millis(20);
+
+/// 等在途的剪贴板读结束再写：读还开着剪贴板的时候写会失败。读卡住（延迟渲染、网络现做）时等不到，
+/// 就照常试，由 [`WRITE_RETRY`] 的窗口兜底。最多等 `limit`
+fn wait_for_reads(limit: Duration) {
+    let started = Instant::now();
+    while reader().running() != 0 && started.elapsed() < limit {
+        std::thread::sleep(READS_WAIT_TICK);
+    }
+}
+
 fn retry_write(current: impl Fn() -> bool, mut write: impl FnMut() -> bool) -> bool {
-    for attempt in 0..3 {
+    let started = Instant::now();
+    let mut delay = WRITE_RETRY_FIRST;
+    loop {
+        if !current() {
+            return false;
+        }
+        wait_for_reads(READS_WAIT.min(WRITE_RETRY.saturating_sub(started.elapsed())));
+        // 等读可能花掉一个轮询周期，这期间也许已经被更新的写入取代了
         if !current() {
             return false;
         }
         if write() {
             return true;
         }
-        if attempt < 2 {
-            std::thread::sleep(Duration::from_millis(40));
+        let left = WRITE_RETRY.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return false;
         }
+        std::thread::sleep(delay.min(left));
+        delay *= 2;
     }
-    false
 }
 
 /// 整个进程只有一个写入任务。正在写一项时，其余更新只保留最新的一项；
@@ -334,6 +364,11 @@ impl Drop for Running {
 }
 
 impl ClipboardReader {
+    /// 在跑的读取有几个：写入前等在途的读结束，见 [`retry_write`]
+    fn running(&self) -> usize {
+        self.0.lock().unwrap().running.load(Ordering::Acquire)
+    }
+
     fn poll(
         &self,
         seq: u32,
@@ -763,6 +798,52 @@ mod tests {
         assert!(writer.push(text("cancelled"), &synced));
         drop(synced);
         writer.drain(|_| panic!("a closed session must not write queued text"));
+    }
+
+    /// 读和写各自打开剪贴板会互相挤掉：写要等在途的读结束，而不是几十毫秒就放弃
+    /// （2026-12-21 被控端同步主控端的图片间歇失败，见 [`WRITE_RETRY`]）。
+    /// [`retry_write`] 等的是进程级的那个 reader，没法像其它测试一样用局部的，所以先确认它是干净的；
+    /// 跑完那个读自己返回，`running` 回到 0（`pending` 留着没人取，不影响别的测试）
+    #[tokio::test]
+    async fn a_write_waits_for_an_in_flight_read_instead_of_giving_up() {
+        use std::sync::atomic::AtomicBool;
+
+        assert_eq!(reader().running(), 0, "a previous test left a read running");
+        let (started, ready) = tokio::sync::oneshot::channel::<()>();
+        let (release, wait) = mpsc::channel::<()>();
+        assert!(
+            reader()
+                .poll(1, Instant::now(), move || {
+                    let _ = started.send(());
+                    wait.recv().unwrap();
+                    Ok(None)
+                })
+                .is_none()
+        );
+        ready.await.unwrap();
+        assert_eq!(reader().running(), 1);
+
+        let released = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (done, written) = mpsc::channel::<bool>();
+        let flag = Arc::clone(&released);
+        let tries = Arc::clone(&attempts);
+        std::thread::spawn(move || {
+            let write = || {
+                tries.fetch_add(1, Ordering::AcqRel);
+                flag.load(Ordering::Acquire)
+            };
+            let ok = retry_write(|| true, write);
+            let _ = done.send(ok);
+        });
+        // 旧的 3×40ms 窗口撑不过读卡住的这 150ms，会把这次写入判死丢掉
+        std::thread::sleep(Duration::from_millis(150));
+        released.store(true, Ordering::Release);
+        release.send(()).unwrap();
+        assert!(written.recv_timeout(Duration::from_secs(5)).unwrap());
+        // 只试了一次：写是等读结束了才动手，而不是靠退避重试恰好撞上读结束
+        // （2s 窗口内重试 4 次也能成功，但那样每次失败都白开一次剪贴板）
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
     }
 }
 
