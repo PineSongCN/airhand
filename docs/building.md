@@ -90,6 +90,26 @@ The output is under `client/src-tauri/target/release/`:
 | macOS | `bundle/macos/Airhand.app` (~8 MB), `bundle/dmg/Airhand_<version>_<arch>.dmg` |
 | Linux | `airhand` (single file, ~10 MB), `bundle/deb/Airhand_<version>_amd64.deb` (pulls in the tray, audio and GStreamer dependencies) |
 
+### RIV
+
+Standard desktop builds include [RIV](https://github.com/sqlpxc/riv). Desktop controllers decode the lossless layer in native Rust. Windows and Linux hosts can encode RIV; Windows x64 also includes `riv-gpu` for NVIDIA D3D11/NVENC acceleration. No extra build flags or Wasm target are needed. Select **Quality & bandwidth → Codec → RIV** during a session. Automatic selection still uses AV1, HEVC or H.264.
+
+For the web console, `npm run dev`, `npm run build`, `npm test` and the Docker build automatically prepare `riv_web.wasm`. The build checks the RIV revision in `src-tauri/Cargo.lock` and verifies the SHA-256 of both the GitHub release archive and the decoder. The browser loads it from the web console, not GitHub. Run `npm run riv:web` in `client/` to populate the local cache before working offline.
+
+When upgrading RIV, update both Git tags in `client/src-tauri/Cargo.toml`, the Cargo lockfile and the release pins in `client/scripts/build-riv-web.mjs` together.
+
+For local development, put both repositories side by side and override the Git dependencies in `client/.cargo/config.toml` (not committed). Run Cargo from `client/` or a subdirectory so it reads the override:
+
+```toml
+[patch."https://github.com/sqlpxc/riv"]
+riv-hybrid = { path = "../../riv/hybrid" }
+riv-gpu = { path = "../../riv/gpu" }
+```
+
+Run `cargo check --manifest-path src-tauri/Cargo.toml` to update the lockfile. With a local override, web builds and tests compile `riv-web` from that checkout instead of downloading it, so first run `rustup target add wasm32-unknown-unknown`. Remove the override and run the same Cargo command again to restore the Git revision before committing or building a Docker image.
+
+Test native support with `cargo test --manifest-path src-tauri/Cargo.toml --lib ::riv` and browser decoding with `npm test`. On Windows x64 with AV1, HEVC and H.264 NVENC, run `cargo test --manifest-path src-tauri/Cargo.toml --lib host::encoder::riv::gpu::tests -- --ignored --test-threads=1`. The quality panel shows `D3D11 + NVENC` followed by the negotiated video codec for the accelerated path or `OpenH264` for software. On multi-GPU systems this depends on the adapter capturing the display.
+
 ### Windows notes
 
 - The installer installs for all users and registers the system service, or installs just for the current user (see [Windows installation](usage.md#windows-installation)); its extra steps are in `client/src-tauri/windows/hooks.nsh`

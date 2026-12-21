@@ -30,6 +30,7 @@ import type { AvSyncStats } from "./avsync";
 import type { FromWorker, ToWorker } from "./console-worker";
 import type { Area, EnhanceLevel } from "./enhance";
 import ConsoleWorker from "./console-worker?worker";
+import { rivBackend } from "./riv-module";
 
 /** 仅桌面版主窗口，坐标相对 WebView 的宽高。 */
 export interface VideoRect { x: number; y: number; w: number; h: number }
@@ -48,7 +49,9 @@ export interface ViewOutput {
   /** 光标包（见 media.ts） */
   cursor(pkt: Uint8Array): void;
   /** 本机实际解不了这种格式 */
-  undecodable(codec: Codec): void;
+  undecodable(codec: Codec, rivVideo?: Codec): void;
+  /** 实际播放的 Worker 探测到的格式，用来协商 RIV 视频层。 */
+  rivDecoders(codecs: Codec[]): void;
   /** 解出了画面（之前的解码问题没了） */
   recovered(): void;
   /** 约每秒一次：平均解码耗时、音画同步 */
@@ -150,6 +153,11 @@ export class ConsoleLink {
     this.url = url;
     this.worker = new ConsoleWorker();
     this.worker.onmessage = (e: MessageEvent<FromWorker>) => this.onWorker(e.data);
+    void rivBackend.then((backend) => {
+      if (!backend || this.disposed) return;
+      try { this.post({ t: "riv", backend }); }
+      catch (error) { console.warn("can't share RIV decoder with Worker", error); }
+    });
     void this.open();
     this.pingTimer = setInterval(() => void this.ping(), PING_MS);
   }
@@ -283,8 +291,11 @@ export class ConsoleLink {
       case "size":
         this.views.get(m.id)?.size(m.stream, m.w, m.h, m.firstSeq);
         return;
+      case "rivDecoders":
+        this.views.get(m.id)?.rivDecoders(m.codecs);
+        return;
       case "undecodable":
-        this.views.get(m.id)?.undecodable(m.codec);
+        this.views.get(m.id)?.undecodable(m.codec, m.rivVideo);
         return;
       case "recovered":
         this.views.get(m.id)?.recovered();
