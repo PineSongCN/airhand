@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { RemoteInput, isLockShortcut, physicalCode } from "../src/lib/input.ts";
 import type { ModifierMap } from "../src/lib/modifier-map.ts";
 import { ApplicationWindow } from "../src/lib/application-window.ts";
+import type { KeyGrab, KeyGrabChange, KeyGrabKey } from "../src/lib/api.ts";
 
 /** 记下注册的事件处理函数，测试里直接调用 */
 function fakeCanvas() {
@@ -920,5 +921,212 @@ test("长按 Esc 也能放开自动锁定（被控端光标隐藏着），点一
 
   fire("pointerdown", click);
   assert.equal(input.locked, true);
+  input.dispose();
+});
+
+test("本机键盘被钩子接管（Windows 桌面版）：指针移进画面才接管，系统快捷键和别的键走同一条路，离开时松开", async () => {
+  const { canvas, fire } = fakeCanvas();
+  // 确定性的前台文档：hasFocus() 为 true 时才允许接管（见 setGrab）
+  canvas.ownerDocument = Object.assign(new EventTarget(), {
+    activeElement: null,
+    hasFocus: () => true,
+  });
+  const sent: string[] = [];
+  const calls: [string, boolean][] = [];
+  let keyCb: ((e: KeyGrabKey) => void) | null = null;
+  let changedCb: ((e: KeyGrabChange) => void) | null = null;
+  const grab: KeyGrab = {
+    set(owner: string, on: boolean) {
+      calls.push([owner, on]);
+      return Promise.resolve();
+    },
+    onKey(cb) {
+      keyCb = cb;
+      return () => {};
+    },
+    onChanged(cb) {
+      changedCb = cb;
+      return () => {};
+    },
+  };
+  const input = new RemoteInput(canvas, () => true, events => {
+    for (const e of events) if (e.type === "key") sent.push(`${e.code}${e.down ? "+" : "-"}`);
+  }, undefined, undefined, grab);
+  input.interactive = true;
+  // 会话选了“悬停即接管”：session 按模式统一下发布防（见 session.ts 的 syncGrabArm）
+  input.setGrabArmed(true);
+  // 还没进画面：本机自己处理按键
+  assert.deepEqual(calls, []);
+
+  fire("pointerenter", {});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1], true);
+  const owner = calls[0][0];
+
+  // 钩子转来的按键：Win+R 这种系统快捷键照样发给对方（本机收不到）
+  keyCb!({ owner, code: "MetaLeft", down: true });
+  keyCb!({ owner, code: "KeyR", down: true });
+  keyCb!({ owner, code: "KeyR", down: false });
+  keyCb!({ owner, code: "MetaLeft", down: false });
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), ["MetaLeft+", "KeyR+", "KeyR-", "MetaLeft-"]);
+
+  // 弹出窗口的画面转来的按键不归这里
+  keyCb!({ owner: "popout-screen", code: "KeyA", down: true });
+  await Promise.resolve();
+  assert.deepEqual(sent, []);
+
+  // 指针离开画面：开关关上，还按在对方那里的键松开（本机之后的松开不会再发出去）
+  keyCb!({ owner, code: "ShiftLeft", down: true });
+  fire("pointerleave", {});
+  await Promise.resolve();
+  assert.deepEqual(calls[1], [owner, false]);
+  assert.deepEqual(sent.splice(0), ["ShiftLeft+", "ShiftLeft-"]);
+
+  // 窗口切到后台（Rust 侧自己关掉）：同样把键松开
+  fire("pointerenter", {});
+  const again = calls[calls.length - 1][0];
+  keyCb!({ owner: again, code: "ControlLeft", down: true });
+  await Promise.resolve();
+  sent.splice(0);
+  changedCb!({ enabled: false, owner: null });
+  await Promise.resolve();
+  assert.deepEqual(sent, ["ControlLeft-"]);
+
+  // 被别的画面拿走开关：也松开
+  fire("pointerenter", {});
+  const third = calls[calls.length - 1][0];
+  keyCb!({ owner: third, code: "AltLeft", down: true });
+  await Promise.resolve();
+  sent.splice(0);
+  changedCb!({ enabled: true, owner: "popout-screen" });
+  await Promise.resolve();
+  assert.deepEqual(sent, ["AltLeft-"]);
+  input.dispose();
+});
+
+test("钩子接管的按键复用网页状态机：重复按下、Ctrl+Alt+Shift+M 快捷键与普通键一致", async () => {
+  const { canvas, fire } = fakeCanvas();
+  canvas.ownerDocument = Object.assign(new EventTarget(), { activeElement: null, hasFocus: () => true });
+  const sent: any[] = [];
+  let keyCb: ((e: KeyGrabKey) => void) | null = null;
+  const grab: KeyGrab = {
+    set: async () => {},
+    onKey(cb) { keyCb = cb; return () => {}; },
+    onChanged() { return () => {}; },
+  };
+  const input = new RemoteInput(canvas, () => true, events => sent.push(...events), undefined, undefined, grab);
+  input.interactive = true;
+  input.setGrabArmed(true);
+  fire("pointerenter", {});
+  // owner 不对的钩子事件被丢弃（主窗口 / 弹出窗口各自隔离）
+  keyCb!({ owner: "someone-else", code: "KeyA", down: true });
+  await Promise.resolve();
+  assert.deepEqual(sent, []);
+  // 真实 owner 是构造时生成的 screen-N（生产代码里是私有字段，测试直接读）
+  const realOwner = (input as unknown as { grabOwner: string }).grabOwner;
+  assert.match(realOwner, /^screen-\d+$/);
+  keyCb!({ owner: realOwner, code: "ControlLeft", down: true });
+  keyCb!({ owner: realOwner, code: "AltLeft", down: true });
+  keyCb!({ owner: realOwner, code: "ShiftLeft", down: true });
+  // 按住 Ctrl+Alt+Shift 再按 M：和网页一样切换游戏模式，M 被吞掉不发送
+  const before = input.mode;
+  keyCb!({ owner: realOwner, code: "KeyM", down: true });
+  await Promise.resolve();
+  assert.notEqual(input.mode, before, "lock shortcut toggles game mode");
+  assert.deepEqual(sent.filter(e => e.type === "key" && e.code === "KeyM"), []);
+  // 修饰键本身照常发了按下
+  assert.deepEqual(sent.filter(e => e.type === "key" && e.down).map(e => e.code), ["ControlLeft", "AltLeft", "ShiftLeft"]);
+  // 自动重复：钩子对按住的键持续上报 down，与网页 e.repeat 且 pressed 已有的分支一致（重复 down 也入队）
+  sent.length = 0;
+  keyCb!({ owner: realOwner, code: "KeyA", down: true });
+  keyCb!({ owner: realOwner, code: "KeyA", down: true });
+  keyCb!({ owner: realOwner, code: "KeyA", down: false });
+  await Promise.resolve();
+  assert.deepEqual(sent.filter(e => e.type === "key").map(e => `${e.code}${e.down ? "+" : "-"}`), ["KeyA+", "KeyA+", "KeyA-"]);
+  input.dispose();
+});
+
+test("远程应用输入法模式不接管本机键盘：传入 keyGrab 也不调用 set，钩子按键被忽略", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const field = Object.assign(new EventTarget(), {
+    value: "", readOnly: false, setAttribute() {},
+    classList: { toggle() {}, remove() {} }, style: { setProperty() {} },
+    focus() { canvas.ownerDocument.activeElement = field; },
+    remove() {},
+  });
+  canvas.ownerDocument = Object.assign(new EventTarget(), {
+    defaultView: new EventTarget(), activeElement: null, hasFocus: () => true, hidden: false,
+    createElement: () => field,
+  });
+  canvas.appendChild = () => {};
+  const calls: [string, boolean][] = [];
+  let keyCb: ((e: KeyGrabKey) => void) | null = null;
+  const grab: KeyGrab = {
+    set(owner: string, on: boolean) { calls.push([owner, on]); return Promise.resolve(); },
+    onKey(cb) { keyCb = cb; return () => {}; },
+    onChanged() { return () => {}; },
+  };
+  const sent: any[] = [];
+  const input = new RemoteInput(
+    canvas, () => true, events => sent.push(...events), undefined, "输入文字", grab,
+  );
+  input.interactive = true;
+  // 即使会话布防了“悬停即接管”，远程应用输入法模式也不装钩子（见 setGrab 的 !this.ime 门控）
+  input.setGrabArmed(true);
+  // 指针进入 / 按下都不应触发接管
+  fire("pointerenter", {});
+  fire("pointerdown", {
+    pointerType: "mouse", button: 0, buttons: 1, clientX: 1, clientY: 1, pointerId: 1,
+  });
+  await Promise.resolve();
+  assert.deepEqual(calls, []);
+  // 即使 Rust 侧误报了钩子按键，ime 模式下 hookKey 直接忽略
+  keyCb!({ owner: (input as unknown as { grabOwner: string }).grabOwner, code: "KeyA", down: true });
+  await Promise.resolve();
+  assert.deepEqual(sent.filter(e => e.type === "key"), []);
+  input.dispose();
+});
+
+test("钩子布防由会话统一控制：未选“悬停即接管”时指针进入也不接管，布防时指针已在画面立即生效，撤防立刻松开", async () => {
+  const { canvas, fire } = fakeCanvas();
+  canvas.ownerDocument = Object.assign(new EventTarget(), { activeElement: null, hasFocus: () => true });
+  const calls: [string, boolean][] = [];
+  let keyCb: ((e: KeyGrabKey) => void) | null = null;
+  const grab: KeyGrab = {
+    set(owner: string, on: boolean) { calls.push([owner, on]); return Promise.resolve(); },
+    onKey(cb) { keyCb = cb; return () => {}; },
+    onChanged() { return () => {}; },
+  };
+  const sent: string[] = [];
+  const input = new RemoteInput(canvas, () => true, events => {
+    for (const e of events) if (e.type === "key") sent.push(`${e.code}${e.down ? "+" : "-"}`);
+  }, undefined, undefined, grab);
+  input.interactive = true;
+
+  // 默认（其它快捷键模式）不布防：指针进入、点击都不碰本机钩子
+  fire("pointerenter", {});
+  fire("pointerdown", { pointerType: "mouse", button: 0, buttons: 1, clientX: 1, clientY: 1, pointerId: 1 });
+  assert.deepEqual(calls, []);
+
+  // 切到“悬停即接管”时指针已经在画面里：不用再移出移进，马上接管
+  input.setGrabArmed(true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1], true);
+  const owner = calls[0][0];
+
+  // 撤防（切回别的模式 / 会话不能操作）：立刻关钩子，按住的键补发松开
+  keyCb!({ owner, code: "KeyW", down: true });
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), ["KeyW+"]);
+  input.setGrabArmed(false);
+  assert.deepEqual(calls[1], [owner, false]);
+  await Promise.resolve();
+  assert.deepEqual(sent, ["KeyW-"]);
+
+  // 撤防后再进出画面也不会自行接管
+  fire("pointerleave", {});
+  fire("pointerenter", {});
+  assert.equal(calls.length, 2);
   input.dispose();
 });

@@ -31,6 +31,9 @@ mod e2e;
 mod ephemeral;
 mod fullscreen;
 pub mod host;
+// Windows 控制端：系统级键盘钩子，窗口模式也能把 Win、Alt+Tab 交给远端（见 keygrab.rs）
+#[cfg(windows)]
+mod keygrab;
 #[cfg(target_os = "macos")]
 mod login_item;
 #[cfg(any(target_os = "macos", test))]
@@ -1270,6 +1273,21 @@ fn warp_pointer(window: tauri::WebviewWindow, x: f64, y: f64) -> Result<(), Prob
     pointer::warp(&window, x, y).map_err(|e| Problem::failed(format!("{e:#}")))
 }
 
+/// 本机键盘交给远端 / 收回来（只有 Windows 桌面版：系统级键盘钩子，见 [`keygrab`]）。
+/// `owner` 是画面自己的名字：同一个界面里有好几个画面，只有一个拿着开关
+#[tauri::command]
+fn grab_keys(owner: String, on: bool) -> Result<(), Problem> {
+    #[cfg(windows)]
+    return keygrab::set(&owner, on).map_err(Problem::failed);
+    #[cfg(not(windows))]
+    {
+        let _ = (owner, on);
+        Err(Problem::failed(
+            "the keyboard grab is only available on Windows",
+        ))
+    }
+}
+
 /// 弹出窗口进入 / 退出全屏（控制台调用，按 label 找窗口，见 [`popout`]）
 #[tauri::command]
 fn popout_set_fullscreen(app: AppHandle, label: String, on: bool) -> Result<(), Problem> {
@@ -1478,6 +1496,7 @@ pub fn run() {
             set_fullscreen,
             window_fullscreen,
             warp_pointer,
+            grab_keys,
             popout_set_fullscreen,
             popout_fullscreen,
             popout_focus,
@@ -1505,6 +1524,9 @@ pub fn run() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            // Windows：装好低级键盘钩子线程（开关默认关着，界面调 grab_keys 才接管，见 keygrab.rs）
+            #[cfg(windows)]
+            keygrab::init(handle.clone());
             // macOS：第一次从"应用程序"文件夹运行（在 login_item_startup 记下 autostart 之前看）
             #[cfg(target_os = "macos")]
             let first_run = config::autostart_default_pending();

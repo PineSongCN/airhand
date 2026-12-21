@@ -19,6 +19,9 @@ pub(crate) mod file_panel;
 pub(crate) mod gamepad;
 pub mod gate;
 mod input;
+// 供 crate::keygrab 调用：crate::host::code_for(scan, extended)
+#[cfg(windows)]
+pub(crate) use input::code_for;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 pub(crate) mod mic;

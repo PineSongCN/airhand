@@ -1049,6 +1049,43 @@ test("系统快捷键默认仅全屏，窗口接管只属于当前连接，不�
   assert.equal(s.canCaptureKeyboard, false);
 });
 
+test("“悬停即接管”把原生钩子的布防同步给主画面和弹出窗口，不能操作或切走模式时一律撤防", () => {
+  const h = sessionHarness();
+  const s = h.create("desktop");
+  const armed = () => (s.input as unknown as { grabArmed: boolean }).grabArmed;
+  assert.equal(armed(), false);
+  // 其它模式下即使已经 live 也不布防
+  s.state = "live";
+  s.sid = 7;
+  s.emit();
+  assert.equal(armed(), false);
+  // 切到 hover：setShortcutMode 自己 emit，主画面立即布防
+  s.setShortcutMode("hover");
+  assert.equal(s.shortcutMode, "hover");
+  assert.equal(armed(), true);
+  // 之后 emit（连接状态等变化）保持布防，并同步给弹出窗口的画面
+  const popArmed: boolean[] = [];
+  s.popouts.set("A", {
+    input: { interactive: false, setGrabArmed: (on: boolean) => { popArmed.push(on); } },
+  } as never);
+  s.emit();
+  assert.deepEqual(popArmed, [true]);
+  // 重连使 canCaptureKeyboard 变 false：主画面和弹出窗口全部撤防
+  s.state = "reconnecting";
+  s.emit();
+  assert.equal(armed(), false);
+  assert.deepEqual(popArmed, [true, false]);
+  // 恢复 live：重新布防
+  s.state = "live";
+  s.emit();
+  assert.equal(armed(), true);
+  assert.deepEqual(popArmed, [true, false, true]);
+  // 切回其它模式：全部撤防
+  s.setShortcutMode("fullscreen");
+  assert.equal(armed(), false);
+  assert.deepEqual(popArmed, [true, false, true, false]);
+});
+
 test("标注必须等被控端允许，暂停输入，不跨显示器布局或仅观看权限", async () => {
   const h = sessionHarness(async () => granted);
   const s = h.create("desktop");

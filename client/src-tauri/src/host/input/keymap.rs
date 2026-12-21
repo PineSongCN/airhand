@@ -195,6 +195,43 @@ pub fn lookup(code: &str) -> Option<Key> {
     })
 }
 
+/// [`lookup`] 的反查：低级键盘钩子拿到的 Set-1 扫描码（含 E0 扩展标志）→ W3C `KeyboardEvent.code` 名字，
+/// 供 `keygrab.rs` 把钩子按键翻译成和网页事件一样的 code。
+///
+/// 清单只收 [`lookup`] 里走 [`WinKey::Scan`] 的规范名：`OSLeft` / `OSRight` 这类别名不用列
+/// （反查统一回到 `MetaLeft` / `MetaRight`）；`Pause` 是 [`WinKey::Vk`]，由调用方按虚拟键码特判。
+/// 新增 / 改名键位时同步这张表，下面的 roundtrip 测试会保证每个名字都查得到、扫得回去。
+pub(crate) fn code(scan: u16, extended: bool) -> Option<&'static str> {
+    CODE_NAMES.iter().copied().find(|name| {
+        matches!(
+            lookup(name).map(|k| k.win),
+            Some(WinKey::Scan(s, e)) if s == scan && e == extended
+        )
+    })
+}
+
+const CODE_NAMES: &[&str] = &[
+    "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH",
+    "KeyI", "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN", "KeyO", "KeyP",
+    "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX",
+    "KeyY", "KeyZ", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6",
+    "Digit7", "Digit8", "Digit9", "Digit0", "Enter", "Escape", "Backspace", "Tab",
+    "Space", "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "Semicolon", "Quote",
+    "Backquote", "Comma", "Period", "Slash", "CapsLock", "F1", "F2", "F3",
+    "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11",
+    "F12", "PrintScreen", "ScrollLock", "Insert", "Home", "PageUp", "Delete", "End",
+    "PageDown", "ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp", "NumLock", "NumpadDivide", "NumpadMultiply",
+    "NumpadSubtract", "NumpadAdd", "NumpadEnter", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5",
+    "Numpad6", "Numpad7", "Numpad8", "Numpad9", "Numpad0", "NumpadDecimal", "IntlBackslash", "ContextMenu",
+    "NumpadEqual", "F13", "F14", "F15", "F16", "F17", "F18", "F19",
+    "F20", "F21", "F22", "F23", "F24", "NumpadComma", "IntlRo", "KanaMode",
+    "IntlYen", "Convert", "NonConvert", "Lang1", "Lang2", "ControlLeft", "ShiftLeft", "AltLeft",
+    "MetaLeft", "ControlRight", "ShiftRight", "AltRight", "MetaRight", "MediaTrackPrevious", "MediaTrackNext", "AudioVolumeMute",
+    "LaunchApp2", "MediaPlayPause", "MediaStop", "AudioVolumeDown", "AudioVolumeUp", "BrowserHome", "BrowserSearch", "BrowserFavorites",
+    "BrowserRefresh", "BrowserStop", "BrowserForward", "BrowserBack", "LaunchApp1", "LaunchMail", "MediaSelect", "Power",
+    "Sleep", "WakeUp",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +248,31 @@ mod tests {
         assert_eq!(hid("MediaPlayPause"), Some(Consumer(0xcd)));
         assert_eq!(hid("Power"), None);
         assert!(lookup("Unidentified").is_none());
+    }
+
+    #[test]
+    fn scan_codes_round_trip_to_the_same_code_name() {
+        // 反查表覆盖 lookup 里所有走扫描码的规范名，且 (扫描码, E0) 反查回同一个名字
+        for name in CODE_NAMES {
+            let Some(Key { win: WinKey::Scan(scan, extended), .. }) = lookup(name) else {
+                panic!("{name} should map to a scan code");
+            };
+            assert_eq!(
+                code(scan, extended),
+                Some(*name),
+                "reverse lookup for {name} ({scan:#04x}, extended={extended})"
+            );
+        }
+        // 经典的同扫描码、靠 E0 区分的键位不能互相认错
+        assert_eq!(code(0x53, false), Some("NumpadDecimal"));
+        assert_eq!(code(0x53, true), Some("Delete"));
+        assert_eq!(code(0x47, false), Some("Numpad7"));
+        assert_eq!(code(0x47, true), Some("Home"));
+        assert_eq!(code(0x1d, false), Some("ControlLeft"));
+        assert_eq!(code(0x1d, true), Some("ControlRight"));
+        assert_eq!(code(0x5b, true), Some("MetaLeft"));
+        // 注意 Pause 的 0x13 是虚拟键码（WinKey::Vk），和 KeyR 的扫描码 0x13 不是一回事：
+        // 钩子在调用 code() 之前已按 vkCode 特判 Pause
+        assert_eq!(code(0x13, false), Some("KeyR"));
     }
 }

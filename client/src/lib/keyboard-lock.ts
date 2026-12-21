@@ -2,7 +2,12 @@
 // 只为 Keyboard Lock 进入网页全屏，保留标签栏和工具栏。真正的窗口全屏仍由调用方管。
 // 每个窗口一份：同一网页的不同会话共用 navigator.keyboard，弹出窗口有自己的。
 export const SHORTCUT_MODES = ["local", "fullscreen", "focus"] as const;
-export type ShortcutMode = (typeof SHORTCUT_MODES)[number];
+/**
+ * 快捷键模式。前三个由网页 Keyboard Lock 负责（见本模块）；
+ * `"hover"` 是 Windows 桌面版的原生低级键盘钩子：指针移入画面即接管，不走网页锁
+ * （见 src-tauri/src/keygrab.rs 与 input.ts 的 setGrab）。
+ */
+export type ShortcutMode = (typeof SHORTCUT_MODES)[number] | "hover";
 export type ShortcutStatus = "off" | "locked" | "failed";
 
 type Keyboard = { lock(): Promise<void>; unlock(): void };
@@ -113,7 +118,8 @@ class PageFullscreen {
   /** 只给当前可操作的画面（或终端）绑定。切换标签时先解绑旧画面。 */
   bind(screen: HTMLElement, mode: ShortcutMode, notify?: (status: ShortcutStatus) => void) {
     this.unbind?.();
-    if (mode === "local") return () => {};
+    // local 不接管；hover 由原生键盘钩子负责（input.ts 的 setGrab），这里不启用网页全屏和 Keyboard Lock
+    if (mode === "local" || mode === "hover") return () => {};
     const doc = this.doc;
     const win = doc.defaultView!;
     const abort = new AbortController();

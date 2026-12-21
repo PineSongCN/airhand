@@ -560,6 +560,8 @@ export class RemoteSession implements GamepadTarget {
       },
       locate,
       this.application ? t("apps.input") : undefined,
+      // 桌面版 Windows：窗口模式也能接管 Win、Alt+Tab（远程应用模式在 input 内部自动停用，让位给输入法）
+      api.keyGrab,
     );
     input.allowGame = !this.application;
     // 鼠标切换了绝对 / 相对、锁定了 / 解除了：本机指针显示与否、工具栏的状态跟着变
@@ -587,6 +589,8 @@ export class RemoteSession implements GamepadTarget {
         if (files && this.offerFiles(files)) e.preventDefault();
       };
     }
+    // 弹出窗口可能在连接中才创建：按当前模式与可操作状态立刻布防/撤防（主画面构造时这里还是默认模式）
+    input.setGrabArmed(this.shortcutMode === "hover" && this.canCaptureKeyboard);
     return input;
   }
 
@@ -607,8 +611,21 @@ export class RemoteSession implements GamepadTarget {
     // 弹出窗口里的画面：连着的时候就能操作（主窗口的由 CanvasHost 管，见 setInteractive）
     const live = !this.annotating && !this.viewOnly && this.state === "live" && !this.disposed && (!this.application || this.appInteractive);
     for (const d of this.popouts.values()) if (d.input.interactive !== live) d.input.interactive = live;
+    // 快捷键模式切换、连接/只读/标注/远程应用交互等状态变化后，原生钩子的布防跟着所有画面一起收/放
+    this.syncGrabArm();
     this.version++;
     for (const l of this.listeners) l();
+  }
+
+  /**
+   * “悬停即接管”（shortcutMode === "hover"）且当前能操作（见 canCaptureKeyboard）时，
+   * 让主画面和每个弹出窗口的画面都布防键盘钩子；其余情况全部撤防。
+   * 布防后钩子真正开关仍由 RemoteInput 按指针是否在画面上、窗口焦点、IME 模式决定（见 input.ts）。
+   */
+  private syncGrabArm() {
+    const armed = this.shortcutMode === "hover" && this.canCaptureKeyboard;
+    this.input?.setGrabArmed(armed);
+    for (const d of this.popouts.values()) d.input.setGrabArmed(armed);
   }
 
   // ───────────────────────── 连接 ─────────────────────────

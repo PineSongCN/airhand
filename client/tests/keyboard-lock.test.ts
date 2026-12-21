@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { RemoteInput } from "../src/lib/input.ts";
-import { pageFullscreen, type ShortcutStatus } from "../src/lib/keyboard-lock.ts";
+import { pageFullscreen, type ShortcutMode, type ShortcutStatus } from "../src/lib/keyboard-lock.ts";
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -52,7 +52,7 @@ function fixture() {
     fire("pointerup", { pointerType: "mouse", buttons: 0, clientX: 25, clientY: 10 });
   };
   const page = pageFullscreen(doc);
-  const bind = (mode: "focus" | "fullscreen" | "local") => page.bind(screen, mode, (s) => status.push(s));
+  const bind = (mode: ShortcutMode) => page.bind(screen, mode, (s) => status.push(s));
   return { doc, win, screen, page, calls, status, keyboard, bind, click, fire };
 }
 
@@ -240,4 +240,22 @@ test("窗口模式沿用 RemoteInput：组合键按顺序发送，窗口失焦�
   await settle();
   assert.equal(page.windowedLocked, true);
   input.dispose();
+});
+
+test("“悬停即接管”不启用网页全屏和 Keyboard Lock，也不影响之后切换到网页锁模式", async () => {
+  const { bind, click, fire, calls, status, page } = fixture();
+  const off = bind("hover");
+  click(); // 点击不申请网页全屏（原生钩子模式不需要）
+  fire("keydown", { code: "MetaLeft" });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(status, []);
+  assert.equal(page.windowedLocked, false);
+  off();
+  // hover 早返回没有在单例里留下绑定：之后绑 focus 仍正常进入网页锁
+  const focus = bind("focus");
+  click();
+  await settle();
+  assert.equal(page.windowedLocked, true);
+  assert.deepEqual(calls, ["enter", "lock"]);
+  focus();
 });

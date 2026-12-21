@@ -1,13 +1,16 @@
 import { useLayoutEffect, useState } from "react";
 import { api } from "../lib/api";
 import { useT } from "../lib/i18n";
-import { pageFullscreen, SHORTCUT_MODES, type ShortcutStatus } from "../lib/keyboard-lock";
+import { pageFullscreen, SHORTCUT_MODES, type ShortcutMode, type ShortcutStatus } from "../lib/keyboard-lock";
 import { OS } from "../lib/platform";
 import type { RemoteSession } from "../lib/session";
 import { IconCheck, IconKeyboard, IconWarn } from "./Icons";
 
 // 只有 Windows 桌面版的 WebView2 能在保持原窗口大小的同时进入网页全屏并锁定键盘。
 const WINDOWED = api.kind === "desktop" && OS === "win";
+// Windows 桌面版另有原生低级键盘钩子（见 keygrab.rs）：在网页锁三模式之外多一个“悬停即接管”。
+// 其它平台 / 网页版没有 KeyGrab 后端，不显示该项。
+const PICK_MODES: readonly ShortcutMode[] = api.keyGrab ? [...SHORTCUT_MODES, "hover"] : SHORTCUT_MODES;
 
 /** 只有能锁定键盘的画面才提供接管模式选择；菜单里靠它决定要不要画分隔线 */
 export function canPickShortcutModes(s: { hostPlatform: string | null }): boolean {
@@ -21,7 +24,7 @@ export function ShortcutPicker({ s }: { s: RemoteSession }) {
     <>
       <fieldset className="shortcut-modes" aria-describedby="shortcut-hint">
         <legend className="dd-title">{t("shortcuts.title")}</legend>
-        {SHORTCUT_MODES.map((mode) => (
+        {PICK_MODES.map((mode) => (
           <label key={mode} className="dd-item toggle">
             {t(`shortcuts.${mode}`)}
             <input type="radio" className="visually-hidden" name="shortcuts" value={mode} checked={s.shortcutMode === mode}

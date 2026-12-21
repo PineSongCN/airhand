@@ -7,6 +7,9 @@
 mod evdev;
 #[cfg(windows)]
 mod keymap;
+// keygrab.rs 的低级键盘钩子把扫描码反查成 W3C code（见 keymap::code）
+#[cfg(windows)]
+pub(crate) use keymap::code as code_for;
 #[cfg(target_os = "macos")]
 mod mackeys;
 #[cfg(target_os = "macos")]
