@@ -72,4 +72,6 @@ macOS 不过则 Publish 被 skip，**至今没有任何 Release 发布**，更�
    `v0.5.4-rc.<N>` Pre-release（两个安装包 + SHA256SUMS.txt）；
 4. 然后做更新检测验证：客户端 `config.toml` 写 `update_channel = "prerelease"`、重启，
    启动 1 分钟后（或托盘手动检查）应提示新版本；
-5. 可选决策：是否把 Publish 的 `needs` 放宽（macOS 失败也先发 Windows 产物），避免单平台再卡发布。
+5. ~~可选决策：是否把 Publish 的 `needs` 放宽（macOS 失败也先发 Windows 产物）~~ 已做（2026-12-21）：
+   macos job 加 `continue-on-error: true`，Publish `needs: [prepare, windows]`，Release notes 按实际产物
+   生成表格。现在 macOS 失败只影响 run 里的 job 状态，Windows Pre-release 照常发布。

@@ -159,6 +159,10 @@ jobs:
     needs: prepare
     runs-on: xcode-27
     timeout-minutes: 90
+    # macOS 未修好前（E0004 Request::Unlock 缺 cfg(not(windows)) 分支，
+    # 见 docs/macos-build-fail-investigation.zh-CN.md）失败不阻塞发布：
+    # Publish 只发 Windows 产物；macOS 修好后自动恢复双平台发布
+    continue-on-error: true
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -212,7 +216,7 @@ jobs:
 
   release:
     name: Publish
-    needs: [prepare, windows, macos]
+    needs: [prepare, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -238,19 +242,25 @@ jobs:
           v="$VERSION"
           url="https://github.com/$GH_REPO/releases/download/$TAG"
           link() { echo "[$1]($url/$1)"; }
-          cat > notes.md <<EOF
-          开发版（v2 分支自动发布，提交 \`${GITHUB_SHA:0:7}\`）。基于 \`$BASE\`，版本号 \`$v\`。
-
-          | Platform | File |
-          |---|---|
-          | Windows 10 / 11 (x64) | $(link "Airhand_${v}_windows-x64-setup.exe") |
-          | macOS 13+ (Apple silicon) | $(link "Airhand_${v}_macos-arm64.dmg") |
-
-          - 自动更新：客户端设置 → 更新 → 通道切到**预发布**才能收到开发版提示（默认 stable 通道只认正式版）
-          - **macOS**: ad-hoc signed, not notarized. After dragging Airhand into Applications, run: \`xattr -dr com.apple.quarantine /Applications/Airhand.app\`
-          - Checksums: $(link SHA256SUMS.txt)
-
-          EOF
+          win="dist/Airhand_${v}_windows-x64-setup.exe"
+          mac="dist/Airhand_${v}_macos-arm64.dmg"
+          {
+            echo "开发版（v2 分支自动发布，提交 \`${GITHUB_SHA:0:7}\`）。基于 \`$BASE\`，版本号 \`$v\`。"
+            echo ""
+            echo "| Platform | File |"
+            echo "|---|---|"
+            if [ -f "$win" ]; then echo "| Windows 10 / 11 (x64) | $(link "Airhand_${v}_windows-x64-setup.exe") |"; fi
+            if [ -f "$mac" ]; then echo "| macOS 13+ (Apple silicon) | $(link "Airhand_${v}_macos-arm64.dmg") |"; fi
+            echo ""
+            echo "- 自动更新：客户端设置 → 更新 → 通道切到**预发布**才能收到开发版提示（默认 stable 通道只认正式版）"
+            if [ -f "$mac" ]; then
+              echo "- **macOS**: ad-hoc signed, not notarized. After dragging Airhand into Applications, run: \`xattr -dr com.apple.quarantine /Applications/Airhand.app\`"
+            else
+              echo "- 本轮 macOS 产物缺失（macOS job 失败，不阻塞发布），仅含 Windows 安装包"
+            fi
+            echo "- Checksums: $(link SHA256SUMS.txt)"
+            echo ""
+          } > notes.md
           cat notes.md
 
       # 先建草稿、传完文件再公开；tag 已存在（比如上次运行被取消后重跑）就覆盖
