@@ -27,6 +27,9 @@ macOS 上门控掉之后 match 缺 `Unlock` 分支，直接 E0004。Windows x64 
 要么 no-op（远程解锁锁屏本来就是 Windows 场景：LockApp/Winlogon），要么给控制端回一个"不支持"的
 响应；属于产品行为决策，别静默吞掉 unless 确认过。修完后 macOS job 才能过，Publish 才会跑。
 
+> **后续（2026-12-21）**：已按 no-op 方案合入（commit 62c763a：`#[cfg(not(windows))] Request::Unlock(_) => {}`，
+> 参照 mobile 端先例），待手动触发 dev-release 在 CI 验证 macOS job 通过。
+
 ## CI 历史与已排除/已修复的问题（按 run 顺序）
 
 | Run | 结果 | 原因与处置 |

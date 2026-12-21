@@ -160,9 +160,9 @@ jobs:
     needs: prepare
     runs-on: xcode-27
     timeout-minutes: 90
-    # macOS 未修好前（E0004 Request::Unlock 缺 cfg(not(windows)) 分支，
-    # 见 docs/macos-build-fail-investigation.zh-CN.md）失败不阻塞发布：
-    # Publish 只发 Windows 产物；macOS 修好后自动恢复双平台发布
+    # macOS 构建失败不阻塞发布（E0004：Request::Unlock 缺 cfg(not(windows)) 分支；
+    # 修复已合入 62c763a，排查见 dev/排查归档/macOS构建失败排查归档.md）：
+    # Publish 只发 Windows 产物；待 CI 验证 macOS 稳定后移除 continue-on-error 恢复双平台发布
     continue-on-error: true
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
