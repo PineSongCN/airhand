@@ -125,7 +125,7 @@ Windows 上用安装程序安装，可以为所有用户安装，也可以仅为
 发布的 Airhand 从 GitHub Releases（[sqlpxc/airhand](https://github.com/sqlpxc/airhand/releases)）检查新版本，找到了就提示，点一下下载安装。这些选项在主窗口的**设置 → 更新**里（Android、iOS 见 [Android](android.zh-CN.md#更新)、[iOS](ios.zh-CN.md#更新)）：
 
 - **更新通道**：**正式版**（默认）只更新到正式发布的版本；**预发布版**也更新到正在测试的版本（`-rc.N`，GitHub 上标成 Pre-release 的），新功能来得早，可能不稳定。只往新版本升级：从预发布版换回正式版不会降级，等比现在新的正式版出来再升级
-- **自动检查更新**（默认打开）：启动 1 分钟后检查一次，之后每 6 小时一次；也可以随时点**立即检查更新**。用的是 GitHub 的 API，不用登录（每个 IP 每小时 60 次）。连 GitHub 要代理的话设置环境变量 `HTTPS_PROXY`，Windows 上也认系统的代理设置
+- **自动检查更新**（默认打开）：启动 1 分钟后检查一次，之后每 6 小时一次；也可以随时点**立即检查更新**。用的是 GitHub 的 API，默认不用登录（每个 IP 每小时 60 次）；重复检查会带条件请求（ETag），没有新发布时 GitHub 返回 304（无响应体、省带宽——但注意 304 只在配了下面的 token 时才免这个配额，匿名的 304 照常计入）。配额还不够的话，可在 `config.toml` 的 `update_github_token` 填一个只读 GitHub token，改走认证配额（5000 次/小时，且条件请求的 304 也免配额，见[配置文件](#配置文件)）。连 GitHub 要代理的话设置环境变量 `HTTPS_PROXY`，Windows 上也认系统的代理设置
 - **找到新版本**：托盘菜单里出现“更新到 vX.Y.Z”，托盘图标的提示文字、主窗口的齿轮上也有提示。不会自己装：装新版本要停下 Airhand，正在进行的远程控制会断开（控制端随后自动重连）
 - **安装**：下载的安装包按 GitHub 记下的 SHA-256（没有时按发布里的 `SHA256SUMS.txt`）校验，对不上不装：
   - Windows：以被动模式运行安装包（只有进度条，不问问题），按原来的方式升级。为所有用户安装的那一份要管理员权限，会弹出用户账户控制的确认（远程控制时也能在画面上点）；装好后托盘自动重新打开
@@ -171,6 +171,7 @@ Airhand 的设置保存在 `config.toml` 里（里面有注释），Windows 自�
 | `pause_awdl` | macOS：远程控制时暂停隔空投送（见[被控端](#被控端默认)的“走 Wi-Fi 时画面周期性地卡顿”）：在菜单栏或设置 → 本机里切换**远程控制时暂停隔空投送**时写入。没有这一项就是 `false`（不暂停）。手动改成 `true` 不会安装组件，要在 Airhand 里打开 |
 | `update_channel` | [自动更新](#自动更新)的通道：`"stable"`（正式版）或 `"prerelease"`（预发布版），在设置 → 更新里切换时写入。没有这一项就是正式版 |
 | `check_updates` | 自动检查更新，在设置 → 更新里切换时写入。没有这一项就是 `true` |
+| `update_github_token` | [自动更新](#自动更新)专用的 GitHub token（可选，只手动编辑）：填一个只读 fine-grained PAT，检查更新就走认证配额（5000 次/小时）而不是匿名的每 IP 限制（60 次/小时）。明文存在本文件里，改完要重新启动 Airhand 才生效。没有这一项或用匿名检查 |
 | `wayland_mode` | Linux 被控端：`"portal"`（默认，每次询问）、`"remember"`（记住门户授权）或 `"wlr"`（原生共享所有屏幕）。写在第一个表之前；手动修改后需重启。门户凭证保存在对应的 `[[paired]]` 条目中，不要分享配置文件 |
 | `hw_encoder` | Linux：硬件编码后端偏好（`"auto"`、`"vaapi"`、`"nvenc"` 或 `"software"`）。没有这一项时默认 `"auto"`（优先使用正在驱动显示器的显卡）。也可用环境变量 `AIRHAND_HW_ENCODER` 覆盖，修改配置文件后需重启 Airhand |
 | `vaapi_device` | Linux：指定 VA-API 的 DRM 渲染节点路径（如 `"/dev/dri/renderD128"`）。没有这一项时自动选择正在驱动显示器的非 NVIDIA 渲染节点。也可用环境变量 `AIRHAND_VAAPI_DEVICE` 覆盖，修改配置文件后需重启 Airhand |

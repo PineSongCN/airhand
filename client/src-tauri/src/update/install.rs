@@ -99,8 +99,9 @@ impl Target {
 
 // ───────────────────────────── 网络 ─────────────────────────────
 
-/// 连 GitHub 用的 HTTP 客户端。证书按系统的信任列表校验；代理：环境变量（`HTTPS_PROXY` 等），Windows 上还有系统的代理设置
-pub(super) fn agent() -> ureq::Agent {
+/// 连 GitHub 用的 HTTP 客户端配置。证书按系统的信任列表校验；代理：环境变量（`HTTPS_PROXY` 等），
+/// Windows 上还有系统的代理设置。`http_status_as_error` 决定非 2xx 是当 `Err` 还是当普通响应返回
+fn build_agent(http_status_as_error: bool) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig};
     ureq::Agent::config_builder()
         .https_only(true)
@@ -118,8 +119,20 @@ pub(super) fn agent() -> ureq::Agent {
                 .root_certs(RootCerts::PlatformVerifier)
                 .build(),
         )
+        .http_status_as_error(http_status_as_error)
         .build()
         .new_agent()
+}
+
+/// 下载用的客户端：非 2xx 当 `Err(StatusCode)` 返回（错误路径靠这个）
+pub(super) fn agent() -> ureq::Agent {
+    build_agent(true)
+}
+
+/// 检查更新专用的客户端：和 [`agent`] 一样，但非 2xx 当普通响应返回（带响应头），
+/// 因为要读 `ETag`（条件请求缓存）和 `X-RateLimit-Reset`（限流提示）；304/403/429 都按正常响应处理
+fn releases_agent() -> ureq::Agent {
+    build_agent(false)
 }
 
 /// 给日志和界面看的错误（英文）
@@ -134,38 +147,179 @@ fn describe(e: ureq::Error) -> String {
     }
 }
 
-/// 这个通道上的发布：正式版问 GitHub 标成"最新"的那一个（发布流程把每个正式版标成最新），预发布版要最近的 30 个
+/// 缓存文件名（在 [`download_root`] 里）：不以 [`DIR_PREFIX`] 开头，[`sweep`] 不会把它当残留下载目录删掉
+const RELEASES_CACHE_FILE: &str = "airhand-releases-cache.json";
+
+/// 这个通道上的发布：正式版问 GitHub 标成"最新"的那一个（发布流程把每个正式版标成最新），预发布版要最近的 30 个。
+///
+/// 两件事减轻 GitHub 匿名配额（每 IP 每小时 60 次，和本机其它匿名调用共享）的压力：
+/// * **条件请求（ETag）**：按通道缓存上次的响应体 + ETag，下次检查带上 `If-None-Match`；没有新发布时
+///   GitHub 返回 304（无响应体、省带宽）。注意：按官方文档，只有**带 token 认证**的请求返回 304 才不计入主配额，
+///   匿名的 304 照常计入（已实测），所以缓存的省配额收益只在配了 token 时才有。缓存存盘（见 [`ReleaseCache`]），读不到当冷启动。
+/// * **token**：[`crate::config::settings`] 的 `update_github_token` 填了就走认证配额（5000 次/小时），且 304 不计配额。
+///   由调用方传进来，本函数不直接读配置（也不记日志）。
 pub(super) fn releases(
-    agent: &ureq::Agent,
     repo: &str,
     channel: Channel,
+    token: Option<&str>,
 ) -> Result<Vec<GhRelease>, String> {
     let url = match channel {
         Channel::Stable => format!("https://api.github.com/repos/{repo}/releases/latest"),
         Channel::Prerelease => format!("https://api.github.com/repos/{repo}/releases?per_page=30"),
     };
-    let resp = agent
+
+    let mut cache = ReleaseCache::load();
+    let etag = cache.get(channel).map(|e| e.etag.clone());
+
+    let mut req = releases_agent()
         .get(&url)
         .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .call();
-    let mut resp = match resp {
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    let tok = token.map(str::trim).filter(|t| !t.is_empty());
+    let tokenized = tok.is_some();
+    if let Some(t) = tok {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    if let Some(e) = etag.as_deref() {
+        req = req.header("If-None-Match", e);
+    }
+
+    // 状态当错误已关：只有传输层错误（DNS/TLS/超时）才进 Err，HTTP 状态码都在下面按响应处理
+    let mut resp = match req.call() {
         Ok(r) => r,
-        // 还没有正式版
-        Err(ureq::Error::StatusCode(404)) if channel == Channel::Stable => return Ok(Vec::new()),
         Err(e) => return Err(describe(e)),
     };
-    let text = resp
-        .body_mut()
-        .with_config()
-        .limit(8 << 20)
-        .read_to_string()
-        .map_err(describe)?;
+
+    match resp.status().as_u16() {
+        // 没变：用缓存的响应体（省带宽；304 仅带 token 时免配额，匿名 304 照常计入）
+        304 => match cache.get(channel) {
+            Some(e) => parse_releases(&e.body, channel),
+            // 不该发生（只有带缓存时才发 If-None-Match）：防御性兜底，提示重试
+            None => Err("GitHub returned 304 but there is no cached copy".to_string()),
+        },
+        // 成功：读新的响应体，有 ETag 就存起来，再解析
+        200 => {
+            let new_etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|h| h.to_str().ok())
+                .map(str::to_string);
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(8 << 20)
+                .read_to_string()
+                .map_err(|e| e.to_string())?;
+            if let Some(e) = new_etag {
+                cache.set(channel, e, body.clone());
+                cache.save();
+            }
+            parse_releases(&body, channel)
+        }
+        // 还没有正式版
+        404 if channel == Channel::Stable => Ok(Vec::new()),
+        // 被限流：读响应头给出具体的重置时间提示
+        403 | 429 => Err(rate_limit_detail(
+            resp.status().as_u16(),
+            resp.headers().get("x-ratelimit-reset").and_then(|h| h.to_str().ok()),
+            resp.headers().get("retry-after").and_then(|h| h.to_str().ok()),
+            tokenized,
+        )),
+        c => Err(format!("GitHub answered HTTP {c}")),
+    }
+}
+
+/// 解析 GitHub 的发布 JSON：正式版是单个对象，预发布版是数组
+fn parse_releases(text: &str, channel: Channel) -> Result<Vec<GhRelease>, String> {
     let parsed = match channel {
-        Channel::Stable => serde_json::from_str::<GhRelease>(&text).map(|r| vec![r]),
-        Channel::Prerelease => serde_json::from_str::<Vec<GhRelease>>(&text),
+        Channel::Stable => serde_json::from_str::<GhRelease>(text).map(|r| vec![r]),
+        Channel::Prerelease => serde_json::from_str::<Vec<GhRelease>>(text),
     };
     parsed.map_err(|e| format!("unexpected answer from GitHub: {e}"))
+}
+
+/// 被限流（403/429）时的提示：优先用 `X-RateLimit-Reset`（Unix 秒）算出还要等多久，
+/// 其次 `Retry-After`（秒），都没有就给通用提示。措辞按是否认证区分：匿名是每 IP 60 次/小时；
+/// 带 token 是 5000 次/小时（403 多为次级限流），故认证请求不写"anonymous 60/hour"以免误导
+fn rate_limit_detail(
+    status: u16,
+    reset: Option<&str>,
+    retry_after: Option<&str>,
+    tokenized: bool,
+) -> String {
+    let quota = if tokenized {
+        "your authenticated request quota"
+    } else {
+        "the anonymous per-IP quota (60/hour)"
+    };
+    if let Some(reset) = reset.and_then(|s| s.trim().parse::<i64>().ok()) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mins = ((reset - now).max(0) / 60).max(1);
+        return format!(
+            "GitHub refused the request (HTTP {status}, rate limited): {quota} resets in about {mins} min, try again later"
+        );
+    }
+    if let Some(ra) = retry_after.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!(
+            "GitHub refused the request (HTTP {status}, rate limited): {quota}, retry after {ra} s, try again later"
+        );
+    }
+    format!("GitHub refused the request (HTTP {status}, rate limited), try again later")
+}
+
+/// 每个通道上次的 GitHub 发布响应（响应体 + ETag），用来做条件请求（`If-None-Match` → 304 省带宽；
+/// 304 仅带 token 时免配额，匿名 304 照常计入）。存盘在 [`download_root`]；只在更新线程里读写（单线程），读/写失败都当没有缓存（冷启动），不影响功能
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct ReleaseCache {
+    #[serde(default)]
+    stable: Option<CachedReleases>,
+    #[serde(default)]
+    prerelease: Option<CachedReleases>,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+struct CachedReleases {
+    etag: String,
+    body: String,
+}
+
+impl ReleaseCache {
+    fn path() -> PathBuf {
+        download_root().join(RELEASES_CACHE_FILE)
+    }
+
+    /// 从磁盘读；不存在、损坏、格式不对都当冷启动（空缓存）
+    fn load() -> Self {
+        std::fs::read(Self::path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// 尽力写盘；失败不报（缓存只是优化，写不成就下次冷启动）
+    fn save(&self) {
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = std::fs::write(Self::path(), bytes);
+        }
+    }
+
+    fn get(&self, channel: Channel) -> Option<&CachedReleases> {
+        match channel {
+            Channel::Stable => self.stable.as_ref(),
+            Channel::Prerelease => self.prerelease.as_ref(),
+        }
+    }
+
+    fn set(&mut self, channel: Channel, etag: String, body: String) {
+        let entry = CachedReleases { etag, body };
+        match channel {
+            Channel::Stable => self.stable = Some(entry),
+            Channel::Prerelease => self.prerelease = Some(entry),
+        }
+    }
 }
 
 /// 下载目录在哪里：临时目录；Linux 上是只有本用户能进的 `XDG_RUNTIME_DIR`（`/tmp` 里别的用户可能抢先建同名的东西）

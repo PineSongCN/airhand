@@ -13,7 +13,7 @@
 //!   （固定不变，见 `airhand_proto::signal` 的"固定控制码"）、控制台的"我的设备"（见 [`crate::devices`]），
 //!   Windows 上还有开机自动启动（macOS 上是登录时自动启动的记录，见 [`autostart_default_pending`]），
 //!   托盘菜单、控制台里选的界面语言（`language`，见 [`crate::i18n`]），托盘菜单里切换的结束远程后锁屏（`lock_on_end`）、允许远程终端（`remote_terminal`）、允许文件传输（`file_transfer`）、不自动睡眠（`prevent_sleep`，macOS）、远程控制时暂停隔空投送（`pause_awdl`，macOS），
-//!   托盘菜单、控制台里选的更新通道和要不要自动检查更新（`update_channel`、`check_updates`，见 [`crate::update`]）。主窗口大小、主页背景和防窥图片另存。配置文件位置（见 [`path`]）：
+//!   托盘菜单、控制台里选的更新通道和要不要自动检查更新（`update_channel`、`check_updates`，见 [`crate::update`]），以及只手动编辑的检查更新专用 GitHub token（`update_github_token`，可选）。主窗口大小、主页背景和防窥图片另存。配置文件位置（见 [`path`]）：
 //!   * Windows：程序所在目录（安装目录）。为所有用户安装时文件由系统服务里的被控端维护（见 [`crate::winsvc`]），
 //!     托盘进程没有写权限，控制台保存设备时经命名管道交给它写；仅为当前用户安装时（见 `crate::winsvc::user`）
 //!     安装目录在用户自己的目录里，由托盘进程维护；
@@ -289,6 +289,10 @@ pub struct Settings {
     pub update_channel: crate::update::Channel,
     /// 自动检查更新（`check_updates`）。同上
     pub check_updates: bool,
+    /// 检查更新专用的 GitHub token（`update_github_token`，可选，只手动编辑，模板里没有）：填了之后
+    /// 检查更新走认证配额（5000 次/小时）而不是匿名的每 IP 限制（60 次/小时）。建议用只读 fine-grained PAT；
+    /// 明文存在 config.toml 里，改完要重新启动 Airhand 才生效。空着就用匿名检查
+    pub update_github_token: String,
     #[cfg(target_os = "linux")]
     pub wayland_mode: wayland::Mode,
     /// Linux 硬件编码后端偏好（`hw_encoder`，模板里没有它：默认 `"auto"`）
@@ -330,6 +334,7 @@ impl Default for Settings {
             pause_awdl: false,
             update_channel: crate::update::Channel::Stable,
             check_updates: true,
+            update_github_token: String::new(),
             #[cfg(target_os = "linux")]
             wayland_mode: wayland::Mode::default(),
             #[cfg(target_os = "linux")]
@@ -505,6 +510,9 @@ fn parse(text: &str) -> Result<Settings> {
     }
     if let Some(v) = doc.get("check_updates").and_then(|v| v.as_bool()) {
         s.check_updates = v;
+    }
+    if let Some(v) = doc.get("update_github_token").and_then(|v| v.as_str()) {
+        s.update_github_token = v.trim().to_string();
     }
     if let Some(v) = doc.get("language").and_then(|v| v.as_str()) {
         s.language = Lang::from_code(v);
@@ -1095,6 +1103,19 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     }
     if let Some(on) = old.get("check_updates").and_then(Item::as_bool) {
         put_check_updates(&mut doc, on);
+    }
+    if let Some(t) = old
+        .get("update_github_token")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        put_setting(
+            &mut doc,
+            "update_github_token",
+            toml_edit::value(t),
+            update_github_token_note,
+        );
     }
     #[cfg(target_os = "linux")]
     {
@@ -1734,6 +1755,14 @@ fn check_updates_note() -> String {
     tr!(
         "# 自动检查更新（启动后和每 6 小时问一次 GitHub）。发现新版本只提示，点了\"更新\"才下载安装。在主窗口的设置 → 更新里切换时记下\n",
         "# Check for updates automatically (asks GitHub after starting and every 6 hours). A new version is only announced; it's downloaded and installed when you click \"Update\". Saved when you switch it in the main window's Settings → Updates\n"
+    )
+}
+
+/// `update_github_token` 前面的说明
+fn update_github_token_note() -> String {
+    tr!(
+        "# 检查更新专用的 GitHub token（可选，只手动编辑）：填一个只读的 fine-grained PAT，检查更新就走认证配额（5000 次/小时）而不是匿名的每 IP 限制（60 次/小时）。明文存在本文件里，改完要重新启动 Airhand 才生效；留空就用匿名检查\n",
+        "# GitHub token for update checks only (optional, edit manually): put a read-only fine-grained PAT here and update checks use the authenticated quota (5000/hour) instead of the anonymous per-IP limit (60/hour). Stored in plaintext in this file; takes effect after restarting Airhand. Leave empty for anonymous checks\n"
     )
 }
 
@@ -2725,6 +2754,29 @@ mod tests {
 
         let odd = parse(&format!("update_channel = \"beta\"\n{tpl}")).unwrap();
         assert_eq!(odd.update_channel, Channel::Stable);
+    }
+
+    /// 检查更新专用的 GitHub token（模板里没有，只手动编辑）：默认空；读进来会去掉首尾空白；
+    /// 重新生成文件时保留（改别的设置不会把它抹掉）；空的不写回
+    #[test]
+    fn update_github_token_is_preserved() {
+        let tpl = template();
+        assert!(!tpl.contains("update_github_token"));
+        assert_eq!(parse(&tpl).unwrap().update_github_token, "");
+
+        // 读进来去掉首尾空白
+        let s = parse(&format!("update_github_token = \"  ghp_example  \"\n{tpl}")).unwrap();
+        assert_eq!(s.update_github_token, "ghp_example");
+
+        // 重新生成时保留非空的 token
+        let with_token = format!("update_github_token = \"ghp_example\"\n{tpl}");
+        let kept = parse(&regenerate(Some(&with_token)).unwrap().to_string()).unwrap();
+        assert_eq!(kept.update_github_token, "ghp_example");
+
+        // 空的 token 不写回（避免往文件里塞一行没用的空值）
+        let empty = format!("update_github_token = \"\"\n{tpl}");
+        let regen = regenerate(Some(&empty)).unwrap().to_string();
+        assert!(!regen.contains("update_github_token"));
     }
 
     fn device(code: &str) -> crate::devices::Device {

@@ -434,12 +434,16 @@ pub fn start(
 ) -> Option<Updater> {
     let repo = REPO?;
     let (tx, rx) = mpsc::channel();
+    // 检查更新专用的 token 启动时从 config.toml 读一次（只手动编辑、改完要重启才生效）；空着就匿名检查
+    let tok = crate::config::settings().update_github_token.trim().to_string();
+    let token = (!tok.is_empty()).then_some(tok);
     let worker = Worker {
         hub: hub.clone(),
         repo,
         target,
         restart: Box::new(restart),
         agent: install::agent(),
+        token,
         declined: None,
     };
     let spawned = std::thread::Builder::new()
@@ -458,6 +462,9 @@ struct Worker {
     target: Target,
     restart: Box<dyn Fn() + Send>,
     agent: ureq::Agent,
+    /// 检查更新专用的 GitHub token（启动时从 config.toml 的 `update_github_token` 读，空则 `None`）。
+    /// 让 [`check`] 用认证配额查发布；只在这里用，不记日志、不进界面的 UpdateState
+    token: Option<String>,
     /// 上次用户没有授权安装的文件。只留在更新线程里，不放进界面的 UpdateState。
     declined: Option<install::Download>,
 }
@@ -530,7 +537,7 @@ impl Worker {
         let channel = self.hub.borrow().update.channel;
         self.set(UpdateState::Checking);
         let current = Version::parse(crate::config::VERSION).expect("CARGO_PKG_VERSION is semver");
-        match install::releases(&self.agent, self.repo, channel) {
+        match install::releases(self.repo, channel, self.token.as_deref()) {
             Ok(list) => {
                 let found = pick(list, channel, &current, self.repo, ASSET_SUFFIX);
                 match &found {
@@ -873,6 +880,7 @@ mod tests {
             target: Target::Decline,
             restart: Box::new(|| unreachable!()),
             agent,
+            token: None,
             declined: None,
         };
         let attempt = |w: &mut Worker, expected_requests| {
@@ -923,7 +931,7 @@ mod tests {
         let agent = install::agent();
         let old = Version::parse("0.3.0").unwrap();
         for channel in [Channel::Stable, Channel::Prerelease] {
-            let list = install::releases(&agent, REPO, channel).unwrap();
+            let list = install::releases(REPO, channel, None).unwrap();
             assert!(!list.is_empty(), "{channel:?}");
             let r = pick(list, channel, &old, REPO, ASSET_SUFFIX).unwrap();
             println!(
@@ -937,7 +945,7 @@ mod tests {
                 !Version::parse(&r.version).unwrap().pre.is_empty()
             );
         }
-        let list = install::releases(&agent, REPO, Channel::Prerelease).unwrap();
+        let list = install::releases(REPO, Channel::Prerelease, None).unwrap();
         let r = pick(list, Channel::Prerelease, &old, REPO, ASSET_SUFFIX).unwrap();
         let mut last = 0;
         let file = install::download(&agent, &r.asset, |got, total| {
