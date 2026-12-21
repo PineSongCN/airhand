@@ -386,8 +386,15 @@ impl Plan {
             // 补屏要两边都说没屏才补：CCD 在热插拔 / 投影切换 / 驱动重置的瞬时窗口可能
             // 报 0 条路径（[`super::topology::query`] 把它当"空桌面"的正面事实），会话侧
             // DXGI 还看得见显示器时不能据此启用虚拟显示器。Capture::Empty 本身就是
-            // "连续多次成功枚举都为空"，没有拓扑的降级路径（[`Plan::without_topology`]）也是这个口径
-            if wants.sessions && !physical && wants.capture == Capture::Empty {
+            // "连续多次成功枚举都为空"，没有拓扑的降级路径（[`Plan::without_topology`]）也是这个口径。
+            // 例外：CCD 说一块本机显示器都没接着（合盖无屏）时，DXGI 里剩下的只可能是虚拟输出
+            // （例如第三方 IddCx 虚拟屏）或拔掉显示器的残留路径——都不是能用的本机屏，
+            // 照样补，否则合盖机器永远补不上屏
+            let nothing_connected = f.physical_connected.is_empty();
+            if wants.sessions
+                && !physical
+                && (wants.capture == Capture::Empty || nothing_connected)
+            {
                 // 恢复过程中刚接上本机屏时，DXGI 的空列表可能比这次 CCD 查询旧。先等它追上。
                 if f.physical_active
                     && self
@@ -1070,15 +1077,36 @@ mod tests {
     }
 
     /// 启用着却一块都没认出来：先给 Windows 挂载的时间，超过 FILL_WAIT 还没有就停启一次对账；
-    /// 认出来了就转 Activate 接上桌面。没有 Capture::Empty 证据时不补屏（CCD 瞬时 0 不能触发启用）
+    /// 认出来了就转 Activate 接上桌面。没有 Capture::Empty 证据时，只要 CCD 还接着本机显示器
+    /// 就不补屏（一块都没接着是合盖无屏的例外，照样补，见下）
     #[test]
     fn unseen_device_waits_then_reconfigures() {
         let t0 = Instant::now();
-        // 没有 Empty 证据（capture=Other）、本机无屏：不启用不补屏，等证据
+        // 没有 Empty 证据（capture=Other）但一块本机显示器都没接着（合盖无屏）：
+        // DXGI 里剩下的只可能是虚拟输出或残留路径，照样补屏
         let mut no_evidence = Plan::default();
         assert_eq!(
             no_evidence.step(SESSION, &facts(false, false, false), t0),
+            Step::Enable
+        );
+        // 接着本机显示器、又没有 Empty 证据：不补屏，等证据
+        assert_eq!(
+            no_evidence.step(SESSION, &facts(false, false, true), t0),
             Step::Idle
+        );
+        // 真机合盖形态：CCD 一块都没接着、残留路径还占着桌面（stale）：
+        // 先等 STALE_SETTLE 防插拔一闪而过，稳定了照样补
+        let stale_headless = Facts {
+            physical_stale: true,
+            ..facts(false, false, false)
+        };
+        assert_eq!(
+            no_evidence.step(SESSION, &stale_headless, t0),
+            Step::Idle
+        );
+        assert_eq!(
+            no_evidence.step(SESSION, &stale_headless, t0 + STALE_SETTLE),
+            Step::Enable
         );
         // 手动加屏 + 本机有屏 + 启用着但没认出来：先等
         let manual = Wants {
