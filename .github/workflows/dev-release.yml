@@ -186,6 +186,10 @@ jobs:
       - name: Build
         working-directory: client
         run: |
+          # 仓库配置里的 signingIdentity 是本地自签名证书名（让 TCC 授权跨重编译持久）；
+          # CI runner 上没有这张证书，codesign 必失败。CI 统一 ad-hoc（"-"）签名，
+          # 与发布说明里 "ad-hoc signed, not notarized" 一致。只改 runner 上的临时 checkout。
+          node -e 'const fs=require("fs");const f="src-tauri/tauri.macos.conf.json";const c=JSON.parse(fs.readFileSync(f,"utf8"));c.bundle.macOS.signingIdentity="-";fs.writeFileSync(f,JSON.stringify(c,null,2)+"\n");'
           npm ci --no-audit --no-fund
           npx tauri build --target aarch64-apple-darwin
 
