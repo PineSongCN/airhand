@@ -28,12 +28,25 @@ done
 URL="https://github.com/$REPO/actions/workflows/$WF"
 
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  # gh 在本仓库目录会把默认仓库猜成 upstream（sqlpxc/airhand），所有 gh 命令必须显式 -R
+  prev_id="$(gh run list -R "$REPO" --workflow "$WF" --branch "$REF" --limit 1 --json databaseId --jq '.[0].databaseId // 0')"
   gh api "repos/$REPO/actions/workflows/$WF/dispatches" -X POST -f "ref=$REF" > /dev/null
   echo "已触发：$REF 的 $WF（gh 认证）"
   echo "查看：$URL"
   if [ "$WATCH" -eq 1 ]; then
-    run_id="$(gh run list --workflow "$WF" --branch "$REF" --limit 1 --json databaseId --jq '.[0].databaseId')"
-    gh run watch "$run_id" --exit-status || echo "::run 未全部成功:: $URL"
+    # dispatch 是异步的：轮询等新 run 出现（databaseId 大于触发前的），否则可能误盯上一条 run
+    run_id=""
+    for _ in $(seq 1 10); do
+      sleep 3
+      run_id="$(gh run list -R "$REPO" --workflow "$WF" --branch "$REF" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+      [ -n "$run_id" ] && [ "$run_id" -gt "$prev_id" ] && break
+      run_id=""
+    done
+    if [ -z "$run_id" ]; then
+      echo "::30 秒内未出现新 run（触发前最新 databaseId=$prev_id）:: $URL" >&2
+      exit 1
+    fi
+    gh run watch "$run_id" -R "$REPO" --exit-status || echo "::run 未全部成功:: $URL"
     echo "结果页：$URL"
   fi
   exit 0
