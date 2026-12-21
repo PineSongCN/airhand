@@ -36,10 +36,20 @@ macOS 上门控掉之后 match 缺 `Unlock` 分支，直接 E0004。Windows x64 
 | 50715193256 | macOS Build 失败 | 版本号方案隐患一并修复：semver 下 `0.5.3-rc.N < 0.5.3`，客户端 `pick()` 用 `v <= current` 跳过，开发版永远检测不到 → base 改为 max(最近 tag, 源码版本) 且源码不领先时 patch +1（0.5.3 → `0.5.4-rc.N`，commit 11c68df）。macOS 失败原因当时误判为签名 |
 | 50716683782 | macOS Build 失败 | 已加 ad-hoc 签名覆盖（commit 2de96e9）仍失败 → 签名假设排除（覆盖保留：发布说明本就承诺 ad-hoc signed） |
 | 50722079658 | macOS Build 失败 | Build step 用 `tee` + 失败时 `::error::` 回传日志尾部（commit 7c1aebb）拿到真错误：上面的 E0004 |
-| 50729522200 | 进行中 | 解耦后首次运行（commit 2114701）：macos job `continue-on-error`、Publish `needs: [prepare, windows]`、Release notes 按实际产物生成。预期发 Windows-only `v0.5.4-rc.N` Pre-release；macOS 仍卡 E0004 |
+| 50729522200 | Publish 失败 | 解耦后首次运行（commit 2114701）：Prepare/Windows 成功、macos 仍卡 E0004（未阻塞），**Publish job 7 秒失败，没有发出 Release**。根因：`gh release create --target "$GITHUB_SHA"` 触发 GitHub API 的 workflow scope 强制检查（2023-11 起）——target 提交与默认分支 HEAD（fork 的 main，和 v2 差异含大量 workflow 文件改动）比较后要求 `workflows:write`，默认 GITHUB_TOKEN 拿不到（`workflows` 不能写进 permissions key，写了报 Invalid workflow file），403 "Resource not accessible by integration"，`contents:write`/`write-all` 均无效（cli/cli#9514 同款；issue 里验证去掉 `--target` 即可）。修复见下一行 commit |
+| 50731758225 | 成功 | 修复后首次运行（commit 2266638）：**`v0.5.4-rc.9` Pre-release 发布成功**（Windows 安装包 + SHA256SUMS.txt；macOS 按预期缺失，Release notes 已注明）。tag 重指验证通过（v0.5.4-rc.9 → 2266638）。修复内容：Publish 去掉 `--target`、每条 gh 命令加 `::error::` 注解（无日志权限时也能定位失败命令）、发布后用 API 把 tag 重指到构建提交（best-effort，失败仅 warning）；顺带修了 Cleanup 的 jq 转义 bug（原 `test()` 正则经 bash 展开出 `\.` 进 jq 字符串字面量属非法转义 → jq 解析失败，进程替换静默给空列表，清理从未生效；改为 `startswith("v<base>-rc.")` 前缀匹配 + 按 createdAt 排序） |
 
-Windows x64 job 自 50715193256 起稳定成功。Publish job `needs: [prepare, windows, macos]`，
-macOS 不过则 Publish 被 skip，**至今没有任何 Release 发布**，更新检测测试仍未开始。
+Windows x64 job 自 50715193256 起稳定成功。Publish job 自 2114701 起 `needs: [prepare, windows]`
+（macos `continue-on-error`），首个成功发布为 `v0.5.4-rc.9`（run 50731758225）。更新检测测试进行中。
+
+### 发布相关的两个硬性教训（别再踩）
+
+1. **fork 上 `gh release create` 永远别带 `--target <非默认分支提交>`**：默认分支（main）与目标提交
+   的 workflow 文件差异会触发 API 的 workflows:write 强制检查，GITHUB_TOKEN 无法满足 → 403。
+   不传 `--target` 时 tag 落在默认分支 HEAD，需要 tag 指向构建提交就用 API 重指（见 dev-release.yml Publish 步骤）。
+2. **jq 程序里的正则别从 bash 拼转义**：`${BASE//./\\.}` 这类展开会把 `\.` 塞进 jq 字符串字面量（非法转义）。
+   前缀匹配一律用 `startswith()`；jq 报错在 `mapfile < <(...)` 进程替换里不会失败步骤，只会静默拿到空列表——
+   "步骤绿了但功能没生效"比红更隐蔽。
 
 ## 远程排错手段（日志拿不到时的经验）
 
