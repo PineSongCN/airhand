@@ -264,21 +264,42 @@ jobs:
           cat notes.md
 
       # 先建草稿、传完文件再公开；tag 已存在（比如上次运行被取消后重跑）就覆盖
+      # ⚠️ gh release create 不能带 --target "$GITHUB_SHA"：GitHub API 在建 release 时做
+      # workflow scope 强制检查（2023-11 起），target 提交与默认分支 HEAD（这里是 main，
+      # 和 v2 差异巨大）之间只要包含 workflow 文件改动，就要求 workflows:write 权限——
+      # 默认 GITHUB_TOKEN 拿不到它（workflows 不能写进 permissions key，写了直接
+      # "Invalid workflow file"），结果 HTTP 403 "Resource not accessible by integration"，
+      # contents:write / write-all 都无效。见 cli/cli#9514；run 50729522200（rc.8）就死在这。
+      # 不传 --target 时 tag 落在默认分支 HEAD 上，发布后用 API 把 tag 重指到本次构建
+      # 提交（尽力而为：失败只打 warning，不影响已发布的 Release）。
       - name: Publish
         run: |
           if ! gh release view "$TAG" > /dev/null 2>&1; then
-            gh release create "$TAG" --draft --target "$GITHUB_SHA" --prerelease \
-              --title "Airhand $TAG (dev)" --notes-file notes.md
+            gh release create "$TAG" --draft --prerelease \
+              --title "Airhand $TAG (dev)" --notes-file notes.md \
+              || { echo "::error::RELEASE_CREATE_FAILED (gh release create exit=$?)"; exit 1; }
           fi
-          gh release upload "$TAG" dist/* --clobber
-          gh release edit "$TAG" --draft=false --prerelease=true
+          gh release upload "$TAG" dist/* --clobber \
+            || { echo "::error::RELEASE_UPLOAD_FAILED (gh release upload exit=$?)"; exit 1; }
+          gh release edit "$TAG" --draft=false --prerelease=true \
+            || { echo "::error::RELEASE_EDIT_FAILED (gh release edit exit=$?)"; exit 1; }
+          curl -sf -X PATCH "https://api.github.com/repos/$GH_REPO/git/refs/tags/$TAG" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -d "{\"sha\":\"$GITHUB_SHA\",\"force\":true}" > /dev/null \
+            || echo "::warning::TAG_REPOINT_FAILED（tag 仍指向默认分支 HEAD，仅影响页面显示，Release 本身已发布）"
 
       - name: Cleanup old dev releases
         run: |
           # 只保留最近 5 个 v<base>-rc.<N>（精确匹配这个模式，正式版和别的 tag 不碰）
           keep=5
+          # 用 startswith 前缀匹配而不是 test() 正则：jq 字符串字面量不允许 \. 转义，
+          # 原写法（bash 展开出 \. 进 jq 字符串）会让 jq 每次解析失败——进程替换里
+          # 静默拿到空列表，清理步骤从未生效过。前缀 "v0.5.4-rc." 以 - 分隔，
+          # 天然不会误匹配 "v0.5.40-rc."，无需正则。sort_by(createdAt)|reverse
+          # 保证"保留最近 5 个"不依赖 API 返回顺序。
           mapfile -t tags < <(gh release list --limit 200 --json tagName,createdAt \
-            --jq ".[] | select(.tagName | test(\"^v${BASE//./\\.}-rc\\\\.[0-9]+\$\")) | .tagName")
+            --jq "sort_by(.createdAt) | reverse | .[] | select(.tagName | startswith(\"v${BASE}-rc.\")) | .tagName")
           if [ "${#tags[@]}" -gt "$keep" ]; then
             for t in "${tags[@]:$keep}"; do
               echo "deleting old dev release $t"
