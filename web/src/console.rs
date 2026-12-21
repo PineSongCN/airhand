@@ -77,6 +77,7 @@ async fn run(socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
         video: None,
         // 浏览器指的路径会读到服务器上电脑的文件：不让按路径上传
         upload_paths: false,
+        local_decode: None,
     };
     match console::serve(socket, setup).await {
         Ok(()) => info!(%peer, "console closed"),

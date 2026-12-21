@@ -1,4 +1,7 @@
 target/
+client/src/lib/riv_web.wasm
+# Local Cargo overrides for developing the desktop client alongside other repositories.
+/client/.cargo/config.toml
 node_modules/
 client/dist/
 # 根目录一键打包脚本生成的安装包（build-host.bat）

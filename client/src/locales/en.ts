@@ -457,6 +457,7 @@ const en: Record<MsgKey, Msg> = {
   "codec.hint.h265": "30–40% less bandwidth at the same quality",
   "codec.hint.av1": "40–50% less bandwidth at the same quality",
   "codec.hint.av1High": "AV1 High software encoding keeps color detail in fine lines and small text. Uses more CPU and bandwidth",
+  "codec.hint.riv": "Favors lossless desktop updates. NVIDIA hardware on Windows x64 can encode moving regions or the entire screen in AV1, HEVC or H.264, depending on decoder support. Software encoding uses H.264",
 
   "grid.summary": (p) => `${p.n} ${plural(p.n, "device", "devices")} · Click a screen to take control`,
   "grid.add": "Add device",
