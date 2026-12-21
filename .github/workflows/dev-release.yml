@@ -1,4 +1,5 @@
-# v2 分支的开发版发布：v2 每次有新提交就编译 Windows x64 和 macOS arm64，发布成 GitHub Pre-release。
+# v2 分支的开发版发布：手动触发（Actions 页 "Run workflow"，或仓库根 ./trigger-dev-release.sh），
+# 编译 Windows x64 和 macOS arm64，发布成 GitHub Pre-release。推送 v2 不再自动触发（2026-12-21 起改手动）。
 # 正式发版（全平台、正式版）仍走 release.yml（tag 触发），两者互不影响。
 #
 # 版本号：取"最近一个 vX.Y.Z tag"与"源码版本（tauri.conf.json）"里较大的一个、patch 加 1，
@@ -23,9 +24,9 @@
 name: Dev release (v2)
 
 on:
-  push:
-    branches:
-      - v2
+  # 仅手动触发：入口是 Actions 页 "Run workflow" 和仓库根 ./trigger-dev-release.sh。
+  # （2026-12-21 从 push 自动触发改为手动；要恢复自动改回 push + branches: [v2]。）
+  workflow_dispatch:
 
 permissions:
   contents: write
