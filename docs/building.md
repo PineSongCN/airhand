@@ -10,15 +10,15 @@ The clients have the **relay server's address and certificate fingerprint** comp
 
 | System | Needs |
 |---|---|
-| All | A recent stable Rust (edition 2024), Node.js 22.18+, CMake (to build libopus) |
-| Windows | Windows 10/11. WebView2 usually ships with the OS; if it's missing the installer downloads and installs it |
+| All | A recent stable Rust (edition 2024), Node.js 22.18+, CMake (to build libopus and, on Windows and Linux, libaom) |
+| Windows | Windows 10/11. Building libaom requires Perl (included with Git for Windows). NASM is recommended for faster software encoding. WebView2 usually ships with the OS; if it's missing the installer downloads and installs it |
 | macOS | macOS 13 or later and the Xcode Command Line Tools with a macOS 14.2+ SDK for microphone forwarding (`xcode-select --install`); CMake can come from `brew install cmake` |
 | Linux | Tauri's dependencies, the PulseAudio, PipeWire, and GStreamer development files, and the GStreamer plugins used for hardware encoding and console decoding (see below) |
 
 Debian / Ubuntu:
 
 ```bash
-sudo apt install build-essential cmake pkg-config libssl-dev libwebkit2gtk-4.1-dev \
+sudo apt install build-essential cmake perl nasm pkg-config libssl-dev libwebkit2gtk-4.1-dev \
   libayatana-appindicator3-dev librsvg2-dev libxdo-dev libxkbcommon-dev libpulse-dev libpipewire-0.3-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
@@ -42,6 +42,23 @@ Set them at build time with the `AIRHAND_SERVER` and `AIRHAND_SERVER_FP` environ
 Which GitHub repository's Releases a client checks for [updates](usage.md#updates) is set at build time with the `AIRHAND_UPDATE_REPO` environment variable (`owner/repo`), the same for desktop, Android and iOS. The release workflow (`.github/workflows/release.yml`) sets it to the repository itself, so released clients update from [sqlpxc/airhand](https://github.com/sqlpxc/airhand/releases) (a fork's own releases when run in a fork).
 
 Without it the client doesn't check for updates and has no update options: released packages have the publisher's relay server compiled in, so a client you built for your own server would end up connected to someone else's server after updating from the official releases. To publish updates for your own builds, run the release workflow in your fork (push a tag); clients look for `Airhand_<version>_<platform>` files (see the top of release.yml). A malformed value fails desktop and Android builds (iOS treats it as unset). Android updates must always be signed with the same key, or the system refuses to install them.
+
+#### Enabling update proxies on desktop and Android
+
+Generate a **dedicated update signing key** once per publisher from the repository root. This writes the private key outside the repository without overwriting an existing file and prints only the public key:
+
+```sh
+node .github/scripts/sign-update.mjs keygen ../airhand-update-private.pem
+```
+
+In the GitHub repository under **Settings → Secrets and variables → Actions**, set:
+
+1. **Variable** `AIRHAND_UPDATE_PUBLIC_KEY` to the single line of Base64 SPKI printed by the command. Desktop and Android embed it at build time. Local builds can use the environment variable of the same name.
+2. **Secret** `AIRHAND_UPDATE_PRIVATE_KEY` to the complete PEM file contents, including the delimiters and line breaks. Only the publishing step needs it. Keep a secure offline backup; never commit it or pass it to client builds. This key is separate from the APK signing key and relay certificate.
+
+Before uploading, the workflow generates `Airhand-update.json` and signs the UTF-8 bytes of `payload` (repository, version, pre-release flag, installer names, sizes and SHA-256 hashes) using ECDSA P-256 / SHA-256. Clients use the API for discovery only and verify the manifest before offering an update. Even a direct connection never falls back to GitHub digests if the manifest is missing or invalid.
+
+Leaving both unset keeps direct-only updates with no proxy setting. A missing half or mismatched keys block publication. Bootstrap by installing a build with the public key directly or through a trusted channel. Keep the same pair for every release: replacing or losing the private key prevents installed clients from verifying future updates. Older builds still work directly; iOS is unchanged.
 
 ### Build
 
@@ -76,6 +93,7 @@ The output is under `client/src-tauri/target/release/`:
 ### Windows notes
 
 - The installer installs for all users and registers the system service, or installs just for the current user (see [Windows installation](usage.md#windows-installation)); its extra steps are in `client/src-tauri/windows/hooks.nsh`
+- Remote terminals use Microsoft's redistributable [ConPTY](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY/) (MIT). Before compilation, `tauri dev` and `tauri build` run `client/scripts/fetch-conpty.mjs`, which uses Windows' `tar.exe` to extract files into `client/src-tauri/windows/conpty/`. `windows/conpty.json` pins the version and SHA-256 of the package and each file. Bundling rechecks the files and fails if verification fails. Cached binaries work offline and aren't committed. For direct Cargo builds run `node scripts/fetch-conpty.mjs` in `client/` first; without those files the app falls back to the system ConPTY
 - The virtual display driver (MttVDD, see [Virtual display](usage.md#virtual-display)) is in `client/src-tauri/windows/vdd/` and is packaged into `vdd\` in the install directory (`resources` in `tauri.windows.conf.json`). The files are taken unchanged from its release and carry its signature, so don't edit them; the `README.md` there explains how to update them
 - The gamepad driver usbip-win2 (see [Gamepads](usage.md#gamepads)) goes into the installer as its own installer (about 25 MB), which isn't in the repository: before bundling, `tauri build` runs `client/scripts/fetch-usbip-win2.mjs` (`beforeBundleCommand` in `tauri.windows.conf.json`), which downloads the pinned release into `client/src-tauri/windows/usbip/` and checks its SHA-256 (only once; later builds reuse it). If the download fails, CI fails, while a local build only warns and produces an installer without usbip-win2 (which then doesn't offer it). The `README.md` there explains how to update it
 - `npm run tauri build -- --no-bundle` only builds `airhand.exe`, but a release build refuses to run until installed

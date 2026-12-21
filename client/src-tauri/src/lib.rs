@@ -58,6 +58,8 @@ use std::time::Duration;
 use airhand_link::Problem;
 use airhand_link::secure::Identity;
 use serde::Serialize;
+#[cfg(windows)]
+use tauri::Listener;
 use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tracing::{info, warn};
@@ -288,18 +290,16 @@ fn show_in_dock(app: &AppHandle, visible: bool) {
 fn show_console_window(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     show_in_dock(app, true);
+    // 托盘双击可能请求打开两次。正在建窗或等首帧时，既不能再建一个，也不能提前显示空窗口。
+    let opening = &app.state::<AppState>().console_opening;
+    if opening.swap(true, Ordering::AcqRel) {
+        return;
+    }
     if let Some(w) = app.get_webview_window(CONSOLE) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
-        return;
-    }
-    // 双击后的松键也会请求打开控制台；前一次还在异步建窗时不再创建。
-    if app
-        .state::<AppState>()
-        .console_opening
-        .swap(true, Ordering::AcqRel)
-    {
+        opening.store(false, Ordering::Release);
         return;
     }
     let app = app.clone();
@@ -375,7 +375,24 @@ fn show_console_window(app: &AppHandle) {
             .traffic_light_position(tauri::LogicalPosition::new(16.0, 22.0));
         #[cfg(not(target_os = "macos"))]
         let builder = builder.decorations(false);
+        // WebView2 的导航完成、React 挂载都可能早于实际绘制。先监听再建窗，避免漏掉首帧（#326）。
+        #[cfg(windows)]
+        let (builder, painted, listener) = {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let id = app.once("console-painted", move |_| {
+                let _ = tx.send(());
+            });
+            (builder.visible(false), rx, id)
+        };
         let built = builder.build();
+        #[cfg(windows)]
+        {
+            // 页面出错或隐藏时不绘制也不能让窗口一直藏着。
+            if built.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), painted).await;
+            }
+            app.unlisten(listener);
+        }
         match built {
             Ok(w) => {
                 if theme.dark().is_none()
@@ -385,6 +402,8 @@ fn show_console_window(app: &AppHandle) {
                 }
                 #[cfg(target_os = "macos")]
                 metal::clear_webview_background(&w);
+                #[cfg(windows)]
+                let _ = w.show();
                 let _ = w.set_focus();
             }
             Err(e) => warn!("can't open the console: {e}"),
@@ -447,39 +466,29 @@ fn save_language(state: &AppState, lang: Lang) {
     });
 }
 
-/// 换更新通道 / 打开、关掉自动检查更新（托盘菜单、控制台），马上生效，记进 config.toml
-fn set_update_prefs(app: &AppHandle, channel: Option<update::Channel>, auto_check: Option<bool>) {
-    let state = app.state::<AppState>();
-    if let Some(u) = state.updater.get() {
-        if let Some(c) = channel {
-            u.set_channel(c);
-        }
-        if let Some(on) = auto_check {
-            u.set_auto_check(on);
-        }
-        let (channel, check) = {
-            let st = state.hub.borrow();
-            (st.update.channel, st.update.auto_check)
-        };
-        save_update_prefs(&state, channel, check);
-    }
-    // 勾选项被点击时系统会自动翻转勾选状态：按现在的设置重建菜单
-    state.hub.send_modify(|_| {});
-}
-
 /// 把更新的设置记进 config.toml。Windows 安装版：配置文件由服务里的被控端维护，经命名管道交给它写
-fn save_update_prefs(state: &AppState, channel: update::Channel, check: bool) {
+fn save_update_prefs(state: &AppState) {
+    let (channel, check, proxy) = {
+        let st = state.hub.borrow();
+        (
+            st.update.channel,
+            st.update.auto_check,
+            st.update.proxy.clone(),
+        )
+    };
     #[cfg(windows)]
     if state.service_mode {
         if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
-            link.send(winsvc::ipc::ToAgent::SetUpdate { channel, check });
+            link.send(winsvc::ipc::ToAgent::SetUpdate {
+                channel,
+                check,
+                proxy,
+            });
         }
         return;
     }
-    #[cfg(not(windows))]
-    let _ = state;
     std::thread::spawn(move || {
-        if let Err(e) = config::save_update(channel, check) {
+        if let Err(e) = config::save_update(channel, check, proxy.as_deref()) {
             warn!("can't save the update settings: {e:#}");
         }
     });
@@ -1196,13 +1205,31 @@ fn update_open_page(state: tauri::State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn update_set_channel(app: AppHandle, channel: update::Channel) {
-    set_update_prefs(&app, Some(channel), None);
+fn update_set_channel(state: tauri::State<'_, AppState>, channel: update::Channel) {
+    if let Some(u) = state.updater.get() {
+        u.set_source(Some(channel), None);
+        save_update_prefs(&state);
+    }
 }
 
 #[tauri::command]
-fn update_set_auto_check(app: AppHandle, on: bool) {
-    set_update_prefs(&app, None, Some(on));
+fn update_set_proxy(state: tauri::State<'_, AppState>, proxy: String) -> Result<(), ()> {
+    let prefix = update::normalize_proxy(&proxy).ok_or(())?;
+    let u = state.updater.get().ok_or(())?;
+    if state.hub.borrow().update.proxy.is_none() {
+        return Err(());
+    }
+    u.set_source(None, Some(prefix));
+    save_update_prefs(&state);
+    Ok(())
+}
+
+#[tauri::command]
+fn update_set_auto_check(state: tauri::State<'_, AppState>, on: bool) {
+    if let Some(u) = state.updater.get() {
+        u.set_auto_check(on);
+        save_update_prefs(&state);
+    }
 }
 
 // ───────────────────────────── 入口 ─────────────────────────────
@@ -1346,6 +1373,7 @@ pub fn run() {
             update_install,
             update_open_page,
             update_set_channel,
+            update_set_proxy,
             update_set_auto_check,
         ])
         .setup(move |app| {

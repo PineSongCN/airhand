@@ -104,6 +104,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(same(Commands.privacy(3, true), find("privacy")))
         XCTAssertTrue(same(Commands.extend(3, true), find("extend")))
         XCTAssertTrue(same(Commands.orientExtension(3, false), find("orientExtension")))
+        XCTAssertTrue(same(Commands.positionExtension(3, .above), find("positionExtension")))
         XCTAssertTrue(same(Commands.virtualDisplay(3, ExtensionResolution(width: 1600, height: 2560, follow: true), 150),
                            find("virtualDisplay")))
         // 远程终端（TerminalSession）
@@ -141,12 +142,16 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(v["viewOnly"] as? Bool, true)
         XCTAssertNil(v["terminal"])
         XCTAssertNil(d["extension"])
-        let size = ExtensionResolution(width: 1179, height: 2556)
+        XCTAssertNil(d["extensionPosition"])
+        XCTAssertEqual(ExtensionResolution(width: 1179, height: 2556).position, .right)
+        let size = ExtensionResolution(width: 1179, height: 2556, position: .left)
+        XCTAssertEqual(size.oriented(true).position, .left)
         XCTAssertTrue(size.valid)
         XCTAssertFalse(ExtensionResolution(width: 8192, height: 8192).valid)
         let e = Commands.connect(code: "123456", resume: nil, settings: q, hostKey: nil, pairing: nil, audio: true, extensionSize: size)
         XCTAssertEqual(e.obj("extension")?.int("width"), size.width)
         XCTAssertEqual(e.obj("extension")?.int("height"), size.height)
+        XCTAssertEqual(e.str("extensionPosition"), "left")
     }
 
     /// 会话事件 `gamepad` 的状态（Rust 的 `GamepadSupport`）；不认识的当作不支持。手柄的状态换算、合并和控制台一样
@@ -449,6 +454,30 @@ final class GestureTests: XCTestCase {
         g.down(.init(id: 1, x: 100, y: 100), 0)
         g.up(.init(id: 1, x: 100, y: 100), 80)
         XCTAssertEqual(o.events.filter { $0 != "move" }, ["left↓", "left↑"])
+    }
+
+    func testVirtualButtonDragDoesNotClickWithTheOtherFinger() {
+        for mode in [Gestures.Mode.trackpad, .touch] {
+            let g = Gestures()
+            let o = Out()
+            g.out = o
+            g.mode = mode
+            let p = Gestures.P(id: 1, x: 100, y: 100), q = Gestures.P(id: 1, x: 160, y: 120)
+            g.virtualButtonHeld = true
+            g.down(p, 0)
+            g.move([q], 600)
+            g.virtualButtonHeld = false
+            g.up(q, 650)
+            g.down(p, 700)
+            g.virtualButtonHeld = true
+            g.virtualButtonHeld = false
+            g.up(p, 730)
+            XCTAssertTrue(o.events.contains("move"))
+            XCTAssertTrue(o.events.allSatisfy { $0 == "move" })
+            g.down(p, 800)
+            g.up(p, 850)
+            XCTAssertEqual(o.events.filter { $0 != "move" }, ["left↓", "left↑"])
+        }
     }
 
     func testTrackpadHoldDragsWithoutClickingFirst() {

@@ -4,12 +4,12 @@ import UIKit
 enum ConnectMode: String, CaseIterable {
     case control, viewOnly = "view_only", extend = "extension_mode", terminal
 
-    var symbol: String {
+    var icon: Image {
         switch self {
-        case .control: return "desktopcomputer"
-        case .viewOnly: return "eye"
-        case .extend: return "rectangle.on.rectangle"
-        case .terminal: return "terminal"
+        case .control: return Image(systemName: "desktopcomputer")
+        case .viewOnly: return Image(systemName: "eye")
+        case .extend: return Image("ExtensionDisplay")
+        case .terminal: return Image(systemName: "terminal")
         }
     }
 
@@ -64,6 +64,22 @@ struct ExtensionOrientationPicker: View {
     }
 }
 
+struct ExtensionPositionPicker: View {
+    @Binding var selection: ExtensionPosition
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L.t("extension_position")).font(.subheadline.weight(.medium))
+            Picker(L.t("extension_position"), selection: $selection) {
+                ForEach(ExtensionPosition.allCases, id: \.self) { side in
+                    Text(L.t("extension_\(side.rawValue)")).tag(side)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
+    }
+}
+
 /// 首页（远程）：输入 6 位控制码，或者从“我的设备”里点一下就连
 struct ConnectView: View {
     @Bindable var app: AppModel
@@ -75,6 +91,7 @@ struct ConnectView: View {
     @State private var closingTerminal: TerminalSession?
     @State private var matchScreen = true
     @State private var localOrientation = ExtensionOrientation.follow
+    @State private var position = ExtensionPosition.right
     @State private var measuredScreen: ExtensionResolution?
     @State private var followCustom = false
     @State private var width = ""
@@ -93,7 +110,7 @@ struct ConnectView: View {
                     if let s = app.session, s.phase == .live, !app.showingSession {
                         liveCard(s)
                     }
-                    ForEach(app.terminals, id: \.code) { t in
+                    ForEach(app.terminals, id: \.deviceId) { t in
                         if Self.showsCard(t), !app.showingTerminal { terminalCard(t) }
                     }
                     codeCard
@@ -109,10 +126,11 @@ struct ConnectView: View {
             .toolbar(.hidden, for: .navigationBar)
         }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in measuredScreen = screenResolution }
+        .onChange(of: app.controller.address) { digits = ""; focused = false; sizeError = false }
         .alert(L.t("rename"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField(L.t("device_name_placeholder"), text: $newName)
             Button(L.t("save")) {
-                if let d = renaming { app.devices.rename(d.code, to: newName) }
+                if let d = renaming { app.devices.rename(d.id, to: newName) }
                 renaming = nil
             }
             Button(L.t("cancel"), role: .cancel) { renaming = nil }
@@ -173,12 +191,16 @@ struct ConnectView: View {
         }
     }
 
+    private func cardName(_ name: String, server: String) -> String {
+        app.settings.relays.isEmpty ? name : "\(name) · \(app.settings.relay(server)?.label ?? server)"
+    }
+
     private func liveCard(_ s: RemoteSession) -> some View {
         Button { app.showingSession = true } label: {
             HStack(spacing: 12) {
                 DeviceIcon(os: s.os, size: 40)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(s.hostName).font(.headline).foregroundStyle(.white)
+                    Text(cardName(s.hostName, server: s.server)).font(.headline).foregroundStyle(.white)
                     Text(L.t(s.viewOnly ? "view_only" : s.extensionSize != nil ? "extension_mode" : "session_live_card"))
                         .font(.caption).foregroundStyle(.white.opacity(0.8))
                 }
@@ -198,7 +220,7 @@ struct ConnectView: View {
                 HStack(spacing: 12) {
                     Image(systemName: "terminal").font(.title2).foregroundStyle(.white).frame(width: 40, height: 40)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(t.hostName).font(.headline).foregroundStyle(.white)
+                        Text(cardName(t.hostName, server: t.server)).font(.headline).foregroundStyle(.white)
                         Text(terminalStatus(t)).font(.caption).foregroundStyle(.white.opacity(0.8))
                     }
                     Spacer(minLength: 0)
@@ -228,7 +250,7 @@ struct ConnectView: View {
     // ── 控制码 ──
 
     private var connecting: Bool { app.connectingCode != nil && app.connectingCode == Code.parse(digits) }
-    private var connectingTerminal: Bool { app.connectingTerminalCode != nil && app.connectingTerminalCode == Code.parse(digits) }
+    private var connectingTerminal: Bool { app.terminal(onSelectedServer: digits)?.phase == .connecting }
     private var formBusy: Bool { connecting || connectingTerminal }
 
     private var screenResolution: ExtensionResolution { .localScreen() }
@@ -291,6 +313,7 @@ struct ConnectView: View {
                     else { setCustom(size.selecting(mode, screen: screen)) }
                 }))
             }
+            ExtensionPositionPicker(selection: $position)
             Text(L.t(sizeError ? "extension_invalid" : ConnectMode.extend.hint))
                 .font(.footnote).foregroundStyle(sizeError ? Theme.bad : Theme.sub)
         }
@@ -328,7 +351,7 @@ struct ConnectView: View {
             Spacer(minLength: 0)
             if formBusy {
                 CancelConnection(connecting: true) {
-                    if connectingTerminal, let t = app.terminals.first(where: { $0.code == digits }) {
+                    if connectingTerminal, let t = app.terminal(onSelectedServer: digits) {
                         app.closeTerminal(t)
                     } else if connecting { app.closeSession() }
                 }
@@ -352,9 +375,31 @@ struct ConnectView: View {
         .frame(minHeight: 44)
     }
 
+    private var serverPicker: some View {
+        Menu {
+            Picker(L.t("settings_server"), selection: $app.settings.selectedServer) {
+                ForEach(app.settings.servers) { relay in
+                    let primary = relay.server == app.settings.server
+                    let label = primary ? L.t("server_primary") : relay.name
+                    Text(label.isEmpty ? relay.server : "\(label) · \(relay.server)").tag(primary ? "" : relay.server)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack {
+                Label(app.settings.selectedRelay.label, systemImage: "server.rack").lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.up.chevron.down").font(.caption)
+            }
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel("\(L.t("settings_server")) · \(app.settings.selectedRelay.label)")
+    }
+
     private var codeCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
+                if !app.settings.relays.isEmpty { serverPicker }
                 modePicker
                 if app.settings.codeMode == .extend {
                     resolutionFields.disabled(formBusy)
@@ -398,7 +443,7 @@ struct ConnectView: View {
             if mode == .extend { focused = false }
         } label: {
             layout {
-                Image(systemName: mode.symbol).font(.body.weight(.medium)).frame(height: 22)
+                mode.icon.font(.body.weight(.medium)).frame(height: 22)
                 Text(L.t(mode == .extend ? "extension_short" : mode.rawValue))
                     .font(.caption.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
             }
@@ -439,7 +484,8 @@ struct ConnectView: View {
         case .extend:
             let screen = screenResolution
             // 从菜单打开扩展屏时不使用表单中已隐藏的自定义尺寸。
-            let size = app.settings.codeMode == .extend ? chosenSize(screen) : screen.selecting(.follow, screen: screen)
+            var size = app.settings.codeMode == .extend ? chosenSize(screen) : screen.selecting(.follow, screen: screen)
+            if app.settings.codeMode == .extend { size.position = position }
             guard size.valid else {
                 sizeError = true
                 if digits != code { app.show(L.t("extension_invalid")) }
@@ -452,9 +498,10 @@ struct ConnectView: View {
     // ── 我的设备 ──
 
     private var devices: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let list = app.devices.devices(on: app.controller.address)
+        return VStack(alignment: .leading, spacing: 10) {
             SectionTitle(text: L.t("my_devices"))
-            if app.devices.list.isEmpty {
+            if list.isEmpty {
                 Card {
                     HStack(spacing: 12) {
                         Image(systemName: "sparkles.tv").font(.title2).foregroundStyle(Theme.faint)
@@ -462,18 +509,20 @@ struct ConnectView: View {
                     }
                 }
             } else {
-                ForEach(app.devices.list) { d in
-                    DeviceRow(app: app, device: d, connect: { connect(d.code, mode: $0) },
-                              rename: { newName = d.title; renaming = d }, remove: { deleting = d })
+                ForEach(list) { d in
+                    DeviceRow(app: app, device: d, connect: { mode in
+                        guard d.id == deviceKey(app.controller.address, d.code) else { return }
+                        connect(d.code, mode: mode)
+                    }, rename: { newName = d.title; renaming = d }, remove: { deleting = d })
                 }
             }
         }
     }
 
     private func delete(_ d: SavedDevice) {
-        if app.session?.code == d.code { app.closeSession() }
-        if let t = app.terminals.first(where: { $0.code == d.code }) { app.closeTerminal(t) }
-        app.devices.remove(d.code)
+        if app.session?.deviceId == d.id { app.closeSession() }
+        if let t = app.terminals.first(where: { $0.deviceId == d.id }) { app.closeTerminal(t) }
+        app.devices.remove(d.id)
         app.show(L.t("device_deleted", d.title), action: L.t("undo")) { app.devices.restore(d) }
     }
 }
@@ -552,8 +601,8 @@ private struct DeviceRow: View {
     let rename: () -> Void
     let remove: () -> Void
 
-    private var session: RemoteSession? { app.session?.code == device.code ? app.session : nil }
-    private var terminal: TerminalSession? { app.terminals.first(where: { $0.code == device.code }) }
+    private var session: RemoteSession? { app.session?.deviceId == device.id ? app.session : nil }
+    private var terminal: TerminalSession? { app.terminals.first(where: { $0.deviceId == device.id }) }
 
     private var terminalWaiting: Bool {
         if let terminal, !terminal.presented, case .waitingHost = terminal.phase { return true }
@@ -565,32 +614,32 @@ private struct DeviceRow: View {
         return terminalWaiting
     }
 
-    private var connecting: Bool { app.connectingCode == device.code || app.connectingTerminalCode == device.code }
+    private var connecting: Bool { session?.phase == .connecting || terminal?.phase == .connecting }
+
+    private func connectAction(_ mode: ConnectMode) -> some View {
+        Button { connect(mode) } label: {
+            Label { Text(L.t(mode == .terminal ? "terminal_open" : mode.rawValue)) } icon: { mode.icon }
+        }
+    }
 
     @ViewBuilder private var actions: some View {
         Section {
-            if device.os != .ios {
-                Button { connect(.control) } label: { Label(L.t("control"), systemImage: ConnectMode.control.symbol) }
-            }
-            Button { connect(.viewOnly) } label: { Label(L.t("view_only"), systemImage: ConnectMode.viewOnly.symbol) }
-            if !device.os.isPhone {
-                Button { connect(.terminal) } label: { Label(L.t("terminal_open"), systemImage: ConnectMode.terminal.symbol) }
-            }
-            if device.os == .windows || device.os == .mac {
-                Button { connect(.extend) } label: { Label(L.t("extension_mode"), systemImage: ConnectMode.extend.symbol) }
-            }
+            if device.os != .ios { connectAction(.control) }
+            connectAction(.viewOnly)
+            if !device.os.isPhone { connectAction(.terminal) }
+            if device.os == .windows || device.os == .mac { connectAction(.extend) }
         }
         if !device.os.isPhone {
             Section {
                 if device.os == .windows || device.os == .mac {
                     Toggle(L.t("device_auto_privacy"), isOn: Binding(
                         get: { device.autoPrivacy == true },
-                        set: { app.devices.setAutoPrivacy(device.code, on: $0) }
+                        set: { app.devices.setAutoPrivacy(device.id, on: $0) }
                     ))
                 }
                 Toggle(L.t("device_auto_host_mute"), isOn: Binding(
                     get: { device.autoHostMute == true },
-                    set: { app.devices.setAutoHostMute(device.code, on: $0) }
+                    set: { app.devices.setAutoHostMute(device.id, on: $0) }
                 ))
             }
         }
@@ -633,9 +682,9 @@ private struct DeviceRow: View {
             .contextMenu { if !connecting && !waiting { actions } }
             if connecting || waiting {
                 CancelConnection(connecting: connecting) {
-                    if app.connectingCode == device.code {
+                    if session?.phase == .connecting {
                         app.closeSession()
-                    } else if let terminal, terminalWaiting || app.connectingTerminalCode == device.code {
+                    } else if let terminal, terminalWaiting || terminal.phase == .connecting {
                         app.closeTerminal(terminal)
                     } else if waiting, session != nil { app.closeSession() }
                 }
@@ -704,7 +753,7 @@ struct PairingSheet: View {
     }
 
     private func submit() {
-        guard code.count == 6 else { return }
+        guard code.count == 6, request.server == app.controller.address else { return }
         dismiss()
         if request.terminal {
             app.openTerminal(code: request.code, pairing: code)

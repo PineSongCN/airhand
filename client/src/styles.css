@@ -138,6 +138,16 @@ body,
 body {
   font-size: var(--type-body);
 }
+/* WebView2 冷启动时先画出不依赖图片和玻璃滤镜的首帧。React 挂载后自动让位。 */
+.os-win #root:empty::before {
+  content: "Airhand";
+  display: grid;
+  place-content: center;
+  height: 100%;
+  color: var(--primary);
+  font-size: var(--type-title);
+  font-weight: 600;
+}
 button {
   font: inherit;
   color: inherit;
@@ -1259,6 +1269,11 @@ kbd {
 }
 .display-menu {
   width: 340px;
+}
+.display-menu .extension-position { padding: 6px 10px 10px; }
+.extension-position .choices label > span { font-size: var(--type-ui); }
+@media (pointer: coarse) {
+  .extension-position .choices label > span { min-height: 48px; }
 }
 /* 显示器菜单的一行：选它 + 右边放到单独窗口里 / 放回来的按钮 */
 .dd-row {

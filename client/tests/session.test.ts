@@ -92,6 +92,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
           : c.cmd === "camera" ? [c.cmd, c.sid, c.generation]
           : c.cmd === "annotate" ? [c.cmd, c.sid, c.generation, plain(c.action)]
           : c.cmd === "orientExtension" ? [c.cmd, c.sid, c.landscape]
+          : c.cmd === "positionExtension" ? [c.cmd, c.sid, c.position]
           : c.cmd === "privacy" || c.cmd === "extend" || c.cmd === "hostMute" || c.cmd === "viewOnly" ? [c.cmd, c.sid, c.on]
           : c.cmd === "view" ? [c.cmd, c.sid, plain(c.streams)]
           : c.cmd === "application" ? [c.cmd, c.sid, c.window, ...(c.size ? [plain(c.size)] : [])]
@@ -247,6 +248,22 @@ test("Metal：稳定播放后重置预算；转到后台取消重试，旧定时
   s.nativeStatus(3, { state: "failed" });
   s.stopNative();
   assert.equal(pending.size, 0);
+});
+
+test("已保存的真彩偏好等被控端确认支持；High 解码失败仍能用 Main", () => {
+  const { session: s, store, sandbox, calls } = sessionHarness();
+  Object.assign(sandbox, { bestCodec, codecUsable, CODEC_LABEL: { av1High: "AV1 4:4:4", av1: "AV1" } });
+  Object.assign(store, decoderSupport(["av1", "av1High"], []));
+  Object.assign(s, { sid: 7, settings: { codec: "av1High" }, hostCodecs: ["h264"] });
+  s.requestedCodec = s.effectiveSettings().codec;
+  assert.equal(s.requestedCodec, "h264");
+  s.hostCodecs = ["h264", "av1", "av1High"];
+  s.fitCodec();
+  assert.equal(calls.at(-1)[2].codec, "av1High");
+  s.onUndecodable("av1High");
+  assert.equal(calls.at(-1)[2].codec, "av1");
+  assert.deepEqual(store.webDecoders, ["av1", "h264"]);
+  assert.equal(s.notice.kind, "codecFallback");
 });
 
 test("Metal：仅原生支持 AV1 时，准备和回退用 HEVC，恢复后重新请求 AV1，不覆盖用户偏好", () => {
@@ -495,6 +512,7 @@ test("弹出窗口：一个显示器放到单独的窗口里，主窗口拼剩�
   const p = fakePopout(1920, 1080);
   s.attachPopout("B", p);
   assert.equal(s.isPopped(1), true);
+  assert.equal(s.popouts.get("B").input.shouldSyncCapsLock(), true, "握手之后打开的窗口也同步 Caps Lock");
   assert.equal(s.canPopOut(0), false, "主窗口里只剩 A 了");
   // B 的那一路换了一个在弹出窗口里的 canvas 交给 Worker
   assert.deepEqual(added.at(-1), [1, p]);
@@ -1894,6 +1912,35 @@ test("仅新版本独占扩展屏可切换方向，重连使用被控端确认�
   await s.start();
   assert.deepEqual(sizes, [{ width: 1080, height: 2400 }, { width: 2400, height: 1080 }]);
   assert.equal(s.extensionRotatable, false);
+});
+
+test("扩展屏位置独立于横竖屏，只在独占且被控端支持时调整，重连沿用确认的位置", async () => {
+  const positions: string[] = [];
+  const h = sessionHarness(async (_code, _resume, opts) => {
+    positions.push(opts.extensionPosition);
+    return { sid: 8, resume: [] };
+  });
+  const s = h.session;
+  Object.assign(s, { mode: "extension", extension: { width: 1080, height: 1080, position: "left" } });
+  await s.start();
+  s.state = "live";
+  h.event({ type: "extension", state: "on" });
+  s.setExtensionPosition("above");
+  h.event({ type: "extension", state: "on", position: "right", shared: true });
+  s.setExtensionPosition("above");
+  h.event({ type: "extension", state: "on", position: "right" });
+  assert.equal(s.extensionRotatable, false);
+  s.setExtensionPosition("right");
+  s.setExtensionPosition("above");
+  h.event({ type: "extension", state: "starting", position: "above" });
+  assert.equal(s.extension.position, "right");
+  s.setExtensionPosition("below");
+  h.event({ type: "extension", state: "on", position: "above" });
+  assert.deepEqual(h.calls.filter(c => c[0] === "positionExtension"), [["positionExtension", 8, "above"]]);
+  s.sid = null;
+  await s.start();
+  assert.deepEqual(positions, ["left", "above"]);
+  assert.equal(s.extensionPositionSupported, false);
 });
 
 test("桌面和仅观看恢复本地显示方式，固定倍率与 Windows 缩放互不覆盖", () => {

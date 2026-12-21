@@ -52,6 +52,8 @@ final class RemoteSession {
     }
 
     let code: String
+    var server: String { client.address }
+    var deviceId: String { deviceKey(server, code) }
     private(set) var phase: Phase = .connecting
     var hostName: String
     private(set) var hostOs: String
@@ -62,6 +64,7 @@ final class RemoteSession {
     private(set) var virtualDisplay: VirtualDisplayStatus?
     private(set) var extensionSize: ExtensionResolution?
     private(set) var extensionRotatable = false
+    private(set) var extensionPositionSupported = false
     private(set) var extensionShared = false
     private(set) var encoder: EncoderInfo?
     private(set) var stats: Stats?
@@ -156,17 +159,18 @@ final class RemoteSession {
     @ObservationIgnored private var grantOs = ""
     @ObservationIgnored var onClipboardFiles: ((Int64, [JSON]) -> Void)?
 
-    init(app: AppModel, code: String, resume: String?, hostKey: String?, pairing: String?, viewOnly: Bool,
+    init(app: AppModel, code: String, forgetKey: Bool, pairing: String?, viewOnly: Bool,
          extensionSize: ExtensionResolution?) {
         requestedViewOnly = viewOnly
         self.extensionSize = extensionSize
         self.app = app
-        self.client = app.controller
+        let client = app.controller
+        self.client = client
         self.code = code
-        self.resume = resume
-        self.hostKey = hostKey
         self.pairing = pairing
-        saved = app.devices.get(code)
+        saved = app.devices.get(deviceKey(client.address, code))
+        resume = saved?.resume.isEmpty == false ? saved?.resume : nil
+        hostKey = forgetKey ? nil : saved?.hostKey
         hostName = saved?.title ?? Code.format(code)
         hostOs = saved?.hostOs ?? ""
         audioOn = app.settings.audio
@@ -271,6 +275,7 @@ final class RemoteSession {
                     self.extensionState = nil
                     self.virtualDisplay = nil
                     self.extensionRotatable = false
+                    self.extensionPositionSupported = false
                     self.extensionShared = false
                     self.privacyDetail = nil
                 }
@@ -364,7 +369,7 @@ final class RemoteSession {
     }
 
     private func onHello() {
-        app?.devices.connected(code: code, name: grantName, os: grantOs, resume: resume ?? "", hostKey: hostKey)
+        app?.devices.connected(server: server, code: code, name: grantName, os: grantOs, resume: resume ?? "", hostKey: hostKey)
         connectedOnce = true
         setPhase(.live)
     }
@@ -540,12 +545,16 @@ final class RemoteSession {
             let state = ExtensionState.fromWire(e.str("state"))
             let wide = e["landscape"] as? Bool
             let shared = e.bool("shared")
+            let position = e.str("position").flatMap(ExtensionPosition.init(rawValue:))
             main {
-                guard let size = self.extensionSize else { return }
+                guard var size = self.extensionSize else { return }
                 self.extensionState = state
                 self.extensionShared = shared
                 self.extensionRotatable = wide != nil && !shared
-                if let wide { self.extensionSize = size.oriented(wide) }
+                self.extensionPositionSupported = position != nil
+                if let wide { size = size.oriented(wide) }
+                if state == .on, let position { size.position = position }
+                self.extensionSize = size
             }
         case "hostMute":
             let on = e.bool("on"), failed = e.bool("failed")
@@ -712,6 +721,12 @@ final class RemoteSession {
         guard extensionRotatable, extensionState == .on else { return }
         extensionSize?.follow = mode == .follow
         if mode != .follow { orientExtension(mode == .landscape) }
+    }
+
+    func setExtensionPosition(_ position: ExtensionPosition) {
+        guard phase == .live, extensionPositionSupported, !extensionShared, extensionState == .on,
+              let size = extensionSize, size.position != position else { return }
+        command { Commands.positionExtension($0, position) }
     }
 
     func configureVirtualDisplay(_ size: ExtensionResolution, scale: Int) {

@@ -56,6 +56,7 @@ import { ShortcutPicker, SystemShortcuts } from "./SystemShortcuts";
 import { FullscreenControls, SessionToolbar } from "./SessionToolbar";
 import { QualityPanel, fmtKbps } from "./QualityPanel";
 import { VirtualDisplayPanel } from "./VirtualDisplayPanel";
+import { ExtensionPositionPicker } from "./ExtensionPositionPicker";
 import { ApplicationPicker, ApplicationStatus, DetachedApplication } from "./ApplicationPanel";
 import { AnnotationPanel, AnnotationToggle } from "./Annotation";
 
@@ -82,6 +83,7 @@ export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: 
 type Combo = { label: MsgKey; keys: string[] };
 
 const WINDOWS_COMBOS: Combo[] = [
+  { label: "combo.ctrlAltDel", keys: ["ControlLeft", "AltLeft", "Delete"] },
   { label: "combo.winStart", keys: ["MetaLeft"] },
   { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
   { label: "combo.winD", keys: ["MetaLeft", "KeyD"] },
@@ -358,21 +360,29 @@ export function SessionView({ s }: { s: RemoteSession }) {
           )}
           {s.extension && (
             <div className="menu-anchor">
-              <button className="tb-btn" title={t("extension.orientation")} aria-expanded={menu === "display"}
-                disabled={!live || s.extensionState !== "on" || s.extension.width === s.extension.height}
+              <button className="tb-btn" title={t("connect.extension")} aria-expanded={menu === "display"}
+                disabled={!live || s.extensionState !== "on"}
                 onClick={() => toggleMenu("display")}>
                 <IconExtension size={16} /><span>{t("connect.extension")} · {s.extension.width}×{s.extension.height}</span>
                 <IconChevron size={14} />
               </button>
               {menu === "display" && (
                 <Dropdown onClose={closeMenu} className="display-menu">
-                  {s.extensionRotatable ? ORIENTATIONS.map((mode) => (
+                  {s.extensionPositionSupported && (
+                    <ExtensionPositionPicker value={s.extension.position}
+                      disabled={!live || s.extensionState !== "on" || s.extensionShared}
+                      onChange={(position) => s.setExtensionPosition(position)} />
+                  )}
+                  {s.extensionRotatable && ORIENTATIONS.map((mode) => (
                     <button key={mode} className={`dd-item ${s.extensionOrientation === mode ? "active" : ""}`}
                       aria-pressed={s.extensionOrientation === mode}
                       onClick={() => { s.setExtensionOrientation(mode); closeMenu(); }}>
                       {t(`extension.${mode}`)}
                     </button>
-                  )) : <div className="dd-foot muted small">{t(s.extensionShared ? "extension.shared" : "extension.update")}</div>}
+                  ))}
+                  {(s.extensionShared || !s.extensionPositionSupported) && (
+                    <div className="dd-foot muted small">{t(s.extensionShared ? "extension.shared" : "extension.update")}</div>
+                  )}
                   <div className="dd-foot muted small">{t("extension.on")}</div>
                 </Dropdown>
               )}

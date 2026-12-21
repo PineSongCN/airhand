@@ -13,6 +13,10 @@ On a TV, the phone entry point also switches to the TV interface.
 
 ## Phone: Remote
 
+**Multiple servers**: in **Settings → Relay → Add server**, enter `host:port` and optionally a label and certificate fingerprint. Switch servers above the connection modes on **Remote**. Airhand remembers your selection and keeps devices and certificates separate, even when two servers use the same control code. Open sessions and reconnects keep their original server. **Share screen** always uses the primary server.
+
+Tap a server in Settings to edit it or remove an additional server. Close its sessions before changing the address or fingerprint or removing it. Stop sharing before editing the primary server. Removing a server clears its certificate record; saved devices reappear when you add the same address again.
+
 - Choose a connection type, then enter or paste a **6-digit control code**. The sixth digit starts the connection. Tap **Cancel** to stop it. If the field already contains a complete code, changing the mode won't retry it; tap **Connect** to try again. The remote screen opens once connected. Errors appear below the field.
 - **Pairing code**: the first time you connect to a computer or a phone it asks for the 6-digit pairing code shown there (a computer's Airhand home page, a phone's Share screen tab; a dialog pops up, on TVs the keypad switches to the pairing code). Once paired, it remembers this phone. If a device's identity changed since the last connection (reinstalled, or someone impersonating it), you need to enter its current pairing code to pair again. Sessions are end-to-end encrypted: the relay server can't see the screen or what you type
 - **My devices**: connected devices are saved automatically. Tap a name to open **Control** (view only for iPhones and iPads). The mode above applies to codes you type or paste. Tap the terminal icon next to a computer for a shell, or use **⋮ More** for View only, Open terminal or Extend display, depending on the host OS. You can also rename a device, copy its code or remove it (with undo). If a device is offline, you can wait or cancel.
@@ -22,7 +26,7 @@ On a TV, the phone entry point also switches to the TV interface.
   - Both devices need a version of Airhand that supports device actions. Requests don't open a desktop or terminal, wait for an offline device or retry after a disconnect. A receipt means the request was submitted; the OS can still block it, for example because of permissions or unsaved work. On a Mac, the first restart or shutdown request may ask for local permission to control System Events.
 - A card at the top leads back to a session that's still running
 - **View only**: choose this before connecting, or toggle it in the session menu. Watch and listen, adjust quality or switch displays without sending input or syncing the clipboard. You can't resume control while the host allows viewing only.
-- **[Extend display](usage.md#wireless-second-display)**: use native pixels, scaled landscape or portrait presets, or a custom width and height. In the session menu, tap **To landscape / To portrait** or enable **Rotate the second display with this device**.
+- **[Extend display](usage.md#wireless-second-display)**: use native pixels, scaled landscape or portrait presets, or a custom width and height. Choose **Left**, **Right**, **Above** or **Below** under **Second display position** on the connection page or in the session menu. In the session menu, tap **To landscape / To portrait** or enable **Rotate the second display with this device**.
 - **Terminal**: select this before entering a code, or tap the terminal icon next to a saved computer to open a shell without streaming its screen. Back keeps the terminal running; tap the card at the top to return.
 
 ### Remote terminal
@@ -41,11 +45,13 @@ Choose a category at the side and a tab at the top. **Quick** shows the device n
 - **Media → Quality**: choose a preset or tap a value to edit the resolution (short side 64–65535 px, 0 for native), frame rate (1–120 fps) or bitrate (0.1–100 Mbps). Also includes adaptive bitrate, codec preference, stats overlay and auto-rotate. Manual quality changes become the default. Actual output depends on the source, connection and decoder.
 - Auto picks the first mutually supported format in order: AV1, HEVC, H.264. Decoder errors, missing output or persistent suspected black AV1 output after a refresh trigger a fallback for this session only. You can also pick H.264 manually.
 - **Media → Audio**: sound, host mute and A/V sync. Switch monitors under **Media → Displays** when available.
-- **Input → Pointer**: mouse lock, local cursor, wheel and two-finger scrolling.
+- **Input → Pointer**: virtual mouse, mouse lock, local cursor, wheel and two-finger scrolling.
 - **Input → Keyboard**: double-tap the edge line for the keyboard, shortcuts (system actions when controlling a phone).
 - **Input → Clipboard**: send to the remote clipboard or type the text.
 - **Game**: game keys and gamepads for computers. For phones, **Keys** controls the navigation bar instead.
 - **Help**: gestures for the current input mode.
+
+**Typing in VMware Workstation**: click inside the VM to give it keyboard focus. When the Windows host recognizes the guest console, it automatically converts text from the phone keyboard and **Type it in** to keystrokes. For text that requires an input method, such as Chinese, copy it on the phone, choose **Input → Clipboard → Send to the remote clipboard**, then paste inside the VM (usually `Ctrl+Shift+V` in GNOME Terminal). This requires [VMware clipboard sharing](limitations.md#windows).
 
 Portrait or landscape: by default the screen follows how you hold the phone (the orientation sensor, even with the system's auto-rotate off); with "Auto-rotate screen" off in Settings it follows the remote picture (landscape for computers, portrait for a phone held upright). The menu can switch to the other orientation, which then stays for the rest of the connection. **Extend display** uses its own orientation setting on the connection page or in the session menu.
 
@@ -76,6 +82,7 @@ After you pinch to zoom the local view, a moment after your fingers stop the app
 - When controlling a computer, the shortcuts can be changed: add your own key combinations; after tapping Edit, tap a name to change it and its keys, move shortcuts up or down, and delete the ones you added. The list is saved on this device separately for each remote OS (Mac uses ⌘C for Copy, Windows and Linux use Ctrl+C); built-in shortcuts added in later versions show up at the end
 - With the keyboard open for a remote computer, **Shortcuts** at the right end of the extra keys row swaps the system keyboard for the same list as buttons (with the same Add and Edit), at the keyboard's height; it turns into **Keyboard**, which switches back. The extra keys stay above both
 - A connected mouse and keyboard map directly to the remote mouse and keyboard. Over the picture the mouse shows just the remote cursor, without the system pointer on top; in Settings its wheel can be reversed, set to a speed (5%–200%) and to **Adaptive** (the default: a slow single notch moves half as far, spinning quickly speeds up to twice as far) or **Linear** (the same distance per notch), and **Smooth mouse scrolling** splits each notch into a few small steps about 16 ms apart (the same total; closer to a trackpad on a Mac). Some tablets (firmware on some Huawei MatePads) report the wheel as a one-finger swipe starting at the pointer; it is still sent as the wheel (one notch per 64 dp) rather than moving the remote pointer or clicking. Ctrl / ⌘ shortcuts on the keyboard go to the remote computer even while an input method is active, and keys still held are let go when the menu opens or the app goes to the background. When controlling a Mac, **Swap Ctrl and ⌘ Command** under Input → Keyboard makes the keyboard's Ctrl work as ⌘ and the Win key as Control (copy with Ctrl+C on a Windows keyboard); the extra keys row and the shortcuts in the menu don't change. It's off by default and remembered per computer, as in the desktop console
+- **Physical touchpad**: slide one finger to move the pointer. When Android 14 or later recognizes a two-finger scroll, the pointer stays put and the content underneath scrolls using the mouse wheel settings
 - **Games**: when the remote computer hides its cursor (turning the camera in a game), trackpad slides and touch drags send how far you moved instead of a position, so the camera turns smoothly and doesn't stop at the edge of the picture; a connected mouse is captured (Android 8+). **Mouse lock** under Input → Pointer does the same all the time, e.g. for Macs, which can't report a hidden cursor. For games played with the keyboard, see game keys below
 - **Privacy mode**: available from the main menu on supported Windows and Mac hosts. For automatic activation, choose **Settings → This device → Privacy mode → Turn on when remote desktop starts** on the **host computer**. Wait until the switch reports that privacy mode is on. Failures also appear at the top of the picture. See [Usage → Privacy mode](usage.md#privacy-mode)
 - **Stats overlay** (Settings → Media, off by default): above the picture it shows the path (direct / relayed), video format, frame rate, resolution, bitrate, decoder (hardware / software) and how long a frame takes to decode, latency, jitter (how much two latency measurements in a row differ) and stalled frames (the share of recently received frames that waited for a retransmission or arrived but couldn't be decoded; QUIC retransmits, so this isn't the packet loss rate). Touches on it go to the picture underneath
@@ -85,6 +92,14 @@ After you pinch to zoom the local view, a moment after your fingers stop the app
 - Sound uses adaptive jitter buffering (the same approach as the desktop console): each packet's lateness is measured against its capture time and the buffer grows right away to cover it, and the largest lateness of roughly the last minute is also the floor it shrinks back to, so an occasional hiccup doesn't cause another dropout as soon as the buffer shrinks. Small speed corrections cancel clock drift. Excessive backlog skips old audio; short notification sounds still play
 
 **[Windows virtual display settings](usage.md#windows-virtual-display-settings)**: open **Virtual display settings** on the main session menu. For isolation and headless desktops, follow the phone or tablet’s orientation, choose a preset or enter a size. Adjust Windows scale separately. Choose the size before enabling isolation when possible. The privacy screen does not switch monitors.
+
+### Virtual mouse
+
+When controlling a computer, turn on **Input → Pointer → Virtual mouse**. **Game → Game keys** has the same switch. You don't need to enable game keys or create a layout.
+
+- Tap the left or right button to click at the pointer. To drag, hold the left button and move the pointer with another finger outside the panel. Release the button to drop.
+- Swipe up or down on the center wheel to scroll in that direction. Drag the top bar to move just the panel.
+- Adjust size and opacity in **Pointer**. The switch, position, size and opacity are saved per computer. The panel is hidden in view-only sessions and when controlling a phone.
 
 ### Game keys
 
@@ -139,7 +154,8 @@ Like on computers, Airhand checks GitHub Releases ([sqlpxc/airhand](https://gith
 
 - **Update channel**: **Stable** (the default) only updates to released versions; **Pre-release** also updates to versions being tested (`-rc.N`). Updates only go forward; switching back to stable doesn't downgrade
 - **Check automatically** (on by default): when Airhand opens, at most every 6 hours. When there's a new version, the phone's home screen says so once (tap Update to install it), and the TV shows it on the Settings button
-- **Installing**: tap "Update to vX.Y.Z" to download the APK, which is checked against the SHA-256 GitHub records and handed to the system installer. The system asks once (the first time it also asks you to allow Airhand to "install unknown apps"; from Android 12, it may stop asking once Airhand has updated itself). Installing closes Airhand, ending remote sessions and screen sharing; open it again afterwards
+- **Update proxy** (builds with an update public key, including TVs): direct GitHub access by default. Choose GH-Proxy or a custom HTTPS prefix for both checks and downloads. The provider can see your IP, version and platform; see [Updates](usage.md#updates)
+- **Installing**: tap "Update to vX.Y.Z" to download the APK. Airhand verifies its size and SHA-256 against the signed manifest before handing it to the system installer. Builds without a public key only use GitHub directly and check its digest. The system asks once (the first time it also asks you to allow Airhand to "install unknown apps"; from Android 12, it may stop asking once Airhand has updated itself). Installing closes Airhand, ending remote sessions and screen sharing; open it again afterwards
 - The new APK must be signed with the same key as the installed one (released APKs always are); a copy you built with another key can't be updated over, and you're told to uninstall first and install from the release page. Debug builds (package name ending in `.debug`) don't update themselves and just open the release page
 - Only released APKs check for updates; your own builds have no update options by default, see [Building → Updates](building.md#updates)
 
