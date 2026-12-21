@@ -102,7 +102,7 @@ build_rc=$?
 set -e
 
 if (( build_rc != 0 )) || [[ ! -x "$APP_DIR/Airhand.app/Contents/MacOS/airhand" ]]; then
-  echo "[ERROR] 编译失败（exit=$build_rc），未生成 Airhand.app；不产出 DMG" >&2
+  echo "[ERROR] 编译失败（exit=${build_rc}），未生成 Airhand.app；不产出 DMG" >&2
   exit "${build_rc:-1}"
 fi
 

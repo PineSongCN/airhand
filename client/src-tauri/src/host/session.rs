@@ -1258,6 +1258,9 @@ impl Platform for Desktop {
             // 解锁要注入按键：注入线程没起来（线程起不来、仅观看的会话到不了这里）就什么也不做
             #[cfg(windows)]
             Request::Unlock(_) if self.injector.is_none() => {}
+            // 非 Windows 平台没有解锁实现（unlock 模块仅 Windows），什么都不做
+            #[cfg(not(windows))]
+            Request::Unlock(_) => {}
             Request::Camera(_) | Request::CameraFrame { .. }
                 if self.injector.is_none() || self.view_only || self.extension.is_some() => {}
             Request::Camera(0) => self.camera = None,
@@ -1494,6 +1497,7 @@ impl Platform for Desktop {
             },
             // 控制端请被控端解锁锁屏（见 super::unlock）：凭据和顺序随请求来（控制端自己存的），
             // 锁屏状态由 poll 定时报，这里只管"解"。仅观看的会话到不了这里（airhand-link 不放行 Request::Unlock）
+            // 非 Windows 平台没有解锁实现（unlock 模块仅 Windows），走前面 Request::Unlock(_) 的 no-op 分支
             #[cfg(windows)]
             Request::Unlock(req) => {
                 let displays = self.stream_displays();
