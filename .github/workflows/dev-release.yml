@@ -191,7 +191,12 @@ jobs:
           # 与发布说明里 "ad-hoc signed, not notarized" 一致。只改 runner 上的临时 checkout。
           node -e 'const fs=require("fs");const f="src-tauri/tauri.macos.conf.json";const c=JSON.parse(fs.readFileSync(f,"utf8"));c.bundle.macOS.signingIdentity="-";fs.writeFileSync(f,JSON.stringify(c,null,2)+"\n");'
           npm ci --no-audit --no-fund
-          npx tauri build --target aarch64-apple-darwin
+          # 构建日志留在 runner 上读不到（日志 API 要管理员权限）；失败时把尾部用 ::error::
+          # 注解送出来，公开的 check-runs annotations 接口能读到，方便远程排错
+          if ! npx tauri build --target aarch64-apple-darwin 2>&1 | tee /tmp/ah-mac-build.log; then
+            echo "::error::MACOS_BUILD_FAIL $(tail -c 3000 /tmp/ah-mac-build.log | tr '\n\r' '  ')"
+            exit 1
+          fi
 
       - name: Collect
         run: |
