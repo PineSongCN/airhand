@@ -366,6 +366,8 @@ pub enum SessionEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         landscape: Option<bool>,
         shared: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        position: Option<airhand_proto::handshake::ExtensionPosition>,
     },
     Applications {
         state: ApplicationState,
@@ -1098,6 +1100,7 @@ pub(super) async fn run(
                     state,
                     landscape,
                     shared,
+                    position,
                 } => {
                     let state = if state.is_known() {
                         state
@@ -1108,6 +1111,7 @@ pub(super) async fn run(
                         state,
                         landscape,
                         shared,
+                        position,
                     });
                 }
                 HostMsg::Gamepad { state, detail } => {
@@ -1656,9 +1660,10 @@ mod tests {
                 state: ExtensionState::Starting,
                 landscape: Some(false),
                 shared: false,
+                position: Some(airhand_proto::handshake::ExtensionPosition::Left),
             })
             .unwrap(),
-            json!({"type": "extension", "state": "starting", "landscape": false, "shared": false})
+            json!({"type": "extension", "state": "starting", "landscape": false, "shared": false, "position": "left"})
         );
         assert_eq!(
             serde_json::to_value(SessionEvent::HostMute {

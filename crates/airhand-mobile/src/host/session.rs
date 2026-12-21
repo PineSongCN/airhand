@@ -288,11 +288,14 @@ impl Platform for Phone {
             Request::Privacy(_)
             | Request::Extend(_)
             | Request::OrientExtension(_)
+            | Request::PositionExtension(_)
             | Request::VirtualDisplay(_)
             | Request::AddVirtualDisplay
             | Request::RemoveVirtualDisplay(_)
             | Request::HostMute(_)
             | Request::Annotate { .. } => {}
+            // 手机被控端不能远程解锁锁屏：解锁是 Windows 工作站的功能，手机没有锁屏可解，什么也不做
+            Request::Unlock(_) => {}
             // 手机开不了终端（Gate::terminal 默认不提供，终端会话进不来；终端的请求也不会到平台）
             Request::Terminal(_) => {}
             // 手机开不了文件面板（v1 只有桌面被控端）：告诉控制端开不了
@@ -507,6 +510,7 @@ mod tests {
                 view: Vec::new(),
                 privacy: false,
                 mode: airhand_proto::handshake::SessionMode::ViewOnly,
+                extension_position: None,
             },
         ));
         let lists = |host: &Host| -> Vec<serde_json::Value> {

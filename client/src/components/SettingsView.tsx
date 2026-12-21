@@ -5,7 +5,7 @@
 //   以前这些都在托盘菜单里；
 // * 服务器：连接状态、地址和证书指纹（桌面版可以改）；
 // * 更新（桌面版，有更新源的构建才有）；
-// * 关于：版本、配置文件、快捷键、卸载（macOS）、退出 Airhand。
+// * 关于：版本、GitHub 仓库、配置文件、快捷键、卸载（macOS）、退出 Airhand。
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, toProblem, type HostState, type PrivacyChange, type Problem, type Relay, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
 import { hostAction, trackAppearanceSave } from "../lib/actions";
@@ -1107,6 +1107,75 @@ function ServerForm({ original, onCancel, onSaved }: {
 // ───────────────────────── 更新 ─────────────────────────
 
 const CHANNELS: UpdateChannel[] = ["stable", "prerelease"];
+const GH_PROXY = "https://gh-proxy.org/";
+
+/** 自定义前缀保存后才生效。选中的按钮始终反映实际使用的来源，校验和规范化由 Rust 做。 */
+function UpdateProxy({ value, disabled }: { value: string; disabled: boolean }) {
+  const t = useT();
+  const id = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const custom = value !== "" && value !== GH_PROXY;
+  const [editing, setEditing] = useState(false);
+  const [invalid, setInvalid] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const busy = disabled || saving;
+  useEffect(() => {
+    if (invalid) input.current?.focus();
+  }, [invalid]);
+
+  async function save(prefix: string) {
+    setSaving(true);
+    try {
+      await api.updates!.setProxy(prefix);
+      setEditing(false);
+      setInvalid(false);
+    } catch {
+      setInvalid(true);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <Group foot={t("update.proxyHint")}>
+      <Row title={t("update.proxy")} desc={value || undefined}>
+        <div className="segmented wrap" role="group" aria-label={t("update.proxy")}>
+          {["", GH_PROXY].map((prefix) => (
+            <button key={prefix} type="button" disabled={busy} className={value === prefix ? "active" : ""}
+              aria-pressed={value === prefix} onClick={() => void save(prefix)}>
+              {prefix ? "GH-Proxy" : t("update.direct")}
+            </button>
+          ))}
+          <button type="button" disabled={busy} className={custom ? "active" : ""} aria-pressed={custom}
+            aria-expanded={editing} aria-controls={editing ? `${id}-form` : undefined}
+            onClick={() => { setEditing(!editing); setInvalid(false); }}>
+            {t("update.custom")}
+          </button>
+        </div>
+      </Row>
+      {editing && (
+        <form id={`${id}-form`} className="row stack" aria-label={t("update.proxy")} onSubmit={(e) => {
+          e.preventDefault();
+          if (!busy && input.current?.value.trim()) void save(input.current.value.trim());
+        }}>
+          <div className="field">
+            <label className="field-label" htmlFor={id}>{t("update.prefix")}</label>
+            <div id={`${id}-hint`} className="field-hint">{t("update.prefixHint")}</div>
+            <input ref={input} id={id} name="updateProxy" type="url" required maxLength={512} autoFocus
+              className={`text-input mono ${invalid ? "invalid" : ""}`} defaultValue={custom ? value : ""}
+              placeholder="https://proxy.example.com/" autoComplete="off" autoCapitalize="off" spellCheck={false}
+              disabled={busy} aria-invalid={invalid} aria-describedby={invalid ? `${id}-error` : `${id}-hint`}
+              onChange={() => setInvalid(false)} />
+            {invalid && <div id={`${id}-error`} role="alert" className="field-error">{t("update.invalidProxy")}</div>}
+          </div>
+          <div className="form-actions">
+            <button type="button" className="ghost-btn" onClick={() => setEditing(false)}>{t("confirm.cancel")}</button>
+            <button type="submit" className="primary-btn" disabled={busy}>{t("server.save")}</button>
+          </div>
+        </form>
+      )}
+    </Group>
+  );
+}
 
 /**
  * 自动更新（桌面版，有更新源的构建才有）：现在怎么样、一个按钮（检查 / 更新 / 重试）、更新通道、自动检查。
@@ -1118,6 +1187,7 @@ function UpdatesPage({ u }: { u: UpdateStatus }) {
   const release = "release" in u ? u.release : null;
   const pct = u.state === "downloading" && u.total > 0 ? Math.min(100, Math.floor((u.received * 100) / u.total)) : 0;
   const showRestartHint = u.canInstall && (u.state === "available" || (u.state === "failed" && release));
+  const installing = u.state === "downloading" || u.state === "installing";
   return (
     <>
       <h1 className="page-title">{t("settings.updates")}</h1>
@@ -1154,6 +1224,7 @@ function UpdatesPage({ u }: { u: UpdateStatus }) {
               <button
                 key={c}
                 className={u.channel === c ? "active" : ""}
+                disabled={installing}
                 aria-pressed={u.channel === c}
                 onClick={() => void updates.setChannel(c)}
               >
@@ -1169,6 +1240,7 @@ function UpdatesPage({ u }: { u: UpdateStatus }) {
           onChange={(on) => void updates.setAutoCheck(on)}
         />
       </Group>
+      {u.proxy != null && <UpdateProxy value={u.proxy} disabled={installing} />}
     </>
   );
 }
@@ -1225,6 +1297,8 @@ function UpdateButton({ u }: { u: UpdateStatus }) {
 
 // ───────────────────────── 关于 ─────────────────────────
 
+const PROJECT_URL = "https://github.com/sqlpxc/airhand";
+
 function AboutPage() {
   const t = useT();
   const app = useStore((s) => s.app);
@@ -1241,6 +1315,19 @@ function AboutPage() {
           <div className="row-desc">{t(web ? "about.web" : "about.desktop", { version: app?.version ?? "—" })}</div>
         </div>
       </div>
+
+      <Group>
+        <Row
+          title="GitHub"
+          desc={
+            <a className="text-btn" href={PROJECT_URL} target="_blank" rel="noopener noreferrer">
+              {PROJECT_URL}
+            </a>
+          }
+        >
+          <CopyButton text={PROJECT_URL} />
+        </Row>
+      </Group>
 
       {/* 设置、本机的控制码、我的设备都在这个文件里 */}
       {app?.configPath && (

@@ -10,6 +10,7 @@ import app.airhand.android.core.ClipFiles
 import app.airhand.android.core.Codec
 import app.airhand.android.core.DecoderStats
 import app.airhand.android.core.DisplayInfo
+import app.airhand.android.core.ExtensionPosition
 import app.airhand.android.core.ExtensionState
 import app.airhand.android.core.ExtensionResolution
 import app.airhand.android.core.EncoderInfo
@@ -26,6 +27,7 @@ import app.airhand.android.core.ServerState
 import app.airhand.android.core.Stats
 import app.airhand.android.core.SystemAction
 import app.airhand.android.core.optStringOrNull
+import app.airhand.android.data.deviceKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -69,10 +71,7 @@ data class CursorState(
 class RemoteSession(
     private val app: AirhandApp,
     val code: String,
-    resume: String?,
     mode: Mode,
-    /** 之前记下的对方公钥（我的设备）：只认它，对不上是 hostKeyChanged。null：第一次连 */
-    hostKey: String? = null,
     /** 配对码（对方要求配对、或者对方的身份变了要重新配对时用户输入的），只用于这一次连接 */
     pairing: String? = null,
     extension: ExtensionResolution? = null,
@@ -104,12 +103,14 @@ class RemoteSession(
     }
 
     private val client = app.controller
+    val server = client.address
+    val deviceId = deviceKey(server, code)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private val _phase = MutableStateFlow<Phase>(Phase.Connecting)
     val phase: StateFlow<Phase> = _phase.asStateFlow()
 
-    private val saved = app.devices.get(code)
+    private val saved = app.devices.get(deviceId)
     val hostName = MutableStateFlow(saved?.title() ?: "")
     val hostOs = MutableStateFlow(saved?.hostOs ?: "")
     val hello = MutableStateFlow<HostHello?>(null)
@@ -120,8 +121,10 @@ class RemoteSession(
         val state: ExtensionState? = null,
         val supported: Boolean = false,
         val shared: Boolean = false,
+        val positionSupported: Boolean = false,
     ) {
         val canRotate get() = supported && !shared && state == ExtensionState.ON
+        val canMove get() = positionSupported && !shared && state == ExtensionState.ON
     }
     val extensionDisplay = MutableStateFlow(extension?.let { ExtensionDisplay(it) })
     data class VirtualDisplay(
@@ -158,7 +161,7 @@ class RemoteSession(
 
     fun setSwapCtrlCommand(on: Boolean) {
         swapCtrlCommand.value = on
-        app.devices.setSwapCtrlCommand(code, on)
+        app.devices.setSwapCtrlCommand(deviceId, on)
     }
 
     /** 本机播放声音出错 */
@@ -214,11 +217,11 @@ class RemoteSession(
     val os: OsKind get() = hello.value?.platform?.takeIf { it != OsKind.UNKNOWN } ?: OsKind.of(hostOs.value)
 
     @Volatile
-    private var resume: String? = resume
+    private var resume: String? = saved?.resume
 
     /** 对方的端到端加密公钥：连上时确认过的（之后重连只认它） */
     @Volatile
-    private var hostKey: String? = hostKey
+    private var hostKey: String? = saved?.hostKey
 
     /** 配对码：连上之后就不要了 */
     @Volatile
@@ -454,7 +457,7 @@ class RemoteSession(
 
     /** 会话开始（对方同意了，或者不需要同意） */
     private fun onHello() {
-        app.devices.connected(code, grantName, grantOs, resume ?: "", hostKey)
+        app.devices.connected(server, code, grantName, grantOs, resume ?: "", hostKey)
         connectedOnce = true
         _phase.value = Phase.Live
     }
@@ -490,8 +493,8 @@ class RemoteSession(
             val kind = Media.kind(b)
             if (kind == Media.VIDEO) {
                 val v = Media.video(b)
-                if (v == null) {
-                    // 未知格式也要确认，否则会堵住对方的在途窗口。数组没交出去，可以继续用。
+                if (v == null || v.codec !in Codec.ANDROID) {
+                    // 未知或 Android 不支持的格式也要确认，否则会堵住对方的在途窗口。数组没交出去，可以继续用。
                     ack(Media.seq(b))
                     continue
                 }
@@ -647,10 +650,14 @@ class RemoteSession(
             "extension" -> {
                 val state = ExtensionState.fromWire(e.optStringOrNull("state"))
                 val wide = e.opt("landscape") as? Boolean
+                val position = ExtensionPosition.fromWire(e.optStringOrNull("position"))
                 extensionDisplay.update { old ->
                     old?.let {
                         val size = if (wide == null) it.size else it.size.oriented(wide)
-                        ExtensionDisplay(size, state, wide != null, e.optBoolean("shared"))
+                        ExtensionDisplay(
+                            if (state == ExtensionState.ON && position != null) size.copy(position = position) else size,
+                            state, supported = wide != null, shared = e.optBoolean("shared"), positionSupported = position != null,
+                        )
                     }
                 }
             }
@@ -865,6 +872,12 @@ class RemoteSession(
         val display = extensionDisplay.value ?: return
         if (_phase.value != Phase.Live || !display.canRotate || display.size.landscape == landscape) return
         command { Commands.orientExtension(it, landscape) }
+    }
+
+    fun positionExtension(position: ExtensionPosition) {
+        val display = extensionDisplay.value ?: return
+        if (_phase.value != Phase.Live || !display.canMove || display.size.position == position) return
+        command { Commands.positionExtension(it, position) }
     }
 
     fun selectDisplay(index: Int) {

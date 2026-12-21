@@ -154,9 +154,10 @@
 //!
 //! # 无线扩展屏
 //!
-//! 独立扩展屏会话在握手里指定分辨率，确认后再建屏，只有独立屏就绪才采集。支持的被控端在 Hello 后用
+//! 独立扩展屏会话在握手里指定分辨率和位置，确认后再建屏，只有独立屏就绪才采集。支持的被控端在 Hello 后用
 //! [`HostMsg::Extension`] 报告本会话的状态。报告了方向的独占扩展屏就绪后可用 [`ControllerMsg::OrientExtension`]
-//! 切换横竖屏，不改变长短边的像素数。旧控制端在普通桌面会话里用 [`ControllerMsg::Extend`]
+//! 切换横竖屏，不改变长短边的像素数。报告了位置时可用 [`ControllerMsg::PositionExtension`] 移到桌面的另一侧。
+//! 旧控制端在普通桌面会话里用 [`ControllerMsg::Extend`]
 //! 申请一块独立的桌面，开好后被控端自动切过去（照常发 [`HostMsg::Displays`]），把本机鼠标画进画面。
 //! 关闭时回到原来的视图，最后一个使用它的会话关闭或离开就撤屏。防窥优先，不能用扩展屏解除防窥。
 //!
@@ -297,9 +298,12 @@ pub enum HostMsg {
         /// 当前请求的方向，切换时随 starting 确认。旧版本、普通桌面和正方形屏幕省略。
         #[n(1)]
         landscape: Option<bool>,
-        /// 共用期间不能切换方向。
+        /// 共用期间不能切换方向或位置。
         #[cbor(n(2), skip_if = "is_false")]
         shared: bool,
+        /// 独立扩展屏的位置；省略表示不支持调整位置。
+        #[n(3)]
+        position: Option<crate::handshake::ExtensionPosition>,
     },
     /// 应用会话：选择时是可选窗口列表，选中后只报告该窗口。first_seq 是该窗口的首帧序号，
     /// 控制和视频通道独立到达，换窗口时不能把上一窗口的在途帧显示在新窗口里。
@@ -359,12 +363,12 @@ pub enum HostMsg {
         generation: u32,
     },
     /// 文件面板（见 [`crate::files`]）：开好了还是开不了。不认识的（对方版本新增的）是 `None`：跳过
-    #[n(28)]
+    #[n(-1)]
     FilePanel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FilePanelEvent>),
     /// 被控端在不在锁屏 / 登录界面（Windows 的安全桌面）。会话开始发一次，之后状态变了再发。
     /// `method`：旧版被控端按它自己保存的凭据给出打算用的方式。凭据现在存在控制端（按设备保存，
     /// 随 [`ControllerMsg::Unlock`] 发来），被控端不知道方式，新版发 `None`；控制端按自己的设置定
-    #[n(29)]
+    #[n(-2)]
     Lock {
         #[n(0)]
         locked: bool,
@@ -373,7 +377,7 @@ pub enum HostMsg {
     },
     /// 一次远程解锁的结果（自动的或控制端请求的，见 [`ControllerMsg::Unlock`]）。
     /// `ok` 为 false 时凭据不对或者被控端中途锁了回去；`method` 是这次用的方式
-    #[n(30)]
+    #[n(-3)]
     UnlockResult {
         #[n(0)]
         ok: bool,
@@ -1018,7 +1022,7 @@ pub struct DisplayInfo {
 }
 
 open_enum! {
-    /// 视频编码格式。控制端统一使用 WebCodecs（GPU 硬件解码）。编号和媒体包头里的一样（见 [`crate::media`]）
+    /// 视频编码格式。编号和媒体包头里的一样（见 [`crate::media`]）
     #[derive(Default)]
     pub enum Codec {
         /// H.264 Annex-B：兼容性最好，支持软件编码兜底
@@ -1026,8 +1030,10 @@ open_enum! {
         H264 = 0 => "h264",
         /// H.265/HEVC Annex-B：同画质约节省 30~40% 带宽（需要硬件编码器）
         H265 = 1 => "h265",
-        /// AV1 OBU：同画质约节省 40~50% 带宽（需要较新的 GPU）
+        /// AV1 Main，8 位 4:2:0，OBU（需要较新的 GPU）
         AV1 = 2 => "av1",
+        /// AV1 High，8 位 4:4:4，OBU。单独协商，支持 Main 不代表能解 High；只在用户选择真彩时请求
+        AV1High = 3 => "av1High",
     }
 }
 
@@ -1202,28 +1208,31 @@ pub enum ControllerMsg {
         #[n(1)]
         action: Annotation,
     },
+    /// 只在独占的独立扩展屏报告了位置后发送。不会移动物理屏。
+    #[n(23)]
+    PositionExtension(#[n(0)] crate::handshake::ExtensionPosition),
     /// 请被控端加一块虚拟显示器：没接显示器（或显示器关了电源）时补屏，也可以手动多开一块。
     /// 被控端不支持、或者已经到上限时不会加，并以 `VirtualDisplayFailed` 回原因
     /// （能加几块在握手的 `max_virtual_displays` 里说了）
-    #[n(23)]
+    #[n(-1)]
     AddVirtualDisplay,
     /// 请被控端把这个会话加的虚拟显示器还回去一块。`index` 是控制端看到的显示器序号，
     /// 只用于日志对账：被控端只记“这个会话加了几块”、不记具体是哪几块（虚拟显示器的
     /// 名字会被 Windows 重排），实际还的是该会话自己的一次加屏。会话已结束、或这个
     /// 会话没有可还的加屏时，以 `VirtualDisplayFailed` 回原因
-    #[n(24)]
+    #[n(-2)]
     RemoveVirtualDisplay {
         #[n(0)]
         index: u8,
     },
     /// 文件面板的开和关（见 [`crate::files`]）。不认识的（对方版本新增的）是 `None`：跳过
-    #[n(25)]
+    #[n(-3)]
     FilePanel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FilePanelRequest>),
     /// 请被控端解锁锁屏（见 [`HostMsg::Lock`]）。凭据存在控制端（按设备保存，Windows 上 DPAPI 加密），
     /// 走端到端加密的会话随这条消息发来，被控端只用、不存。结果以 [`HostMsg::UnlockResult`] 回：
     /// 不在锁屏、没带凭据时直接回结果。`order` 是要试的先后（控制端按它存的偏好和凭据排好）；
     /// `method` 是旧版控制端的字段（指定的那一种），也是 `order` 的第一个（给旧版被控端看）
-    #[n(26)]
+    #[n(-4)]
     Unlock {
         #[cbor(n(0), skip_if = "Option::is_none")]
         method: Option<UnlockMethod>,
@@ -1261,6 +1270,7 @@ impl ControllerMsg {
             | Self::Privacy { .. }
             | Self::Extend { .. }
             | Self::OrientExtension { .. }
+            | Self::PositionExtension(_)
             | Self::VirtualDisplay(_)
             | Self::AddVirtualDisplay
             | Self::RemoveVirtualDisplay { .. }
@@ -1834,14 +1844,17 @@ mod tests {
 
     #[test]
     fn codec_codes_match_the_media_header() {
-        for (c, id) in [(Codec::H264, 0), (Codec::H265, 1), (Codec::AV1, 2)] {
+        let codecs = [Codec::H264, Codec::H265, Codec::AV1, Codec::AV1High];
+        assert_eq!(Codec::KNOWN, codecs);
+        for (id, c) in codecs.into_iter().enumerate() {
+            let id = id as u32;
             assert_eq!(c.code(), id);
             assert_eq!(Codec::from_code(id), c);
             // CBOR 里的编号和媒体包头里的一样
             assert_eq!(minicbor::to_vec(c).unwrap(), [id as u8]);
         }
-        assert_eq!(Codec::from_code(3), Codec::Unknown(3));
-        assert_eq!(Codec::KNOWN, [Codec::H264, Codec::H265, Codec::AV1]);
+        assert_eq!(Codec::from_code(4), Codec::Unknown(4));
+        assert_eq!(serde_json::to_value(Codec::AV1High).unwrap(), "av1High");
     }
 
     /// 对方版本新增的编码格式、结束原因：认识的照用，不认识的留着原值，由收的一方决定怎么办

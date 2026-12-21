@@ -44,6 +44,7 @@ import {
   type Platform,
   type PrivacyState,
   type ExtensionState,
+  type ExtensionPosition,
   type VirtualDisplaySettings,
   type VirtualDisplayStatus,
   type GamepadSupport,
@@ -314,6 +315,7 @@ export class RemoteSession implements GamepadTarget {
   extensionState: ExtensionState | null = null;
   extension?: ExtensionChoice;
   extensionRotatable = false;
+  extensionPositionSupported = false;
   extensionShared = false;
   /** 对方能不能接本机的手柄（hello 之后对方会说）；对方不能接（手机、版本旧）、还没说时为 null：不发手柄 */
   gamepadState: GamepadSupport | null = null;
@@ -673,6 +675,7 @@ export class RemoteSession implements GamepadTarget {
     this.syncVirtualDisplay(null);
     this.restoreDisplayPending = !!this.virtualDisplayChoice;
     this.extensionRotatable = this.extensionShared = false;
+    this.extensionPositionSupported = false;
     // 手柄也是：对方说了能接才发
     this.gamepadState = null;
     this.gamepadDetail = null;
@@ -701,7 +704,10 @@ export class RemoteSession implements GamepadTarget {
           audio,
           view,
           privacy: this.mode === "desktop" && this.privacyWanted,
-          ...(this.extension && { extension: { width: this.extension.width, height: this.extension.height } }),
+          ...(this.extension && {
+            extension: { width: this.extension.width, height: this.extension.height },
+            extensionPosition: this.extension.position ?? "right",
+          }),
           ...(this.viewOnly && { viewOnly: true }),
           ...(this.application && { application: true }),
         },
@@ -1085,6 +1091,10 @@ export class RemoteSession implements GamepadTarget {
         this.extensionState = ev.state;
         this.extensionShared = !!ev.shared;
         this.extensionRotatable = typeof ev.landscape === "boolean" && !ev.shared;
+        this.extensionPositionSupported = ev.position !== undefined;
+        if (ev.state === "on" && ev.position) {
+          this.extension = { ...this.extension, position: ev.position };
+        }
         if (typeof ev.landscape === "boolean") {
           this.extension = { ...this.extension, ...oriented(this.extension, ev.landscape) };
         }
@@ -2039,6 +2049,12 @@ export class RemoteSession implements GamepadTarget {
     this.emit();
   }
 
+  setExtensionPosition(position: ExtensionPosition) {
+    if (!this.extension || !this.extensionPositionSupported || this.extensionShared || this.extensionState !== "on"
+      || this.sid === null || this.disposed || this.state !== "live" || this.extension.position === position) return;
+    this.command({ cmd: "positionExtension", sid: this.sid, position });
+  }
+
   /** 实际方向以被控端确认的为准，重连也用它。 */
   orientExtension(landscape: boolean) {
     if (!this.extension || !this.extensionRotatable || this.extensionState !== "on"
@@ -2179,7 +2195,11 @@ export class RemoteSession implements GamepadTarget {
    */
   private fitCodec() {
     const decoders = this.application ? store.get().webDecoders : store.get().decoders;
-    if (codecUsable(this.settings.codec, decoders, this.hostCodecs)) return;
+    if (codecUsable(this.settings.codec, decoders, this.hostCodecs)) {
+      // 已保存的真彩偏好等对方明确声明支持后才发送。
+      if (this.settings.codec === "av1High") this.refreshCodec();
+      return;
+    }
     this.updateSettings({ ...this.settings, codec: bestCodec(decoders, this.hostCodecs) });
   }
 
@@ -2192,7 +2212,8 @@ export class RemoteSession implements GamepadTarget {
     const s = { ...this.settings };
     // 握手、初始化和回退期间仍由 Worker 负责画面。只有收到 prepared 后才请求原生专属格式。
     const { nativeDecoders, webDecoders } = store.get();
-    if (!this.nativePrepared && nativeDecoders.includes(s.codec) && !webDecoders.includes(s.codec)) {
+    if ((s.codec === "av1High" && !codecUsable(s.codec, webDecoders, this.hostCodecs)) ||
+        (!this.nativePrepared && nativeDecoders.includes(s.codec) && !webDecoders.includes(s.codec))) {
       s.codec = bestCodec(webDecoders, this.hostCodecs);
     }
     // 游戏模式：让对方把光标画进画面里（本机指针锁定着、不显示，看到的就是对方真实的光标）。它跟着鼠标模式走，
