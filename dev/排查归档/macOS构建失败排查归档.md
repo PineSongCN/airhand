@@ -104,8 +104,9 @@ limited）"错误态，失败路径等于顺带验证；"已是最新"路径由�
   `AIRHAND_SERVER_FP=<64 位 hex 证书指纹>` 不变（同一台服务器、同一张证书、指纹不变；指纹取自客户端
   `config.toml` 的 trust 记录 `fp = ...`）。
 - 中转地址 2026-12-21 起统一为 `rd.aie.10000.wiki:4433`：CI Variables、`build-host.bat` /
-  `build-mac-arm64.sh` 默认值、`docs/building*.md`、仓库外的 `airhand-deploy.md` /
-  `airhand-build-pitfalls.md`（含 grep 自检模式）都已更新。
+  `build-mac-arm64.sh` 默认值、`docs/building*.md`、当时仓库外的 `airhand-deploy.md` /
+  `airhand-build-pitfalls.md`（含 grep 自检模式）都已更新；这两份文档 2026-12-21 已移入仓库并改名
+  `dev/私有/打包部署与安装流程.md` 与 `dev/排查归档/打包事故复盘-裸tauri-build烤错中转默认值.md`。
   **注意**：`config.toml` 里 `[[device]]` / `[[device_unlock]]` 的 `server` 字段按地址字符串匹配归属，
   改地址时必须把文件里**所有** `server = "..."` 出现处一起替换，否则已有配对/解锁记录会被当成属于旧服务器。
 - `client/src-tauri/tauri.macos.conf.json` 的 `signingIdentity` 是本地自签名证书名
