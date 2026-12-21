@@ -1892,11 +1892,19 @@ dialog::backdrop {
 /* 解锁设置对话框（"我的设备"、会话锁屏横幅打开）：卡片式布局，头脚固定、内容区内部滚动 */
 .dialog.device-unlock {
   width: min(560px, calc(100% - 40px));
-  max-height: min(86vh, 780px);
+  /* 用确定 height 而非 max-height：auto 高度的 flex column 容器里，.unlock-body 的 flex:1
+     basis 为 0，加上 OverlayScrollbars 的 viewport 固有高度也是 0，WKWebView 下内容区会整块塌缩。
+     取 min(视口比例上限, 内容理论总高度)，再用 max(80vh, ...) 兜底：折算比例小于 80vh 时提到 80vh，
+     既防超出屏幕、又不让内容少时过度拉伸。 */
+  height: max(80vh, min(86vh, 780px));
   padding: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+/* 加载失败时内容区只有一行错误文案，固定高度会留下大片空白 → 改回按内容自适应 */
+.dialog.device-unlock.failed {
+  height: auto;
 }
 .unlock-head {
   flex-shrink: 0;
@@ -1936,6 +1944,13 @@ dialog::backdrop {
 .unlock-close:hover:not(:disabled) {
   color: var(--bad);
   background: var(--bad-soft);
+}
+/* 聚焦态参考悬浮态的"底色+文字色"视觉，但换主色系（呼应全局 focus 的 --primary），
+   与悬浮的红底形成语义区分：红色=关闭的危险操作，主色=键盘焦点 */
+.unlock-close:focus-visible {
+  outline: none;
+  color: var(--primary);
+  background: var(--accent-soft);
 }
 /* 滚动交给 OverlayScrollbars：宿主被 OS 强制成行 flex + overflow:hidden，OS 还会把内联 padding:0
    写到它的滚动视口上，选择器赢不了——列布局和内边距放在自己包的 .unlock-body-inner 里。

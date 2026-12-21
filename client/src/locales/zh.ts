@@ -200,6 +200,7 @@ export default {
   "unlock.update": "更新",
   "unlock.save": "保存",
   "unlock.cancel": "取消",
+  "unlock.revert": "还原",
   "unlock.editPlaceholder": "请输入{name}",
   "unlock.editHint": "保存后将以加密形式存储，仅用于本机锁屏自动解锁。",
   "unlock.emptyHint": "尚未保存{name}，自动解锁时将无法使用该凭据。",

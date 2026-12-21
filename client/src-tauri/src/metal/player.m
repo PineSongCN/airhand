@@ -310,6 +310,16 @@ int64_t ah_metal_presented(void *player) {
 void ah_metal_close(void *player) {
     @autoreleasepool {
         AHMetalPlayer *p = (__bridge_transfer AHMetalPlayer *)player;
+        // 排空命令队列再释放纹理缓存：命令缓冲按提交顺序执行，等这个空 fence 完成意味着
+        // 此前所有命令缓冲及其 completed handler 都已执行完——handler 里持有 CVMetalTexture
+        // 的 keep 数组此刻已释放、纹理已析构。否则在途 handler 在 Metal 完成队列线程上释放
+        // 纹理时，会与这里的 cache 析构并发触碰同一个 CVBufferBacking，偶发
+        // CVMetalTextureCache::bufferBackingNotInUse 的 SIGSEGV。
+        if (p->queue) {
+            id<MTLCommandBuffer> fence = [p->queue commandBuffer];
+            [fence commit];
+            [fence waitUntilCompleted];
+        }
         if (p->cache) { CFRelease(p->cache); p->cache = NULL; }
         dispatch_async(dispatch_get_main_queue(), ^{
             [p->back removeFromSuperview];

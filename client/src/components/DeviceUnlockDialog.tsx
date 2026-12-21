@@ -5,7 +5,7 @@
 // 对话框是草稿态：顺序、自动解锁、凭据的改动都按"完成"才一次保存请求生效；"取消"恢复成上次保存的，
 // 关闭按钮 / Esc 直接关（草稿随卸载丢掉）。存了的凭据打码显示，按眼睛图标按需取明文
 // （deviceUnlockCreds，与解锁流程同源）展示。
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { OverlayScrollbarsComponent } from "overlayscrollbars-react";
 import "overlayscrollbars/styles/overlayscrollbars.css";
 import { api, type DeviceUnlockItem, type UnlockMethodPref } from "../lib/api";
@@ -43,7 +43,12 @@ export function DeviceUnlockDialog({ server, code, name, os, onClose }: {
   onClose: () => void;
 }) {
   const t = useT();
-  const ref = useRef<HTMLDialogElement>(null);
+  // dialog 挂载时同步 showModal：用 callback ref 在 DOM 插入的同一时刻打开，比放到父组件 effect 更早、
+  // 少一帧"已挂载但未 open"的中间态。内容区高度另由 .dialog.device-unlock 的 height 规则保证
+  // （见 styles.css，早期把高度塌缩误判成 showModal 时序问题，实测证明与此无关）。
+  const ref = useCallback((node: HTMLDialogElement | null) => {
+    if (node && !node.open) node.showModal();
+  }, []);
   const inputRef = useRef<HTMLInputElement>(null);
   const toastTimer = useRef(0);
   const [method, setMethod] = useState<UnlockMethodPref>("auto");
@@ -63,11 +68,6 @@ export function DeviceUnlockDialog({ server, code, name, os, onClose }: {
   const [plain, setPlain] = useState<{ password: string; pin: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-
-  useEffect(() => {
-    const d = ref.current;
-    if (d && !d.open) d.showModal();
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -305,7 +305,7 @@ export function DeviceUnlockDialog({ server, code, name, os, onClose }: {
   return (
     <dialog
       ref={ref}
-      className="dialog device-unlock"
+      className={`dialog device-unlock${phase === "failed" ? " failed" : ""}`}
       aria-labelledby="device-unlock-title"
       // 读取已存设置期间控件都禁用，告诉读屏软件先别念内容
       aria-busy={phase === "loading"}
@@ -422,7 +422,11 @@ export function DeviceUnlockDialog({ server, code, name, os, onClose }: {
           {dirty ? t("unlock.dirty") : t("unlock.clean")}
         </span>
         <span className="unlock-foot-actions">
+          {/* 还原：把草稿恢复到上次保存的样子，留在对话框里；取消：关闭对话框、丢弃草稿（同右上角 × / Esc） */}
           <button type="button" className="unlock-foot-btn ghost" disabled={!ready || saving || !dirty} onClick={revert}>
+            {t("unlock.revert")}
+          </button>
+          <button type="button" className="unlock-foot-btn ghost" disabled={saving} onClick={onClose}>
             {t("unlock.cancel")}
           </button>
           <button type="button" className="unlock-foot-btn unlock-done" disabled={!ready || saving} onClick={done}>

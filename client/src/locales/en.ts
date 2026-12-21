@@ -194,6 +194,7 @@ const en: Record<MsgKey, Msg> = {
   "unlock.update": "Update",
   "unlock.save": "Save",
   "unlock.cancel": "Cancel",
+  "unlock.revert": "Revert",
   "unlock.editPlaceholder": "Enter {name}",
   "unlock.editHint": "Saved encrypted; used only for local lock-screen auto unlock.",
   "unlock.emptyHint": "{name} isn't saved yet — auto unlock can't use it.",
