@@ -28,7 +28,8 @@ macOS 上门控掉之后 match 缺 `Unlock` 分支，直接 E0004。Windows x64 
 响应；属于产品行为决策，别静默吞掉 unless 确认过。修完后 macOS job 才能过，Publish 才会跑。
 
 > **后续（2026-12-21）**：已按 no-op 方案合入（commit 62c763a：`#[cfg(not(windows))] Request::Unlock(_) => {}`，
-> 参照 mobile 端先例），待手动触发 dev-release 在 CI 验证 macOS job 通过。
+> 参照 mobile 端先例）。dev-release run #10（构建 725168e）**macOS arm64 首次构建通过**，
+> 双平台产物随 `v0.5.6-rc.10` Pre-release 正常发布；`continue-on-error` 保险丝暂留继续观察。
 
 ## CI 历史与已排除/已修复的问题（按 run 顺序）
 
@@ -41,6 +42,7 @@ macOS 上门控掉之后 match 缺 `Unlock` 分支，直接 E0004。Windows x64 
 | 50722079658 | macOS Build 失败 | Build step 用 `tee` + 失败时 `::error::` 回传日志尾部（commit 7c1aebb）拿到真错误：上面的 E0004 |
 | 50729522200 | Publish 失败 | 解耦后首次运行（commit 2114701）：Prepare/Windows 成功、macos 仍卡 E0004（未阻塞），**Publish job 7 秒失败，没有发出 Release**。根因：`gh release create --target "$GITHUB_SHA"` 触发 GitHub API 的 workflow scope 强制检查（2023-11 起）——target 提交与默认分支 HEAD（fork 的 main，和 v2 差异含大量 workflow 文件改动）比较后要求 `workflows:write`，默认 GITHUB_TOKEN 拿不到（`workflows` 不能写进 permissions key，写了报 Invalid workflow file），403 "Resource not accessible by integration"，`contents:write`/`write-all` 均无效（cli/cli#9514 同款；issue 里验证去掉 `--target` 即可）。修复见下一行 commit |
 | 50731758225 | 成功 | 修复后首次运行（commit 2266638）：**`v0.5.4-rc.9` Pre-release 发布成功**（Windows 安装包 + SHA256SUMS.txt；macOS 按预期缺失，Release notes 已注明）。tag 重指验证通过（v0.5.4-rc.9 → 2266638）。修复内容：Publish 去掉 `--target`、每条 gh 命令加 `::error::` 注解（无日志权限时也能定位失败命令）、发布后用 API 把 tag 重指到构建提交（best-effort，失败仅 warning）；顺带修了 Cleanup 的 jq 转义 bug（原 `test()` 正则经 bash 展开出 `\.` 进 jq 字符串字面量属非法转义 → jq 解析失败，进程替换静默给空列表，清理从未生效；改为 `startswith("v<base>-rc.")` 前缀匹配 + 按 createdAt 排序） |
+| 50762298068 | 成功 | E0004 修复（62c763a）后首次手动触发（run #10，构建 725168e）：**macOS arm64 首次构建通过**（8.5 分钟），双平台产物 `v0.5.6-rc.10` Pre-release 发布成功（Windows 安装包 + macOS DMG + SHA256SUMS.txt）。base 为 0.5.6 是版本公式取 max(最近 tag, 源码版本) 的正常结果 |
 
 Windows x64 job 自 50715193256 起稳定成功。Publish job 自 2114701 起 `needs: [prepare, windows]`
 （macos `continue-on-error`），首个成功发布为 `v0.5.4-rc.9`（run 50731758225）。
@@ -90,7 +92,7 @@ limited）"错误态，失败路径等于顺带验证；"已是最新"路径由�
 **调试打包的方式**（按成本从低到高）：
 
 1. **本地复现（最便宜）**：Rust 编译错误（如本次 E0004）在 Mac 上 `cargo check` 秒级复现，不用碰 CI。
-2. **workflow_dispatch 手动触发**：给 dev-release.yml 加 `workflow_dispatch:` 后可在 Actions 页面点 "Run workflow" 调试构建，不用推提交。（尚未加；加的时候注意别造成两个 run 并行、同时发布两个 rc Release。）
+2. **workflow_dispatch 手动触发**：给 dev-release.yml 加 `workflow_dispatch:` 后可在 Actions 页面点 "Run workflow" 调试构建，不用推提交。（已于 `aeb09d1` 加上：dev-release 改为仅手动触发，并新增仓库根一键触发脚本 `trigger-dev-release.sh`；仍要注意别造成两个 run 并行、同时发布两个 rc Release。）
 3. **self-hosted runner（官方"不限量调试"的答案）**：自托管运行器**不计量分钟数、无配额限制**。可把调试用的 Mac 注册成 self-hosted runner（自定义 label），macOS job 直接在自己机器上跑。注意公共仓库上自托管 runner 有安全含义（任何能触发 workflow 的代码都会在你机器上跑）；本 fork 无外部 PR，风险可控。
 4. **详细日志与 CLI**：Secrets 配 `ACTIONS_STEP_DEBUG=true` / `ACTIONS_RUNNER_DEBUG=true` 输出详细日志；`gh run view --log`、`gh run rerun --failed`、`gh run watch`。
 5. **act**（本地 Docker 跑 workflow）不适合本项目：跑不了 macOS job。
