@@ -4,7 +4,6 @@ import { useEffect, useRef, useState } from "react";
 import { useT } from "../lib/i18n";
 import {
   comboTitle, formatCombo, isKeyCode, isModifierCode, keyLabel, MAX_CUSTOM_COMBOS, MAX_NAME, newId, sameComboKeys, withKey,
-  type CustomCombo,
 } from "../lib/custom-combos";
 import type { RemoteSession } from "../lib/session";
 import { store, useStore } from "../lib/store";
@@ -21,7 +20,7 @@ export function KeyCaps({ keys, platform }: { keys: string[]; platform?: string 
   );
 }
 
-type Recording = { editingId: string | null; keys: string[]; name: string };
+export type Recording = { editingId: string | null; keys: string[]; name: string };
 
 export function CustomShortcuts({ s, onSend }: { s: RemoteSession; onSend: () => void }) {
   const t = useT();
@@ -114,12 +113,18 @@ export function CustomShortcuts({ s, onSend }: { s: RemoteSession; onSend: () =>
 
 /**
  * 录入框：按下的键都记在这里（不进远程画面、不触发浏览器和全局快捷键）。
- * Enter 保存、Esc 取消；Tab 和其它键一样被录进组合。
+ * Enter 保存、Esc 取消；Tab 和其它键一样被录进组合。自定义快捷键和预设面板的编辑器都用它。
  */
-function Recorder({ rec, platform, others, onSave, onCancel }: {
+export function Recorder({ rec, platform, others, label, namePlaceholder, onSave, onCancel }: {
   rec: Recording;
+  /** 对方平台：键帽上的修饰键名字跟着它（Mac 上 Meta 显示 ⌘） */
   platform: string | null;
-  others: CustomCombo[];
+  /** 查重时和这些组合比（不含正在编辑的那条） */
+  others: { keys: string[] }[];
+  /** 录入框的无障碍名字，默认是"自定义快捷键" */
+  label?: string;
+  /** 名字输入框的占位符，默认是"名称（可选）" */
+  namePlaceholder?: string;
   onSave: (name: string, keys: string[]) => void;
   onCancel: () => void;
 }) {
@@ -158,7 +163,7 @@ function Recorder({ rec, platform, others, onSave, onCancel }: {
 
   return (
     <div
-      className="recorder" ref={boxRef} tabIndex={0} role="group" aria-label={t("session.customShortcuts")}
+      className="recorder" ref={boxRef} tabIndex={0} role="group" aria-label={label ?? t("session.customShortcuts")}
       onKeyDown={onKeyDown}
       // 点录制框的空白处（键帽、提示）回到录入状态；点在按钮、输入框上不算
       onPointerDown={(e) => {
@@ -178,7 +183,7 @@ function Recorder({ rec, platform, others, onSave, onCancel }: {
         className="text-input recorder-name"
         value={name}
         maxLength={MAX_NAME}
-        placeholder={formatCombo(keys, platform) || t("shortcuts.namePlaceholder")}
+        placeholder={formatCombo(keys, platform) || namePlaceholder || t("shortcuts.namePlaceholder")}
         onChange={(e) => setName(e.target.value)}
         // 名字里的按键不算快捷键；Enter 保存、Esc 取消（和录制区一致）
         onKeyDown={(e) => {

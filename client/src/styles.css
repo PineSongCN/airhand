@@ -1762,6 +1762,113 @@ kbd {
   opacity: 0.45;
   cursor: default;
 }
+
+/* 默认快捷键面板（设置页 → 快捷键）：三个平台各一套，行里能拖动改顺序 */
+.preset-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 4px 6px 2px;
+}
+.preset-tab {
+  flex: 1;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.preset-tab:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.preset-tab.active {
+  background: var(--seg-active);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.preset-tab:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+/* 预设编辑器复用了键盘面板的 dd-title / dd-foot，那里只在 .keys-menu 里有样式，设置页上下文补一份 */
+.preset-settings .dd-title {
+  padding: 6px 0 4px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.preset-settings .dd-foot {
+  padding: 0 0 8px;
+}
+.preset-editor {
+  display: flex;
+  flex-direction: column;
+}
+.preset-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px 6px 10px;
+  border-radius: var(--r);
+  font-size: 13px;
+  line-height: 1.45;
+  cursor: grab;
+}
+.preset-row:hover {
+  background: var(--hover);
+}
+.preset-row:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.preset-row.dragging {
+  opacity: 0.45;
+  cursor: grabbing;
+}
+/* 拖到这一行上半边：上边缘画一条落点线 */
+.preset-row.drop-before {
+  box-shadow: inset 0 2px 0 0 var(--primary);
+}
+.preset-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 一行四个按钮（↑ ↓ 编辑 删除）：一直占位但淡着，指到行上才清楚 */
+.preset-row .combo-actions {
+  gap: 0;
+  padding-right: 0;
+}
+.preset-row .combo-act {
+  width: 22px;
+  height: 24px;
+}
+/* 和自定义快捷键那些行一样：指到行上（或行内有焦点）时把操作按钮提亮，平时淡淡的 */
+.preset-row:hover .combo-actions,
+.preset-row:focus-within .combo-actions {
+  opacity: 1;
+}
+/* 列表末尾的空白也算落点：拖到最后一行下面就是挪到最后 */
+.preset-drop-tail {
+  height: 14px;
+  border-radius: var(--r);
+}
+.preset-drop-tail.over {
+  box-shadow: inset 0 -2px 0 0 var(--primary);
+}
+.preset-reset {
+  color: var(--text-2);
+}
+.preset-reset:hover {
+  color: var(--text);
+}
 /* 录入框：正在录一组自定义快捷键。小圆点呼吸 = "正在听你按键" */
 .recorder {
   margin: 4px 5px;

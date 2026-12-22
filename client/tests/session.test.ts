@@ -15,6 +15,10 @@ import { RemoteInput } from "../src/lib/input.ts";
 import { LocalCursor } from "../src/lib/cursor.ts";
 import { deviceModifierMap, sameDevice } from "../src/lib/devices.ts";
 import { cleanCustomCombos, loadCustomCombos, saveCustomCombos } from "../src/lib/custom-combos.ts";
+import {
+  DEFAULT_PRESET_COMBOS, loadPresetCombos, moveItem, presetPlatformFor, savePresetCombos,
+  type PresetCombos,
+} from "../src/lib/preset-combos.ts";
 import { defaultModifierMap, sameModifierMap, setModifierKind } from "../src/lib/modifier-map.ts";
 
 /** 沙箱里建的对象原型不同，按 JSON 比较 */
@@ -984,6 +988,11 @@ test("选路偏好随握手发送，下一次重连才生效并清空上次的�
   s.dispose();
 });
 
+/** 把一份 prefs 包装成 lib 认得的 localStorage 形状（预设的读写测试用） */
+function prefsStorage(prefs: Map<string, string>) {
+  return { getItem: (k: string) => prefs.get(k), setItem: (k: string, v: string) => prefs.set(k, v) };
+}
+
 function loadStore(prefs: Map<string, string>, extra: object = {}) {
   const source = fs.readFileSync(new URL("../src/lib/store.ts", import.meta.url), "utf8")
     .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
@@ -996,7 +1005,10 @@ function loadStore(prefs: Map<string, string>, extra: object = {}) {
       catch { return []; }
     },
     saveCustomCombos: (list: object) => prefs.set("airhand.customCombos", JSON.stringify(list)),
-    localStorage: { getItem: (k: string) => prefs.get(k), setItem: (k: string, v: string) => prefs.set(k, v) },
+    // 「常用快捷键」预设同理：默认三份内置的，改过的从 prefs 读回
+    loadPresetCombos: () => loadPresetCombos(prefsStorage(prefs)),
+    savePresetCombos: (combos: PresetCombos) => prefs.set("airhand.presetCombos", JSON.stringify(combos)),
+    localStorage: prefsStorage(prefs),
     api: {}, ...extra,
   });
 }
@@ -1126,6 +1138,77 @@ test("自定义快捷键存进 localStorage：写入立即可读，重新加载�
   assert.deepEqual(loadStore(prefs).get().customCombos, combos);
   prefs.set("airhand.customCombos", JSON.stringify([{ id: "b", name: "x", keys: [] }, "junk"]));
   assert.deepEqual(loadStore(prefs).get().customCombos, []);
+});
+
+test("「常用快捷键」预设存在 localStorage：改一套不动另外两套，重新加载能还原", () => {
+  const prefs = new Map<string, string>();
+  const store = loadStore(prefs);
+  // 没改过时三个平台都是内置的那一份
+  assert.deepEqual(store.get().presetCombos.windows, DEFAULT_PRESET_COMBOS.windows);
+  const win = store.get().presetCombos.windows;
+  store.setPresetCombos({ ...store.get().presetCombos, windows: [...win].reverse() });
+  assert.deepEqual(store.get().presetCombos.windows.map((c) => c.id), [...win].reverse().map((c) => c.id));
+  assert.deepEqual(store.get().presetCombos.mac, DEFAULT_PRESET_COMBOS.mac);
+  assert.ok(prefs.get("airhand.presetCombos")?.includes("win.altTab"));
+  assert.deepEqual(loadStore(prefs).get().presetCombos.windows, store.get().presetCombos.windows);
+});
+
+test("「常用快捷键」预设的脏数据：整套坏掉回内置，某一套坏掉只回那一套", () => {
+  const prefs = new Map<string, string>();
+  const storage = prefsStorage(prefs);
+  prefs.set("airhand.presetCombos", "not json");
+  const fallback = loadPresetCombos(storage);
+  assert.deepEqual(fallback.mac, DEFAULT_PRESET_COMBOS.mac);
+  // 回退内置时拷一份：模块级常量数组不能按引用进 store（原地改动会污染默认值）
+  assert.notEqual(fallback.windows, DEFAULT_PRESET_COMBOS.windows);
+  assert.deepEqual(fallback.windows, DEFAULT_PRESET_COMBOS.windows);
+  prefs.set("airhand.presetCombos", JSON.stringify({ windows: [], mac: [{ id: "x", name: "n", keys: [] }, "junk"] }));
+  const loaded = loadPresetCombos(storage);
+  assert.deepEqual(loaded.windows, DEFAULT_PRESET_COMBOS.windows);
+  assert.deepEqual(loaded.mac, DEFAULT_PRESET_COMBOS.mac);
+  assert.deepEqual(loaded.linux, DEFAULT_PRESET_COMBOS.linux);
+  // 只剩合法条目：重复的组合、非法的键码都被丢掉，留下的按存进来的顺序；
+  // 单个修饰键（内置的"开始菜单 Win"就是这种）要留下
+  prefs.set("airhand.presetCombos", JSON.stringify({
+    windows: [
+      { id: "a", name: "组合一", keys: ["ControlLeft", "KeyA"] },
+      { id: "b", name: "组合二", keys: ["ControlRight", "KeyA"] },
+      { id: "c", name: "开始菜单", keys: ["MetaLeft"] },
+      { id: "d", name: "超长的组合", keys: ["KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI"] },
+      { id: "e", name: "组合三", keys: ["MetaLeft", "KeyE"] },
+    ],
+  }));
+  assert.deepEqual(loadPresetCombos(storage).windows.map((c) => c.id), ["a", "c", "e"]);
+  // 没有 id 的条目回退成随机新 id（和自定义快捷键一致）：不会和列表里的显式 id 撞车
+  prefs.set("airhand.presetCombos", JSON.stringify({
+    windows: [
+      { id: "preset-1", name: "一", keys: ["ControlLeft", "KeyA"] },
+      { name: "二", keys: ["AltLeft", "KeyB"] },
+    ],
+  }));
+  const ids = loadPresetCombos(storage).windows.map((c) => c.id);
+  assert.equal(ids[0], "preset-1");
+  assert.ok(ids[1] && ids[1] !== "preset-1", "回退 id 不能和列表里的显式 id 撞车");
+});
+
+test("预设排序：上移下移就是换位置，越界不动", () => {
+  const list = [{ id: "1" }, { id: "2" }, { id: "3" }];
+  assert.deepEqual(moveItem(list, 0, 1).map((x) => x.id), ["2", "1", "3"]);
+  assert.deepEqual(moveItem(list, 2, 0).map((x) => x.id), ["3", "1", "2"]);
+  assert.deepEqual(moveItem(list, 1, 1), list);
+  // 越界的目标位置当没挪（拖到列表外面、按钮灰掉的那一头）
+  assert.deepEqual(moveItem(list, 0, -1), list);
+  assert.deepEqual(moveItem(list, 2, 9), list);
+  assert.equal(moveItem(list, 0, 1) === list, false, "挪动不能改到原来那份");
+});
+
+test("预设用哪一套：跟着对方平台，hello 之前按系统名称猜", () => {
+  assert.equal(presetPlatformFor("mac", ""), "mac");
+  assert.equal(presetPlatformFor("windows", "macOS 15.3"), "windows");
+  assert.equal(presetPlatformFor(null, "Windows 11 Pro"), "windows");
+  assert.equal(presetPlatformFor(null, "macOS 15.3"), "mac");
+  assert.equal(presetPlatformFor(null, "Ubuntu 24.04"), "linux");
+  assert.equal(presetPlatformFor(null, ""), "windows", "还不知道对方是什么系统时先按 Windows 显示");
 });
 
 test("系统快捷键默认仅全屏，窗口接管只属于当前连接，不能操作时也不占用本机快捷键", () => {
@@ -1485,6 +1568,7 @@ function storeHarness(api: object = {}) {
     api, sameDevice, decoderSupport,
     DEFAULT_PRESET: "balanced", TOOLBAR_EDGES: [], ENHANCE_LEVELS: [], SCROLL_STYLES: [],
     loadCustomCombos, saveCustomCombos,
+    loadPresetCombos: () => loadPresetCombos(), savePresetCombos,
   });
 }
 

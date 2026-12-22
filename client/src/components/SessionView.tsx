@@ -14,7 +14,7 @@ import {
 import { closeTab, fmtCode, openSession, toggleFullscreen } from "../lib/actions";
 import { watchLocalScreen } from "../lib/local-screen";
 import { ORIENTATIONS } from "../lib/connection-form";
-import { api, MOUSE_MODES, type MouseMode, type Platform } from "../lib/api";
+import { api, MOUSE_MODES, type MouseMode } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { LocalFiles } from "../lib/files";
 import { gamepads } from "../lib/gamepad";
@@ -65,6 +65,7 @@ import {
 } from "./Icons";
 import { Popover } from "./Popover";
 import { CustomShortcuts, KeyCaps } from "./CustomShortcuts";
+import { presetComboTitle, presetPlatformFor } from "../lib/preset-combos";
 import { DeviceUnlockDialog } from "./DeviceUnlockDialog";
 
 import { RouteIndicator } from "./Route";
@@ -100,58 +101,12 @@ export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: 
   return <div ref={ref} className={`canvas-host ${native ? "native" : ""} ${native && !s.annotating && s.zoom === 1 && scrollStyle !== "bar" ? "auto-scroll" : ""}`} />;
 }
 
-type Combo = { label: MsgKey; keys: string[] };
-
 /** 修饰键映射面板里的名字（本机的和对方的都用这一套：Ctrl / Alt / ⌘ / Shift） */
 const MODIFIER_LABEL: Record<ModifierKind, MsgKey> = {
   ctrl: "modifier.ctrl",
   alt: "modifier.alt",
   meta: "modifier.meta",
   shift: "modifier.shift",
-};
-
-const WINDOWS_COMBOS: Combo[] = [
-  { label: "combo.ctrlAltDel", keys: ["ControlLeft", "AltLeft", "Delete"] },
-  { label: "combo.winStart", keys: ["MetaLeft"] },
-  { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
-  { label: "combo.winD", keys: ["MetaLeft", "KeyD"] },
-  { label: "combo.winE", keys: ["MetaLeft", "KeyE"] },
-  { label: "combo.winR", keys: ["MetaLeft", "KeyR"] },
-  { label: "combo.winL", keys: ["MetaLeft", "KeyL"] },
-  { label: "combo.taskManager", keys: ["ControlLeft", "ShiftLeft", "Escape"] },
-  { label: "combo.altF4", keys: ["AltLeft", "F4"] },
-  { label: "combo.printScreen", keys: ["PrintScreen"] },
-];
-
-// Linux 桌面（GNOME / KDE 等）的常用快捷键
-const LINUX_COMBOS: Combo[] = [
-  { label: "combo.super", keys: ["MetaLeft"] },
-  { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
-  { label: "combo.superD", keys: ["MetaLeft", "KeyD"] },
-  { label: "combo.terminal", keys: ["ControlLeft", "AltLeft", "KeyT"] },
-  { label: "combo.altF2", keys: ["AltLeft", "F2"] },
-  { label: "combo.superL", keys: ["MetaLeft", "KeyL"] },
-  { label: "combo.altF4", keys: ["AltLeft", "F4"] },
-  { label: "combo.printScreen", keys: ["PrintScreen"] },
-];
-
-// macOS 的常用快捷键（Command 键在对方那边就是 MetaLeft）
-const MAC_COMBOS: Combo[] = [
-  { label: "combo.cmdTab", keys: ["MetaLeft", "Tab"] },
-  { label: "combo.spotlight", keys: ["MetaLeft", "Space"] },
-  { label: "combo.missionControl", keys: ["ControlLeft", "ArrowUp"] },
-  { label: "combo.forceQuit", keys: ["MetaLeft", "AltLeft", "Escape"] },
-  { label: "combo.cmdQ", keys: ["MetaLeft", "KeyQ"] },
-  { label: "combo.lockMac", keys: ["ControlLeft", "MetaLeft", "KeyQ"] },
-  { label: "combo.screenshotMac", keys: ["MetaLeft", "ShiftLeft", "Digit5"] },
-];
-
-/** 被控端平台对应的快捷键。hello 之前不知道平台，按系统名称猜（Windows 报告 "Windows 11 ..."，macOS 报告 "macOS 15.3"） */
-const combosFor = (platform: Platform | null, os: string) => {
-  if (platform === "mac") return MAC_COMBOS;
-  if (platform === "linux") return LINUX_COMBOS;
-  if (platform === "windows") return WINDOWS_COMBOS;
-  return os === "" || /windows/i.test(os) ? WINDOWS_COMBOS : /^macos/i.test(os) ? MAC_COMBOS : LINUX_COMBOS;
 };
 
 type Menu =
@@ -186,6 +141,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const [unlockSettings, setUnlockSettings] = useState(false);
   // 键盘面板分两页：快捷键（发送动作）和设置（接管模式、修饰键映射）
   const [keysTab, setKeysTab] = useState<"shortcuts" | "settings">("shortcuts");
+  // 「快捷键」页那一列永远发往当前被控端：固定用主机平台那套预设（默认快捷键面板在主设置页里配置，见 PresetCombosPanel）
+  const hostPresetPlatform = presetPlatformFor(s.hostPlatform, s.hostOs);
+  const presets = useStore((st) => st.presetCombos)[hostPresetPlatform];
   // 标签条上左右方向键换页并移动焦点，Home / End 到首 / 末标签
   const onKeysTabKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     const next = e.key === "ArrowLeft" || e.key === "ArrowRight"
@@ -516,9 +474,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
                           <div key="shortcuts" className="keys-pane" role="tabpanel" id="keys-pane-shortcuts"
                             aria-labelledby="keys-tab-shortcuts" tabIndex={0}>
                             <div className="dd-title">{t("session.presets")}</div>
-                            {combosFor(s.hostPlatform, s.hostOs).map((c) => (
+                            {presets.map((c) => (
                               <button
-                                key={c.label}
+                                key={c.id}
                                 className="dd-item combo"
                                 onClick={() => {
                                   s.sendCombo(c.keys);
@@ -526,7 +484,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
                                   s.focus();
                                 }}
                               >
-                                <span>{t(c.label)}</span>
+                                <span>{presetComboTitle(c, s.hostPlatform)}</span>
                                 <KeyCaps keys={c.keys} platform={s.hostPlatform} />
                               </button>
                             ))}

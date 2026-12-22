@@ -11,6 +11,7 @@ import { fmtCode, sameDevice } from "./devices";
 import { ENHANCE_LEVELS, type EnhanceLevel } from "./enhance";
 import { SCROLL_STYLES, type ScrollStyle } from "./scroll-style";
 import { DEFAULT_PRESET, type PresetId } from "./presets";
+import { loadPresetCombos, savePresetCombos, type PresetCombos } from "./preset-combos";
 import type { DesktopMode, RemoteSession } from "./session";
 import type { TerminalSession } from "./terminal";
 import { TOOLBAR_EDGES, type ToolbarEdge } from "./toolbar";
@@ -25,7 +26,7 @@ export const isDesktop = (s: Session): s is RemoteSession => s.kind === "desktop
 export type View = "home" | "grid" | "settings" | string;
 
 /** 设置页的各部分 */
-export type SettingsSection = "general" | "host" | "server" | "updates" | "about";
+export type SettingsSection = "general" | "host" | "server" | "shortcuts" | "updates" | "about";
 
 /** 主页上"连接"里正在输入的内容（切到别的标签再回来时还在） */
 export interface Draft {
@@ -130,6 +131,8 @@ interface State {
   scrollStyle: ScrollStyle;
   /** 自定义快捷键（本机偏好，见 custom-combos.ts）：发送快捷键面板里点一下就发给对方 */
   customCombos: CustomCombo[];
+  /** 「常用快捷键」那一列预设（本机偏好，见 preset-combos.ts）：按被控端平台各一套，可在主设置页「快捷键」里改 */
+  presetCombos: PresetCombos;
 }
 
 const MAX_RECENT = 8;
@@ -257,6 +260,7 @@ let state: State = {
   softwareCursor: loadToggle(SOFTWARE_CURSOR_KEY, injected.__AIRHAND_SOFTWARE_CURSOR__, false),
   scrollStyle: loadScrollStyle(),
   customCombos: loadCustomCombos(),
+  presetCombos: loadPresetCombos(),
 };
 
 const listeners = new Set<() => void>();
@@ -448,6 +452,11 @@ export const store = {
   setCustomCombos: (customCombos: CustomCombo[]) => {
     saveCustomCombos(customCombos);
     set({ customCombos });
+  },
+  /** 「常用快捷键」预设：整份记下（本机偏好，所有会话的面板共用） */
+  setPresetCombos: (presetCombos: PresetCombos) => {
+    savePresetCombos(presetCombos);
+    set({ presetCombos });
   },
 
   // ── 标签 ──

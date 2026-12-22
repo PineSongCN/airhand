@@ -4,6 +4,7 @@
 // * 本机（桌面版）：被控端的选项（开机自动启动、结束远程后锁屏、允许远程终端……）、控制码和配对码的更换、忘掉配对过的设备。
 //   以前这些都在托盘菜单里；
 // * 服务器：连接状态、地址和证书指纹（桌面版可以改）；
+// * 快捷键：会话里「默认快捷键面板」用哪套预设（Windows / macOS / Linux），存在本机；
 // * 更新（桌面版，有更新源的构建才有）；
 // * 关于：版本、GitHub 仓库、配置文件、快捷键、卸载（macOS）、退出 Airhand。
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
@@ -26,6 +27,7 @@ import {
   IconDownload,
   IconImage,
   IconInfo,
+  IconKeyboard,
   IconLogOut,
   IconMonitor,
   IconMoon,
@@ -40,6 +42,8 @@ import {
 } from "./Icons";
 import { Logo } from "./Logo";
 import { PairingCode } from "./PairingCode";
+import { PresetCombosPanel, PresetPlatformTabs } from "./PresetCombosPanel";
+import type { PresetPlatform } from "../lib/preset-combos";
 import { ToolbarPositionPicker } from "./SessionToolbar";
 import { RoutePreference } from "./Route";
 import { WallpaperPicker } from "./Wallpaper";
@@ -49,6 +53,7 @@ const SECTIONS: { id: SettingsSection; label: MsgKey; icon: typeof IconSettings 
   { id: "general", label: "settings.general", icon: IconSettings },
   { id: "host", label: "settings.host", icon: IconMonitor },
   { id: "server", label: "settings.server", icon: IconServer },
+  { id: "shortcuts", label: "settings.shortcuts", icon: IconKeyboard },
   { id: "updates", label: "settings.updates", icon: IconDownload },
   { id: "about", label: "settings.about", icon: IconInfo },
 ];
@@ -111,6 +116,7 @@ export function SettingsView() {
           {section === "general" && <GeneralPage />}
           {section === "host" && host && <HostPage host={host} />}
           {section === "server" && <ServerPage />}
+          {section === "shortcuts" && <ShortcutsPage />}
           {section === "updates" && update && <UpdatesPage u={update} />}
           {section === "about" && <AboutPage />}
         </div>
@@ -1101,6 +1107,26 @@ function ServerForm({ original, onCancel, onSaved }: {
         </button>}
       </div>
     </form>
+  );
+}
+
+// ───────────────────────── 快捷键 ─────────────────────────
+
+/** 会话里「默认快捷键面板」的编辑入口：按平台各一套预设，存在本机（store.presetCombos → localStorage） */
+function ShortcutsPage() {
+  const t = useT();
+  const [platform, setPlatform] = useState<PresetPlatform>("windows");
+  const keyPlatform = platform === "mac" ? "mac" : platform === "linux" ? "linux" : null;
+  return (
+    <>
+      <h1 className="page-title">{t("settings.shortcuts")}</h1>
+      <Group>
+        <div className="row stack preset-settings">
+          <PresetPlatformTabs value={platform} onChange={setPlatform} />
+          <PresetCombosPanel platform={platform} keyPlatform={keyPlatform} />
+        </div>
+      </Group>
+    </>
   );
 }
 
