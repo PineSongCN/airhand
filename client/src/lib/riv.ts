@@ -75,7 +75,11 @@ export class RivDecoder {
     return end < data.length ? { codec: this.codec, width: w, height: h, key: !!view.getUint32(16, true), data: data.subarray(end) } : null;
   }
 
-  /** 仅在整条记录就绪后绘制。桌面单独更新时，仍叠上上一次解码的视频窗口。 */
+  /**
+   * 仅在整条记录就绪后绘制。记录声明了视频窗口（`w > 0`）但这条不带新的视频数据时，
+   * 沿用上一次解码的画面；窗口矩形没了（`w === 0`）就按上游约定撤掉叠加层
+   * （riv-hybrid 的 `CANVAS_HEADER`：「No video rectangle removes the overlay」）。
+   */
   present(frame?: VideoImage): VideoImage {
     const { width, height, patch, video: { w, h, x, y } } = this;
     if (frame) {
@@ -86,15 +90,33 @@ export class RivDecoder {
       }
     }
     if (frame || !w) this.close();
-    if (frame && w === width && h === height) return frame;
+    // 视频铺满整个桌面、这条记录又没有无损增量：无损层会被完全盖住，不必合成，
+    // 直接把解码结果交给调用方。调用方接管这一帧（画下一帧时 close 它），
+    // 所以这里不能把它留作 overlay。
+    if (frame && w === width && h === height && !patch) return frame;
     if (frame) this.overlay = frame;
     if (w && !this.overlay) throw new Error("missing RIV video window");
-    this.ctx ??= new OffscreenCanvas(width, height).getContext("2d", { alpha: false });
+    // 带无损增量的全屏视频记录仍要把增量落进画布：之后只更新桌面的记录才有正确的底图，
+    // 否则局部增量会贴到一块没建过的空白画布上。
+    const ctx = this.canvas();
+    if (patch) {
+      ctx.putImageData(new ImageData(patch.pixels, patch.w, patch.h), patch.x, patch.y);
+      this.patch = undefined;
+    }
+    if (this.overlay) ctx.drawImage(this.overlay, x, y);
+    return ctx.canvas;
+  }
+
+  /**
+   * 画布按需创建，包头尺寸变了就重建：旧的内容和旧的视频窗口都不再对得上。
+   * 宿主缩放时会发关键帧、播放器会新建解码器，这里只是兜底。
+   */
+  private canvas(): OffscreenCanvasRenderingContext2D {
+    const { width, height } = this;
+    if (this.ctx && this.ctx.canvas.width === width && this.ctx.canvas.height === height) return this.ctx;
+    this.ctx = new OffscreenCanvas(width, height).getContext("2d", { alpha: false });
     if (!this.ctx) throw new Error("no RIV canvas");
-    if (patch) this.ctx.putImageData(new ImageData(patch.pixels, patch.w, patch.h), patch.x, patch.y);
-    this.patch = undefined;
-    if (this.overlay) this.ctx.drawImage(this.overlay, x, y);
-    return this.ctx.canvas;
+    return this.ctx;
   }
 
   close() {

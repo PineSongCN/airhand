@@ -253,12 +253,27 @@ pub(crate) fn riv_decoder() -> console::DecodeFrame {
     let decoder = std::sync::Mutex::new(None::<CanvasDecoder>);
     Arc::new(move |header, packet, out| {
         let (w, h) = (usize::from(header.width), usize::from(header.height));
-        if w > 3840 || w * h > 3840 * 2160 {
+        // 和 WebView 那边（client/src/lib/riv.ts 的 apply）用同一套边界。Size::new 也会拦，
+        // 但那样日志里分不清是尺寸不对还是记录本身坏了，所以这里先拦先记。
+        if w == 0 || h == 0 || w > 3840 || h > 2304 || w * h > 3840 * 2160 {
+            tracing::debug!(width = w, height = h, "rejected a RIV packet with an out-of-range size");
             return;
         }
         let start = out.len();
         let result = Size::new(w, h).and_then(|size| {
-            let mut decoder = decoder.lock().unwrap();
+            // 解码任务里 panic 会毒化这把锁。恢复它、把解码器丢掉，等下一个关键帧重建。
+            // 当前写循环碰到 JoinError 就停了（见 airhand-link 的 console 写循环），所以这条分支
+            // 眼下走不到；留着是为了将来写循环改成「出错也继续」时，不会每个包都重复 panic、
+            // 把日志刷满——每来一个包都要走一遍中毒分支。
+            let mut decoder = match decoder.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    warn!("discarding a RIV decoder after a panic");
+                    let mut guard = poisoned.into_inner();
+                    *guard = None;
+                    guard
+                }
+            };
             if header.key {
                 let prefix = packet.get(..HEADER).ok_or(ErrorKind::UnexpectedEof)?;
                 let video = Session::parse(prefix)?
@@ -370,11 +385,14 @@ mod tests {
     fn riv_native_decoder_emits_a_patch_and_keeps_bad_records_out_of_the_webview() {
         use airhand_proto::{media::VideoHeader, session::Codec};
         use base64::{Engine, engine::general_purpose::STANDARD};
-        // 与 client/tests/riv.test.ts 共用的两条记录：独立黑屏、需要视频窗口的增量。
+        // 与 client/tests/riv.test.ts 共用的记录：独立黑屏 → 视频窗口 → 无损增量。
         let key = STANDARD
             .decode(
                 "AAAAAAAAAAcBQAEAAB4EmnXZUAAAAAEAAAAAAQAAAAEDADSfOSUEox2zxgEAAAAEf6nbgQEAAABamkfB",
             )
+            .unwrap();
+        let window = STANDARD
+            .decode("AAAAAgAAAAEGAMAAgACAAIAAAAAAAAAAAAAAAAABZ0LAFIxoIESagICAg8IhGoAAAAABaM48gAAAAAFluAAECf//+HooAAgkeTFycnJycnJ1i66666666666666666666666666666666666666666666666666666668JKTZkI=")
             .unwrap();
         let edit = STANDARD.decode("AAAAAwAAAAEGAMAAgACAAIAAAAACAQAAACgAAAACAQAE7+X+GQr4X4OC5cEhEQAADALA6VnQ9K+HxBGE+xPfyLQCNDZQtQ==").unwrap();
         let mut h = VideoHeader {
@@ -398,9 +416,41 @@ mod tests {
         out.truncate(1);
         decode(&h, &key[..key.len() - 1], &mut out);
         assert_eq!(out, [42]);
+        // 跳着喂（没有窗口就要增量）只能被拒，这条不是日常路径
         h.key = false;
         decode(&h, &edit, &mut out);
         assert_eq!(out, [42]);
+
+        // 日常串流的主体路径：窗口 → 增量。增量依赖前面的窗口，所以 decode_into(false, …)
+        // 的成功分支要按顺序喂完整才测得到。
+        // 画布包头：无损增量矩形（dx dy dw dh）、视频窗口矩形（x y w h），各 u16 小端
+        let canvas = |out: &[u8]| {
+            let v = &out[1..1 + riv_hybrid::CANVAS_HEADER];
+            let u16 = |i: usize| u16::from_le_bytes([v[i], v[i + 1]]);
+            (u16(0), u16(2), u16(4), u16(6), u16(8), u16(10), u16(12), u16(14))
+        };
+        h.seq = 2;
+        decode(&h, &window, &mut out);
+        assert_eq!(
+            canvas(&out),
+            (0, 0, 0, 0, 192, 128, 128, 128),
+            "桌面没变，窗口在 192,128、128×128"
+        );
+        assert!(
+            out.len() > 1 + riv_hybrid::CANVAS_HEADER,
+            "窗口记录还要带上视频单元，不能是空的"
+        );
+        out.truncate(1);
+        h.seq = 3;
+        decode(&h, &edit, &mut out);
+        let (dx, dy, dw, dh, x, y, w, vh) = canvas(&out);
+        assert!((dx, dy) != (0, 0) || dw > 0 || dh > 0, "增量要落进画布");
+        assert_eq!((x, y, w, vh), (192, 128, 128, 128), "视频窗口沿用上一条");
+        assert_eq!(
+            out.len(),
+            1 + riv_hybrid::CANVAS_HEADER + usize::from(dw) * usize::from(dh) * 4,
+            "这条记录没有新的视频单元"
+        );
     }
 
     #[test]

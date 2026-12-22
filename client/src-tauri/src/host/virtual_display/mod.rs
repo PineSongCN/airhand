@@ -1366,11 +1366,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn stale_names_in_the_virtual_order_are_dropped_oldest_first() {
-        let mut order = Vec::new();
         let cur = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
         // 桌面上 2 块，历史里堆了 ORDER_KEEP + 3 个消失的名字：丢最早的 3 个
-        order = (0..ORDER_KEEP + 3).map(|i| format!("gone{i}")).collect();
+        let mut order = (0..ORDER_KEEP + 3).map(|i| format!("gone{i}")).collect::<Vec<_>>();
         order.push("on".into());
         order.push("mid".into());
         let kept = merge_virtual_order(&mut order, &cur(&["on", "mid"]));

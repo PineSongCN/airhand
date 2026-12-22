@@ -67,7 +67,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::controller::{
     ClipboardSync, Command, ConnectOptions, ControllerService, Frontend, HostOnline, SessionEvent,
@@ -256,6 +256,29 @@ fn file_message(req: u32, r: Result<&[u8], FileError>) -> Bytes {
     Bytes::from(b)
 }
 
+/// 剪贴板的公告和文件面板的公告都取不到时报哪条原因：
+/// 会话没了（`NoSession`）最要紧，两条里有一条是它就报它——这时让用户「重新复制」没有意义；
+/// 都是 `Failed` 就把两句拼一起；别的报第一条。
+fn merge_problems(first: Problem, second: Problem) -> Problem {
+    match (first, second) {
+        (Problem::NoSession, _) | (_, Problem::NoSession) => Problem::NoSession,
+        (Problem::Failed { detail: d1 }, Problem::Failed { detail: d2 }) => {
+            Problem::failed(format!("{d1}; {d2}"))
+        }
+        (first, _) => first,
+    }
+}
+
+/// 公告取不到时界面上该说哪一句：会话没了是「连接断了」，公告换了才是「请重新复制」。
+/// 原因记进日志，界面上只能说其中一句。
+fn offer_problem(e: Problem) -> FileError {
+    debug!(?e, "the clipboard or the file panel offer is gone");
+    match e {
+        Problem::NoSession => FileError::Closed,
+        _ => FileError::Expired,
+    }
+}
+
 /// 控制台 → 服务的命令
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -424,8 +447,16 @@ where
             let (msg, _permit) = tokio::select! {
                 m = rx.recv() => match m {
                     Some(m) => match m.prepare().await {
-                        Ok((msg, permit)) => (msg, Some(permit)),
-                        Err(_) => return,
+                        Ok(Some((msg, permit))) => (msg, Some(permit)),
+                        // 这一帧畸形，丢掉就好，后面的帧照常写。
+                        Ok(None) => continue,
+                        // 展开一帧本身失败（例如解码任务 panic 毒化了锁）：再写下去只会反复
+                        // 失败。按 serve 的契约，返回就是停掉这个控制台的服务、断开它的会话——
+                        // 和原来一样，区别只在于日志里要有原因，而不是无声无息地断开。
+                        Err(e) => {
+                            warn!(?e, "the console writer stopped expanding queued frames");
+                            return;
+                        }
                     },
                     None => return,
                 },
@@ -534,21 +565,32 @@ struct Queued {
 impl Queued {
     /// 队列只存压缩包。轮到写本机 WebSocket 才展开一帧，不阻塞 QUIC 读循环，
     /// 也不会有多个解码任务乱序写同一份参考图。
-    async fn prepare(self) -> Result<(WsMessage, OwnedSemaphorePermit), tokio::task::JoinError> {
+    ///
+    /// `Ok(None)`：这一帧自己坏了（头畸形），丢掉即可，写循环照常服务后面的帧。
+    /// `Err`：展开一帧这件事本身失败（例如解码任务 panic 毒化了锁），再写下去只会反复失败。
+    async fn prepare(self) -> Result<Option<(WsMessage, OwnedSemaphorePermit)>> {
         let message = match (self.message, self.decode) {
             (WsMessage::Binary(b), Some((header, decode))) => {
+                // ch 后是已经通过 VideoHeader::decode 的媒体包，包括可选扩展。
+                // 长度不合法就丢这一帧：让 panic 出去会毒化解码器那边的锁，之后每个包都失败。
+                let split = match b.get(4..).and_then(airhand_proto::media::header_len) {
+                    Some(len) => 4 + len,
+                    None => {
+                        debug!("dropping a media packet whose header length is malformed");
+                        return Ok(None);
+                    }
+                };
                 tokio::task::spawn_blocking(move || {
-                    // ch 后是已经通过 VideoHeader::decode 的媒体包，包括可选扩展。
-                    let split = 4 + airhand_proto::media::header_len(&b[4..]).unwrap();
                     let mut out = b[..split].to_vec();
                     decode(&header, &b[split..], &mut out);
                     WsMessage::Binary(out.into())
                 })
-                .await?
+                .await
+                .map_err(|e| anyhow!("expanding a queued video packet failed: {e}"))?
             }
             (other, _) => other,
         };
-        Ok((message, self.permit))
+        Ok(Some((message, self.permit)))
     }
 }
 
@@ -937,17 +979,7 @@ impl Console {
                     Ok(o) => o,
                     Err(e1) => match self.svc.panel_files(sid, clip) {
                         Ok(o) => o,
-                        // 两条都不给：都是 Failed 就把两句原因拼一起，别的报第一条
-                        //（只报面板那条会误导排障，比如会话根本不存在时）
-                        Err(e2) => {
-                            let e = match (e1, e2) {
-                                (Problem::Failed { detail: d1 }, Problem::Failed { detail: d2 }) => {
-                                    Problem::failed(format!("{d1}; {d2}"))
-                                }
-                                (first, _) => first,
-                            };
-                            return self.out.reply(req.id, Err(e));
-                        }
+                        Err(e2) => return self.out.reply(req.id, Err(merge_problems(e1, e2))),
                     },
                 };
                 let out = self.out.clone();
@@ -982,7 +1014,10 @@ impl Console {
                         None => self
                             .svc
                             .remote_files(sid, clip)
-                            .or_else(|_| self.svc.panel_files(sid, clip))
+                            .or_else(|e1| {
+                                self.svc.panel_files(sid, clip).map_err(|e2| merge_problems(e1, e2))
+                            })
+                            .map_err(offer_problem)
                             .map(|o| {
                                 let f = Arc::new(tokio::sync::Mutex::new(o.open(path, size, mtime)));
                                 remote.insert((sid, file), f.clone());
@@ -992,10 +1027,12 @@ impl Console {
                 };
                 let out = self.out.clone();
                 self.tasks.spawn(async move {
-                    let Ok(f) = opened else {
-                        let _ =
-                            out.push(WsMessage::Binary(file_message(r, Err(FileError::Expired))));
-                        return;
+                    let f = match opened {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let _ = out.push(WsMessage::Binary(file_message(r, Err(e))));
+                            return;
+                        }
                     };
                     let mut f = f.lock().await;
                     f.seek(offset);
@@ -1288,13 +1325,63 @@ mod tests {
             // 控制端已解密并去掉媒体包的四字节长度前缀。
             ui.packet(frame(&h.encode(), &[&[seq as u8]])[4..].to_vec())
                 .unwrap();
-            let (WsMessage::Binary(b), _) = rx.recv().await.unwrap().prepare().await.unwrap()
+            let Some((WsMessage::Binary(b), _)) = rx.recv().await.unwrap().prepare().await.unwrap()
             else {
                 panic!()
             };
             assert_eq!(&b[..4], &37u32.to_le_bytes());
             assert_eq!(&b[4..], &frame(&h.encode(), &[&[expected]])[4..]);
         }
+    }
+
+    /// 头畸形的包只丢自己，不能 panic（panic 会毒化解码器那边的锁，之后每个包都失败）。
+    /// [`ConsoleUi::packet`] 入队前已经用 `VideoHeader::decode` 校验过头，所以这里直接构造
+    /// 一条没校验过的：守住 `prepare` 自己的契约——畸形头是丢帧，不是崩溃。
+    #[tokio::test]
+    async fn a_malformed_media_header_only_drops_its_own_frame() {
+        use airhand_proto::media::frame;
+        let budget = Arc::new(Semaphore::new(2));
+        let mut permits = Vec::new();
+        for _ in 0..2 {
+            permits.push(budget.clone().acquire_owned().await.unwrap());
+        }
+        let mut permits = permits.into_iter();
+        let h = VideoHeader { seq: 7, codec: Codec::Riv, key: true, ..Default::default() };
+        let decode: DecodeFrame = Arc::new(|_h, bytes, out| {
+            assert_eq!(bytes, &[7]);
+            out.push(7);
+        });
+        let mut queued = |bytes: Vec<u8>| Queued {
+            message: WsMessage::Binary(Bytes::from(bytes)),
+            permit: permits.next().unwrap(),
+            decode: Some((h, decode.clone())),
+        };
+        let good = frame(&h.encode(), &[&[7u8]]);
+        // 媒体包头里的长度字节小于一个头（airhand_proto::media::HEADER_LEN），header_len 认不出来
+        let mut bad = vec![0u8; 4];
+        bad.extend_from_slice(&good[4..]);
+        bad[4 + 3] = 1;
+        assert!(queued(bad).prepare().await.unwrap().is_none(), "畸形头丢掉这一帧就够了");
+        let Some((WsMessage::Binary(b), _)) = queued(good.clone()).prepare().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(&b[..], &good[..], "后面的帧照常展开");
+    }
+
+    /// 公告都取不到时报哪条原因：会话没了最要紧（这时让用户「重新复制」没有意义），
+    /// 都是 `Failed` 才把两句拼一起。`remote_files`/`panel_files` 只会给出 `NoSession` 和
+    /// `Failed`（见 `controller/mod.rs`），所以 [`offer_problem`] 压成两句话的映射是封闭的。
+    #[test]
+    fn a_gone_session_outweighs_a_stale_offer() {
+        let failed = |d: &str| Problem::failed(d);
+        assert_eq!(merge_problems(Problem::NoSession, failed("panel")), Problem::NoSession);
+        assert_eq!(merge_problems(failed("clip"), Problem::NoSession), Problem::NoSession);
+        assert_eq!(merge_problems(Problem::NotConnected, Problem::NoSession), Problem::NoSession);
+        assert_eq!(merge_problems(failed("clip"), failed("panel")), failed("clip; panel"));
+        assert_eq!(merge_problems(failed("clip"), Problem::HostEnded), failed("clip"));
+        // 界面上只能说两句：会话没了是「连接断了」，公告换了才是「请重新复制」
+        assert_eq!(offer_problem(Problem::NoSession), FileError::Closed);
+        assert_eq!(offer_problem(failed("no longer available")), FileError::Expired);
     }
 
     #[tokio::test]

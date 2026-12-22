@@ -3,7 +3,7 @@
 //
 // 本地缩小或开启画面增强时，按显示大小在显卡上重采样、按需锐化（见 enhance.ts）。
 // 最后一帧留着：显示区域变了、开关增强时画面静止也能马上重画。
-import type { Codec } from "./api";
+import type { Codec, UndecodableScope } from "./api";
 import type { AvSync } from "./avsync";
 import { annexBToAvc, avcC, codecString, h264NeedsAvc, markH264NeedsAvc } from "./codec.ts";
 import { enhance as enhanceFrame, renderPlan, type Area, type EnhanceLevel } from "./enhance.ts";
@@ -26,7 +26,7 @@ interface VideoOptions {
   ctx: OffscreenCanvasRenderingContext2D;
   sync: AvSync;
   requestKeyframe(): void;
-  unsupported(codec: Codec, rivVideo?: Codec): void;
+  unsupported(codec: Codec, rivVideo?: Codec, scope?: UndecodableScope): void;
   recovered(): void;
   /** 画面的大小（像素）变了 */
   resized(w: number, h: number): void;
@@ -187,18 +187,27 @@ export class VideoPlayer {
     if (this.rivPending !== null || this.timer !== undefined || !this.queue.length) return;
     this.timer = setTimeout(this.pump, Math.max(0, this.queue[0].due - performance.now()));
   }
+  /**
+   * 排着的画面马上显示。有在途的 RIV 视频单元时排不空也不能排空：RIV 串行提交，
+   * 再塞一条会动到同一份参考图。那一条出图时 output 里的 pump 会接上，
+   * 一直不出图则由 watchOutput 的看门狗收尾，所以只是有界的延迟，不会卡死。
+   */
   flush() {
     for (const v of this.queue) v.due = 0;
     this.pump();
   }
 
-  private unsupported(codec: Codec) {
+  /**
+   * 本机解不出来。`scope` 见 {@link UndecodableScope}：缺省是整条路径都走不通，
+   * 单条记录或单帧的问题（解析失败、缺 SPS/PPS、合成失败）传 `session`，只降级本次连接。
+   */
+  private unsupported(codec: Codec, scope: UndecodableScope = "device") {
     const outer = this.riv ? "riv" : codec;
     const rivVideo = this.riv && (codec === "av1" || codec === "h265") ? codec : undefined;
     const retryAvc = codec === "h264" && !this.rivSoftware && !h264NeedsAvc();
     this.reset();
     if (retryAvc) markH264NeedsAvc();
-    else this.options.unsupported(outer, rivVideo);
+    else this.options.unsupported(outer, rivVideo, scope);
     this.options.requestKeyframe();
   }
 
@@ -269,7 +278,8 @@ export class VideoPlayer {
         }
       } catch (e) {
         console.warn("can't decode RIV", e);
-        if (v.key) this.unsupported("riv");
+        // 这一条记录解不出来（例如链路丢字节导致关键帧不完整），换一条就好，不该动设备偏好。
+        if (v.key) this.unsupported("riv", "session");
         else { this.reset(); this.options.requestKeyframe(); }
       }
       return;
@@ -290,7 +300,8 @@ export class VideoPlayer {
       if (v.codec === "h264" && h264NeedsAvc()) {
         const conv = annexBToAvc(v.data);
         if (!conv.sps || !conv.pps) {
-          if (this.riv) this.unsupported("riv");
+          // 缺 SPS/PPS 是这一条码流的问题，不是本机解不了 RIV。
+          if (this.riv) this.unsupported("riv", "session");
           else { this.waitKey = true; this.options.requestKeyframe(); }
           return;
         }
@@ -368,7 +379,8 @@ export class VideoPlayer {
               image = this.riv.present(image);
             } catch (e) {
               console.warn("can't present RIV", e);
-              this.unsupported(kind === "h264" ? "riv" : kind);
+              // 合成这一帧失败（尺寸对不上、缺视频窗口），是这条记录的问题，只降级本次连接。
+              this.unsupported(kind === "h264" ? "riv" : kind, "session");
               return;
             }
             if (this.queue.length) queueMicrotask(this.pump);

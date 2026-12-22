@@ -63,14 +63,18 @@ test("连接：先把 ch 绑到画面上再发 connect，回复之后告诉 Work
   h.fromWorker({ t: "open" });
 
   const out: any[] = [];
+  const undecodable: any[] = [];
   const canvas = { transferControlToOffscreen: () => ({ offscreen: true }) };
   const view = h.link.view(canvas, {
     size: (stream: number, w: number, hh: number) => out.push(["size", stream, w, hh]),
-    cursor: () => {}, undecodable: () => {}, recovered: () => {}, stats: () => {},
+    cursor: () => {}, undecodable: (...args: any[]) => undecodable.push(args), recovered: () => {}, stats: () => {},
   });
   assert.deepEqual(plain(h.posted.at(-1)), { t: "view", id: view.id, canvas: { offscreen: true } });
   h.fromWorker({ t: "size", id: view.id, stream: 0, w: 1920, h: 1080 });
   assert.deepEqual(out, [["size", 0, 1920, 1080]]);
+  // scope 要一路透传到会话那边（session 只降级本次连接，device 才动设备偏好）
+  h.fromWorker({ t: "undecodable", id: view.id, codec: "riv", rivVideo: "av1", scope: "session" });
+  assert.deepEqual(undecodable, [["riv", "av1", "session"]]);
   view.setLayout(0, { w: 1600, h: 900 }, "low");
   assert.deepEqual(plain(h.posted.at(-1)), { t: "layout", id: view.id, stream: 0, area: { w: 1600, h: 900 }, enhance: "low" });
   // 多屏：另一路画面的 canvas 也交给 Worker
@@ -225,6 +229,9 @@ test("Worker：按视图上报 RIV 解码能力和失败的视频层格式", asy
   assert.deepEqual(plain(w.posted.at(-1)!.m), { t: "rivDecoders", id: 7, codecs: ["h264", "av1"] });
   w.players[0].options.unsupported("riv", "av1");
   assert.deepEqual(plain(w.posted.at(-1)!.m), { t: "undecodable", id: 7, codec: "riv", rivVideo: "av1" });
+  // 单条记录的问题带上 scope；缺省时 JSON 里没有这个键，会话那边按缺省的 device 处理
+  w.players[0].options.unsupported("riv", undefined, "session");
+  assert.deepEqual(plain(w.posted.at(-1)!.m), { t: "undecodable", id: 7, codec: "riv", scope: "session" });
 });
 
 test("Worker：媒体包按 ch 交给画面，画面一到就确认（sid 还不知道时等知道了再补），光标交给主线程", async () => {

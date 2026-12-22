@@ -69,15 +69,25 @@ test("RIV：AV1/HEVC 视频层使用对应硬解，出错只降级视频层，�
   assert.match(decoders[0].config.codec, /^av01\./);
   assert.equal(decoders[0].config.hardwareAcceleration, "prefer-hardware");
   t.mock.timers.tick(260);
-  assert.deepEqual(failures, [["riv", "av1"]]);
+  assert.deepEqual(failures, [["riv", "av1", "device"]], "首图等不到是整条路径的问题");
   pushRiv(player, 2, true, 3);
   assert.match(decoders[1].config.codec, /^hvc1\./);
   decoders[0].callbacks.output({ close() {} });
   decoders[1].callbacks.error(new Error("HEVC unavailable"));
-  assert.deepEqual(failures[1], ["riv", "h265"]);
+  assert.deepEqual(failures[1], ["riv", "h265", "device"]);
   pushRiv(player, 3, true);
   assert.match(decoders[2].config.codec, /^avc1\./);
   assert.equal(drawn[0], 0);
+});
+
+test("RIV：单条记录解不出来只降级本次连接，不动设备偏好", (t) => {
+  installRiv("native");
+  const { players: [player], failures, keys } = playback(t, true);
+  // 链路丢字节：关键帧连 19 字节会话头都不完整。换一条记录就好，不该全局关掉 RIV。
+  player.push({ stream: 0, seq: 1, key: true, codec: "riv", width: 64, height: 64, captureUs: 0 },
+    new Uint8Array(5));
+  assert.deepEqual(failures, [["riv", undefined, "session"]]);
+  assert.deepEqual(keys, [0], "补一次关键帧就能恢复");
 });
 
 test("RIV：AV1 暴露的填充行在合成前裁掉", (t) => {

@@ -163,3 +163,102 @@ test("RIV：等窗口解码再提交，保留未变的视频，揭开原底图�
   for (let n = 0; n < 9; n++) push(2);
   assert.deepEqual([drawn, keys, unsupported], [7, 2, 0]);
 });
+
+test("RIV：视频铺满桌面时直接返回解码帧，但带无损增量的记录仍要落进画布", () => {
+  // 原生路径不做校验和，只按长度切掉 19 字节会话头，所以画布记录可以手工拼。
+  installRiv("native");
+  const paints: number[][] = [];
+  let canvases = 0;
+  const saved = { OffscreenCanvas: globalThis.OffscreenCanvas, ImageData: globalThis.ImageData };
+  Object.assign(globalThis, {
+    ImageData: class {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(data: Uint8ClampedArray, w: number, h: number) {
+        this.data = data;
+        this.width = w;
+        this.height = h;
+      }
+    },
+    OffscreenCanvas: class {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        canvases++;
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return {
+          canvas: this,
+          putImageData(image: ImageData, x: number, y: number) { paints.push([x, y, image.width, image.height]); },
+          drawImage(_: unknown, x: number, y: number) { paints.push([x, y, -1]); },
+        };
+      }
+    },
+  });
+  try {
+    const decoder = new RivDecoder();
+    const session = new Uint8Array(19);
+    session[14] = 4; // h264
+    // 画布头：dx dy dw dh x y w h，各 u16 小端；之后跟 dw*dh*4 字节增量，再跟可选的视频负载。
+    const canvasHeader = (dx: number, dy: number, dw: number, dh: number, x: number, y: number, w: number, h: number) => {
+      const head = new Uint8Array(20);
+      const view = new DataView(head.buffer);
+      [dx, dy, dw, dh, x, y, w, h].forEach((value, i) => view.setUint16(i * 2, value, true));
+      view.setUint32(16, 1, true);
+      return head;
+    };
+    const video = [0, 0, 0, 1, 0x67, 0x10, 0x00, 0x00];
+    const record = (head: Uint8Array, patch: Uint8Array, payload?: number[]) => {
+      const out = new Uint8Array(head.length + patch.length + (payload?.length ?? 0));
+      out.set(head, 0);
+      out.set(patch, head.length);
+      if (payload) out.set(payload, head.length + patch.length);
+      return out;
+    };
+    const pixels = (n: number) => new Uint8Array(n).fill(0x1e);
+
+    // 关键帧：整幅桌面，没有视频窗口。
+    const desktop = record(canvasHeader(0, 0, 64, 32, 0, 0, 0, 0), pixels(64 * 32 * 4));
+    const key = new Uint8Array(session.length + desktop.length);
+    key.set(session, 0);
+    key.set(desktop, session.length);
+    assert.equal(decoder.apply(true, 64, 32, key), null);
+    assert.equal(paints.length, 0, "桌面记录要等 present 才画");
+    decoder.present();
+    assert.deepEqual(paints, [[0, 0, 64, 32]]);
+    assert.equal(canvases, 1);
+
+    let closed = 0;
+    const frame = { displayWidth: 64, displayHeight: 32, close() { closed++; } };
+
+    // 视频窗口铺满 64×32、这条记录没有无损增量：直接交给调用方，不建也不动画布。
+    const plain = decoder.apply(false, 64, 32, record(canvasHeader(0, 0, 0, 0, 0, 0, 64, 32), pixels(0), video))!;
+    assert.equal(plain.codec, "h264");
+    assert.equal(decoder.present(frame as never), frame, "无损层被完全盖住，不必合成");
+    assert.equal(closed, 0, "快路径不能 close 交给调用方的帧");
+    assert.deepEqual(paints, [[0, 0, 64, 32]], "快路径不动画布");
+    assert.equal(canvases, 1, "快路径不新建画布");
+
+    // 同样铺满，但带了 16×8 的无损增量：增量必须落进画布，否则之后的桌面记录没有底图。
+    const withPatch = decoder.apply(
+      false, 64, 32, record(canvasHeader(8, 4, 16, 8, 0, 0, 64, 32), pixels(16 * 8 * 4), video),
+    )!;
+    assert.equal(withPatch.codec, "h264");
+    const base = decoder.present(frame as never);
+    assert.notEqual(base, frame, "带增量时要走合成，画布才是正确的底图");
+    assert.deepEqual(paints.slice(1), [[8, 4, 16, 8], [0, 0, -1]], "增量贴上去，再把视频窗口叠回画布");
+
+    // 之后只更新桌面的一小块：画布已经建好，增量贴在原有桌面之上，上一帧 overlay 在这里释放。
+    decoder.apply(false, 64, 32, record(canvasHeader(10, 20, 4, 2, 0, 0, 0, 0), pixels(4 * 2 * 4)));
+    const again = decoder.present();
+    assert.deepEqual(paints.at(-1), [10, 20, 4, 2]);
+    assert.equal((again as { width: number }).width, 64, "画布尺寸跟着包头");
+    assert.equal(canvases, 1, "尺寸没变就复用画布");
+    assert.equal(closed, 1, "桌面记录会释放叠着的视频帧");
+  } finally {
+    Object.assign(globalThis, saved);
+  }
+});

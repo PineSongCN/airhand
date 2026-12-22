@@ -8,7 +8,7 @@
 // 按画面包头里的第几路交给它，确认、要关键帧也各路各算各的。
 // 本机麦克风的声音从音频线程直接送到这里（mic-encoder.ts），编码之后发给控制端服务（二进制，见 media.ts 的 micMessage）。
 import { AckCoalescer, ackMessage } from "./ack";
-import type { CameraState, Codec } from "./api";
+import type { CameraState, Codec, UndecodableScope } from "./api";
 import { ScreenOutput, WebcamEncoder } from "./usb-video";
 import { AudioStream } from "./audio-decoder";
 import { AvSync, type AvSyncStats } from "./avsync";
@@ -73,7 +73,7 @@ export type FromWorker =
   /** 第 stream 路画面的大小变了 */
   | { t: "size"; id: number; stream: number; w: number; h: number; firstSeq?: number }
   | { t: "rivDecoders"; id: number; codecs: Codec[] }
-  | { t: "undecodable"; id: number; codec: Codec; rivVideo?: Codec }
+  | { t: "undecodable"; id: number; codec: Codec; rivVideo?: Codec; scope?: UndecodableScope }
   | { t: "recovered"; id: number }
   | { t: "screenOutput"; id: number; generation: number; state: CameraState }
   /** 约每秒一次：平均解码耗时（最慢的一路）、音画同步 */
@@ -159,7 +159,7 @@ class View {
       ctx: canvas.getContext("2d", { alpha: false, desynchronized: true })!,
       sync: this.sync,
       requestKeyframe: () => this.requestKeyframe(stream),
-      unsupported: (codec, rivVideo) => post({ t: "undecodable", id, codec, rivVideo }),
+      unsupported: (codec, rivVideo, scope) => post({ t: "undecodable", id, codec, rivVideo, scope }),
       recovered: () => post({ t: "recovered", id }),
       resized: (w, h) => post({ t: "size", id, stream, w, h, firstSeq }),
       presented: () => {

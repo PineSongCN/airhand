@@ -23,6 +23,14 @@ import type { Wallpaper } from "./wallpaper";
 
 export type Codec = "h264" | "h265" | "av1" | "av1High" | "riv";
 
+/**
+ * 本机解不出来的性质（见 video.ts 的 unsupported）：
+ * * `session`：只是这一路、这一帧的问题，换个关键帧或格式可能就好。只降级本次连接，
+ *   不动全局的支持列表，也不改写已保存的偏好。
+ * * `device`：整条路径都走不通（软件解也不出图、看门狗连续无输出）。才允许全局关掉这种格式。
+ */
+export type UndecodableScope = "session" | "device";
+
 /** 与 airhand_proto::session::QualitySettings 对应 */
 export interface QualitySettings {
   fps: number;

@@ -19,6 +19,7 @@ import type {
   ServerState,
   SessionEvent,
   SessionInfo,
+  UndecodableScope,
 } from "./api";
 import { FILE_ERRORS, type LocalFiles } from "./files";
 
@@ -48,8 +49,8 @@ export interface ViewOutput {
   size(stream: number, w: number, h: number, firstSeq?: number): void;
   /** 光标包（见 media.ts） */
   cursor(pkt: Uint8Array): void;
-  /** 本机实际解不了这种格式 */
-  undecodable(codec: Codec, rivVideo?: Codec): void;
+  /** 本机实际解不了这种格式。scope 见 {@link UndecodableScope}：单帧问题只降级本次连接。 */
+  undecodable(codec: Codec, rivVideo?: Codec, scope?: UndecodableScope): void;
   /** 实际播放的 Worker 探测到的格式，用来协商 RIV 视频层。 */
   rivDecoders(codecs: Codec[]): void;
   /** 解出了画面（之前的解码问题没了） */
@@ -295,7 +296,7 @@ export class ConsoleLink {
         this.views.get(m.id)?.rivDecoders(m.codecs);
         return;
       case "undecodable":
-        this.views.get(m.id)?.undecodable(m.codec, m.rivVideo);
+        this.views.get(m.id)?.undecodable(m.codec, m.rivVideo, m.scope);
         return;
       case "recovered":
         this.views.get(m.id)?.recovered();

@@ -269,6 +269,52 @@ test("已保存的 RIV 偏好等被控端确认支持，失败时只停用 RIV",
   assert.deepEqual(store.webDecoders, ["av1", "h264"]);
 });
 
+test("RIV 单条记录解不出来只降级本次连接，不改设备偏好", () => {
+  const { session: s, store, sandbox, calls } = sessionHarness();
+  Object.assign(sandbox, { bestCodec, codecUsable, CODEC_LABEL: { riv: "RIV", av1: "AV1" } });
+  Object.assign(store, decoderSupport(["av1", "riv"], []));
+  Object.assign(s, { sid: 7, settings: { codec: "riv" }, hostCodecs: ["h264", "av1", "riv"], rivDecoders: ["av1"] });
+  s.pushSettings();
+  assert.equal(calls.at(-1)[2].codec, "riv");
+
+  // 链路丢字节这类「换一条记录就好」的问题：本次连接改用普通格式，设备偏好一个字都不动。
+  s.onUndecodable("riv", undefined, "session");
+  assert.equal(calls.at(-1)[2].codec, "av1");
+  const count = calls.length;
+  s.onUndecodable("riv", undefined, "session");
+  assert.equal(calls.length, count, "同一次连接里不重复发设置");
+  assert.deepEqual(store.webDecoders, ["av1", "h264", "riv"], "设备支持列表不动");
+  assert.equal(s.settings.codec, "riv", "已保存的偏好不动");
+  assert.equal(s.notice ?? null, null, "不该弹格式回退提示");
+
+  // 重新选了 RIV：清掉本次连接的降级标记，再试一次。
+  s.updateSettings({ ...s.settings, codec: "riv" });
+  assert.equal(calls.at(-1)[2].codec, "riv");
+});
+
+test("RIV 降级之后重连：新链路重新试一次 RIV，设备偏好仍不动", async () => {
+  const granted = { sid: 7, resume: [9], hostName: "host", hostOs: "Windows", hostKey: "ab".repeat(32), safety: "123-456" };
+  const h = sessionHarness(async () => granted);
+  Object.assign(h.sandbox, { bestCodec, codecUsable });
+  Object.assign(h.store, decoderSupport(["av1", "riv"], []));
+  const s = h.create("desktop");
+  Object.assign(s, { hostCodecs: ["h264", "av1", "riv"] });
+  await s.start();
+  s.settings = { ...s.settings, codec: "riv" };
+  s.pushSettings();
+  assert.equal(h.calls.at(-1)[2].codec, "riv");
+
+  s.onUndecodable("riv", undefined, "session");
+  assert.equal(h.calls.at(-1)[2].codec, "av1", "本次连接改用普通格式");
+  assert.equal(s.rivBlocked, true);
+
+  // 重连是一条新链路：和 nativeFailures 一样按连接复位，重新试一次 RIV。
+  await s.start();
+  assert.equal(s.rivBlocked, false);
+  assert.equal(s.effectiveSettings().codec, "riv");
+  assert.deepEqual(h.store.webDecoders, ["av1", "h264", "riv"], "设备偏好还是没动");
+});
+
 test("RIV 视频层按 Worker 能力协商，逐级回退不禁用其他连接的解码器", () => {
   const { session: s, store, calls } = sessionHarness();
   Object.assign(store, decoderSupport(["av1", "h265", "riv"], ["av1"]));

@@ -52,6 +52,7 @@ import {
   type SystemAction,
   type FileEntry,
   type FileError,
+  type UndecodableScope,
 } from "./api";
 import { download as downloadFiles, LocalFiles } from "./files";
 import * as media from "./media";
@@ -369,6 +370,8 @@ export class RemoteSession implements GamepadTarget {
   private requestedCodec?: Codec;
   private requestedRivMask?: number;
   private rivDecoders: Codec[] = [];
+  /** 本次连接里整条 RIV 都解不出来（不是某一个视频层）。只影响这一次，不写设备偏好。 */
+  private rivBlocked = false;
   /** 每一路画面的 canvas（第 i 项是第 i 路，要看哪一路之前建好、交给 Worker） */
   private readonly canvases: HTMLCanvasElement[] = [];
   /** 每一路画面的 canvas 在哪个窗口里（第 i 项是第 i 路；null = 主窗口，见 placeCanvases） */
@@ -525,7 +528,7 @@ export class RemoteSession implements GamepadTarget {
         }
       },
       cursor: (pkt) => this.onCursor(pkt),
-      undecodable: (codec, rivVideo) => this.onUndecodable(codec, rivVideo),
+      undecodable: (codec, rivVideo, scope) => this.onUndecodable(codec, rivVideo, scope),
       rivDecoders: (codecs) => {
         this.rivDecoders = codecs;
         if (this.settings.codec === "riv") this.refreshCodec();
@@ -742,6 +745,9 @@ export class RemoteSession implements GamepadTarget {
     this.connectedOnce = true;
     this.sid = info.sid;
     this.nativeFailures = 0;
+    // 「整条 RIV 解不出来」是这一次连接的判断：重连之后是新的一条链路，重新试一次。
+    // 和 nativeFailures 一样按连接复位；只降级本次连接，不动 store 里保存的偏好。
+    this.rivBlocked = false;
     this.autoOpenFilePanel();
     if (clipboard && this.viewOnly) this.command({ cmd: "clipboardSync", sid: info.sid, enabled: false });
     this.hostName = info.hostName;
@@ -1270,16 +1276,28 @@ export class RemoteSession implements GamepadTarget {
   /**
    * 本机实际无法解码这种格式（探测时说支持，但一帧也解不出来）：
    * H.264 改用 AVC 格式重试；其它格式从可用列表里去掉，并让被控端按优先级改用下一个能用的格式。
-   * 关键帧 Worker 已经要了。
+   * 关键帧 Worker 已经要了。`scope` 见 {@link UndecodableScope}：单条记录的问题只降级本次连接。
    */
-  private onUndecodable(codec: Codec, rivVideo?: Codec) {
+  private onUndecodable(codec: Codec, rivVideo?: Codec, scope: UndecodableScope = "device") {
     if (this.nativePrepared) return; // 接管前 WebCodecs 的迟到回调
-    if (codec === "riv" && (rivVideo === "av1" || rivVideo === "h265")) {
-      // 仅降级本次 RIV 的视频层，不影响普通 AV1/HEVC、其他连接或保存的偏好。
-      if (this.requestedCodec !== "riv" || !this.rivDecoders.includes(rivVideo)) return;
-      this.rivDecoders = this.rivDecoders.filter((c) => c !== rivVideo);
-      this.refreshCodec();
-      return;
+    if (codec === "riv") {
+      if (rivVideo === "av1" || rivVideo === "h265") {
+        // 仅降级本次 RIV 的视频层，不影响普通 AV1/HEVC、其他连接或保存的偏好。
+        if (this.requestedCodec !== "riv" || !this.rivDecoders.includes(rivVideo)) return;
+        this.rivDecoders = this.rivDecoders.filter((c) => c !== rivVideo);
+        this.refreshCodec();
+        return;
+      }
+      // 整条 RIV 都解不出来（rivVideo 为空）。单条记录或单帧的问题只让本次连接改用普通格式：
+      // 既不动全局支持列表，也不改写已保存的设备偏好——一次链路丢字节不该永久关掉 RIV。
+      if (scope === "session") {
+        if (this.rivBlocked) return;
+        this.rivBlocked = true;
+        this.refreshCodec();
+        return;
+      }
+      // scope 为 device：软件解也不出图、看门狗连续无输出，整条路径确实走不通。
+      // 落到下面的通用分支，从全局支持列表里去掉并改写已保存的偏好。
     }
     if (codec === "h264") {
       this.notice = { kind: "h264Undecodable" };
@@ -2191,6 +2209,8 @@ export class RemoteSession implements GamepadTarget {
 
   updateSettings(s: QualitySettings) {
     const codecChanged = this.settings.codec !== s.codec;
+    // 重新选了 RIV：清掉本次连接里「整条解不出来」的标记，再试一次。
+    if (s.codec === "riv") this.rivBlocked = false;
     this.settings = s;
     this.pushSettings();
     if (codecChanged) {
@@ -2227,6 +2247,7 @@ export class RemoteSession implements GamepadTarget {
     // 握手、初始化和回退期间仍由 Worker 负责画面。只有收到 prepared 后才请求原生专属格式。
     const { nativeDecoders, webDecoders } = store.get();
     if (((s.codec === "av1High" || s.codec === "riv") && !codecUsable(s.codec, webDecoders, this.hostCodecs)) ||
+        (this.rivBlocked && s.codec === "riv") ||
         (!this.nativePrepared && nativeDecoders.includes(s.codec) && !webDecoders.includes(s.codec))) {
       s.codec = bestCodec(webDecoders, this.hostCodecs);
     }
