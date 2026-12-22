@@ -6,7 +6,9 @@ use airhand_proto::handshake::{
 use airhand_proto::media::VideoHeader;
 use airhand_proto::minicbor::{Decode, Encode};
 use airhand_proto::session::*;
-use airhand_proto::signal::{ClientHello, ClientMsg, ServerHello};
+use airhand_proto::signal::{
+    ClientHello, ClientMsg, DevicePresence, ServerHello, ServerMsg, WatchedDevice,
+};
 use airhand_proto::terminal::{TermEvent, TermRequest};
 use airhand_proto::{Role, SESSION_VERSION, SessionHeader, SessionLane, framing};
 
@@ -62,6 +64,24 @@ fn signal_and_handshake_layout() {
     golden(
         ClientMsg::Rekey { secret: [7; 16] },
         "8204815007070707070707070707070707070707",
+    );
+    golden(
+        ClientMsg::WatchDevices {
+            generation: 9,
+            devices: vec![WatchedDevice {
+                code: 123456,
+                resume: [7; 16],
+            }],
+        },
+        "8205820981821a0001e2405007070707070707070707070707070707",
+    );
+    golden(
+        ServerMsg::DevicePresence(DevicePresence {
+            generation: 9,
+            online: vec![123456],
+            offline: vec![],
+        }),
+        "8206818309811a0001e24080",
     );
     golden(
         HandshakeInit {
@@ -759,30 +779,18 @@ fn stream_reports_and_quality_keep_their_wire_encoding() {
 }
 
 #[test]
-fn riv_video_capabilities_are_optional_and_local_to_riv() {
-    #[derive(Decode)]
-    struct Legacy {
-        #[n(4)]
-        codec: Codec,
-        #[n(6)]
-        video_paused: bool,
-    }
+fn riv_video_capabilities_are_opaque_and_local_to_riv() {
     let mut q = QualitySettings {
         codec: Codec::Riv,
         ..Default::default()
     };
-    let old = framing::to_vec(&q);
-    assert_eq!(old[0], 0x85);
-    assert_eq!(framing::decode_known::<QualitySettings>(&old).unwrap(), q);
-    q.riv_video_mask = 0xff;
-    let wire = framing::to_vec(&(q, true));
-    let (legacy, audio): (Legacy, bool) = framing::decode_known(&wire).unwrap();
-    assert_eq!(
-        (legacy.codec, legacy.video_paused, audio),
-        (Codec::Riv, false, true)
-    );
-    let (new, _): (QualitySettings, bool) = framing::decode_known(&wire).unwrap();
-    assert_eq!(new.sanitized().riv_video_mask, 3);
+    assert_eq!(q.riv_video_mask, 0);
+    for bits in 0..=u8::MAX {
+        q.riv_video_mask = bits;
+        let wire = framing::to_vec(&(q, true));
+        let (new, audio): (QualitySettings, bool) = framing::decode_known(&wire).unwrap();
+        assert_eq!((new.sanitized(), audio), (q, true));
+    }
     q.codec = Codec::AV1;
     assert_eq!(q.sanitized().riv_video_mask, 0);
 }

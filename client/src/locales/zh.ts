@@ -368,6 +368,8 @@ export default {
   "devices.title": "我的设备",
   "devices.actions": "{name} 的更多操作",
   "devices.recent": "最近连接",
+  "devices.online": "在线",
+  "devices.offline": "离线",
   "devices.none": "还没有连接记录",
   "devices.hintWeb": "记录仅在当前页面保留，刷新后清空",
   "devices.saveFailed": "未能保存设备或偏好。重新打开控制台后，请检查自动防窥和被控端静音设置。",
@@ -403,7 +405,7 @@ export default {
   "codec.hint.h265": "同画质省 30~40% 带宽",
   "codec.hint.av1": "同画质省 40~50% 带宽",
   "codec.hint.av1High": "AV1 High 软件编码，每个像素保留独立色度，适合彩色小字和细线。需要更多 CPU 和带宽",
-  "codec.hint.riv": "桌面优先无损。Windows x64 上，NVIDIA 硬件可按解码能力用 AV1、HEVC 或 H.264 编码运动区域或全屏，软件编码使用 H.264",
+  "codec.hint.riv": "桌面优先无损。运动区域或全屏可用 AV1、HEVC 或 H.264。没有共同视频格式时仅传无损桌面，可能占用更多带宽",
 
   // 多屏总览
   "grid.summary": "共 {n} 台设备 · 点击画面进入控制",
@@ -789,7 +791,7 @@ export default {
   "notice.windowsToGo":
     "对方电脑的 Windows 被标记成了 Windows To Go，系统不让程序用显卡编码，画面只能软件编码：帧率低、占 CPU。它不是从 U 盘或移动硬盘启动的话（这个标记多半是装机工具、克隆系统留下的），在那台电脑上把注册表 HKLM\\SYSTEM\\CurrentControlSet\\Control 里的 PortableOperatingSystem 改成 0，然后重启",
   // 本机产生的提示
-  "notice.h264Undecodable": "本机无法解码 H.264 画面",
+  "notice.noCommonCodec": "双方没有可用的共同画面格式",
   "notice.codecFallback": "本机无法解码 {codec} 画面，已改用 {to}",
   "notice.noOpus": "本机无法解码或播放远程声音",
   "notice.iosViewOnly": "对方是 iPhone / iPad：iOS 不允许别的应用操作它，只能看不能操作",
@@ -813,7 +815,7 @@ export default {
   "web.insecure.body": "浏览器只在安全的页面（HTTPS 或 localhost）上提供视频解码等功能。这个端口同样支持 HTTPS：",
   "web.insecure.cert": "使用的是自签名证书，浏览器第一次会提示连接不安全，选择继续访问即可。",
   "web.unsupported.title": "不支持这个浏览器",
-  "web.unsupported.body": "控制台需要 WebCodecs 视频解码，请使用较新版本的 Chrome、Edge、Safari 或 Firefox。",
+  "web.unsupported.body": "控制台需要 OffscreenCanvas，以及 WebCodecs 视频解码或 WebAssembly 无损桌面解码支持。请使用较新版本的浏览器。",
 
   // 问题（类型，见 Rust 的 problem.rs）：与中转服务器的连接
   "problem.serverUnreachable": "无法连接服务器：{detail}",

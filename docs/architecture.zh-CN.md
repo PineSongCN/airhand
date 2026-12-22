@@ -27,6 +27,8 @@ flowchart LR
 
 断线后控制端用重连凭证重新连接；被控端不在线时，中转等它重新上线再发 `HostOnline` 通知（见 `crates/airhand-proto/src/signal.rs`）。
 
+设备列表使用独立的 `WatchDevices` 订阅，每条控制端连接最多 128 台。只发送当前服务器的控制码和重连凭证，不创建会话。中转先验签，只有完整凭证与当前密钥匹配才报告状态。被控端离线且中转已经没有密钥时（例如刚重启或保留期已过），先不显示状态，等它上线再核对。`DevicePresence` 是带订阅编号的完整快照，连续变化只保留最新一份。换密钥或放弃控制码会撤回旧凭证的状态；控制端断线后清空快照，重连后重新订阅。
+
 界面和控制端服务之间（桌面版和网页版是同一个 WebSocket 协议，Android 是 JNI）用同一套 JSON：对会话的操作都是 `airhand_link::controller::Command`，会话事件都是 `SessionEvent`。`crates/airhand-link/tests/protocol.json` 是 Rust 测试生成的协议样例（媒体包、输入事件、命令），TypeScript 和 Kotlin 的测试读同一个文件，三边的实现对不上测试就会失败。
 
 被控端与服务器的连接（注册、取回控制码、断开所有控制端、更换控制码）、会话各条通道的收发，以及会话本身都在 `airhand_link::host`，桌面版和 Android 共用。协议层的事只有一份，在 `host::serve`：失联检测、本机用户断开所有控制端时发 `Bye`、画质设置的校验。回应 Ping、把画面确认交给平台（`host::Platform::acks`）在会话的读任务里就做了，不经过这个主循环：主循环可能正等着平台做一件慢事（换显示器时要等编码线程退出），Pong 和确认晚了，控制端测到的往返时延、被控端的码率控制都会当成网络变慢。各平台实现 `host::Platform`，只管真正不同的事：采集、编码、注入输入、怎么显示谁连着。配对（配对码、配对过的控制端、未成功尝试的预算，`host::pairing`）也只有一份，各平台只决定存在哪里（电脑是 `config.toml`，Android 是应用自己的私有文件）。发给控制端的消息经 `host::Outbox`：按消息挑通道（剪贴板、光标形状走大块通道），只关心最新值的状态（显示器列表、光标可见性）只留最新的一个、排在前面发，和控制端的命令队列是同一个设计。
@@ -188,6 +190,8 @@ Windows 上这些都运行在系统服务里（见 [Windows 服务](#windows-服
 
 **Wayland** 下 Linux 被控端等控制端确认握手后才建立独立会话，不同授权不共用采集。默认通过桌面门户选屏，GStreamer 从 PipeWire 采集（`pipewiresrc` → `videoconvert` → `appsink`），键鼠事件交给 RemoteDesktop。选择记住授权时，单次令牌按配对公钥和访问模式隔离，在 `SelectSources`（仅采集）或 `SelectDevices`（远程桌面）中使用，用 `Start` 返回的新令牌替换。
 
+RemoteDesktop v2 授予鼠标权限、每路流都有唯一 `mapping_id` 时，Airhand 通过 `ConnectToEIS` 获取该会话的输入连接（纯 Rust 的 `reis`，无需安装 libei）。绝对定位按标识匹配当前 EIS 设备区域，用区域原点和逻辑宽高换算，不乘缩放比例，也不用视频分辨率。门户不支持或缺少映射时保留 D-Bus `Notify*`。连接成功后所有键鼠事件只走 EIS，切换到仅观看再恢复控制也不重连；拒绝或握手失败时只共享画面，不换后端重试。
+
 本机明确选择原生 wlr 时，直接通过合成器的 screencopy 和 `wl_shm` 采集，按 `xdg-output` 逻辑布局定位虚拟鼠标，虚拟键盘使用 evdev 键码和 XKB 映射。仅观看会话不创建设备。只在探测不到原生采集协议时改用门户，不在门户拒绝或撤销后切换后端。下表的 Linux 一栏列的是 X11 路径。
 
 | 环节 | Windows | macOS | Linux（X11） | Android |
@@ -258,11 +262,11 @@ Windows 上这些都运行在系统服务里（见 [Windows 服务](#windows-服
 | 预处理 | **GPU 零拷贝**：画面不离开显卡。Windows 把桌面复制的画面复制进自己的纹理，硬件编码器在同一个 D3D11 设备上用 `ID3D11VideoProcessor` 缩放、旋转、转成 NV12（BT.709 有限范围），`MFCreateDXGISurfaceBuffer` + `IMFDXGIDeviceManager` 直接交给硬件 MFT（只用和采集同一块显卡上的编码器）；macOS 让 ScreenCaptureKit 直接按编码尺寸输出 NV12，`CVPixelBuffer` 原样交给 VideoToolbox。省掉了读回、几十 MB 的拷贝、CPU 缩放和色彩转换（`client/src-tauri/src/host/encoder/mod.rs`）<br>**CPU 回退**（软件编码、显卡不支持或 Linux）：内存里的画面按需用 `fast_image_resize` 缩放（SIMD，按行分条并行处理），再用 `yuvutils-rs` 把 BGRA 转成 NV12/I420，缓冲区复用。 |
 | 编码 | **硬件优先**：Media Foundation 硬件编码器（NVENC / Quick Sync / AMF），支持 **AV1 / HEVC / H.264**，低延迟模式、无 B 帧、超长 GOP；macOS 上是 VideoToolbox（H.264 / HEVC，H.264 用低延迟码率控制）；Linux 上是基于 GStreamer 的 **VA-API / NVENC**（H.264 / HEVC / AV1）；没有硬件编码器时回退到 **OpenH264 屏幕内容模式**。格式按 **AV1 > HEVC > H.264** 的优先级，自动选用双方都支持（对方能编码、本机能解码）的里压缩率最高的 |
 | 真彩 4:4:4（手动） | Windows / Linux 被控端将 BGRA 直接转为 I444（BT.709 有限范围），用 libaom 实时屏幕模式编码，零前瞻。`av1High`（编号 3，AV1 High）与普通 `av1`（编号 2，AV1 Main）独立协商，不参与自动选择。控制台通过 WebCodecs 解码，不走只输出 NV12 的原生播放器。macOS 被控端的采集结果已经是 NV12，不提供真彩 |
-| [RIV Hybrid](building.zh-CN.md#riv)（手动） | `riv`（编号 4）每路独立。`Sender::submit_framed` 给关键帧加 19 字节会话头，每帧一条记录。HOLD 不发包、不占 Airhand 序号。视频层的独立帧不等于传输关键帧：之后的无损增量仍可能引用旧桌面。恢复时刷新两条链。桌面版用原生 Rust `CanvasDecoder` 解无损层，向本机 WebView 传变化矩形和压缩视频，关键帧保留会话头。网页服务转发压缩记录，由浏览器中的 `riv-web` 解包。两者都用 WebCodecs 解视频，等两层都就绪再显示 |
-| RIV 视频协商 | `QualitySettings.rivVideoMask` 是可省略的尾项：HEVC = 1、AV1 Main = 2，H.264 必备。控制端只声明 Worker 能解的格式，NVENC 按 AV1 → HEVC → H.264 试开。实际格式见会话头。AV1 或 HEVC 解码失败时只在本会话撤回对应能力，重新协商 |
-| RIV 无损预算 | 每个 RIV 编码会话的首帧按当前码率的 500 ms 数据量试编无损桌面（4 Mbps 时为 250 KB），后续无损刷新仍按 200 ms 计算。首帧不增加增量预算，也不要求等待 500 ms。无损记录放不下时可以改发整屏视频 |
+| [RIV Hybrid](building.zh-CN.md#riv) | `riv`（编号 4）可手动选择；双方都支持 RIV 但没有共同的常规视频格式时，自动选码也会尝试 RIV。每路会话独立。`Sender::submit_framed` 给关键帧加 19 字节会话头，每帧一条记录。HOLD 不发包、不占 Airhand 序号。视频层的独立帧不等于传输关键帧：之后的无损增量仍可能引用旧桌面。恢复时刷新两条链。桌面版用原生 Rust `CanvasDecoder` 解无损层，向本机 WebView 传变化矩形和压缩视频，关键帧保留会话头。网页服务转发压缩记录，由浏览器中的 `riv-web` 解包。两者都用 WebCodecs 解视频，等两层都就绪再显示 |
+| RIV 视频协商 | `QualitySettings.rivVideoMask` 透传 Worker 实测的 `VideoSet`，每种格式对应 `1 << 视频编号`（AV1 = 4、HEVC = 8、H.264 = 16），空集为 0。RIV 通过 `Stream::open_auto(device, config)` 试开 NVENC。只有对端声明了 H.264 时才允许 OpenH264 兜底。视频层解码失败时只在本会话撤回对应能力并重新协商。没有共同格式时用纯无损，会话头的 `video` 为 0，控制端无需 WebCodecs |
+| RIV 无损预算 | 有视频可回退时，首帧按当前码率的 500 ms 数据量试编无损桌面（4 Mbps 时为 250 KB），后续无损刷新按 200 ms 计算。首帧不增加增量预算，也不要求等待 500 ms。纯无损模式不按试编预算丢弃记录，仍受发送窗口和单包上限约束 |
 | 初始发送窗口 | 新路径收到首个有效画面确认前，按实际发送跨度和首包大小把暂估 RTT 从 100 ms 逐步放宽到最多 200 ms。仅等待不会增加额度；有确认后使用实测基础 RTT。32 帧、4 MiB 和空窗口允许单个大帧的规则不变 |
-| RIV GPU（Windows x64） | 在采集设备上启用 `Path::Interactive`。原尺寸直接借用 BGRA 纹理；需要缩放或旋转时复用 D3D11 视频处理器，保留全范围 RGB。采集池和缩放池都要等 RIV 释放参考图后才能覆写。GPU 检测变化，Core 按需读回像素做无损编码，视频窗口或整屏视频交给 NVENC。采集不在 NVIDIA 上、硬件不可用或出错时，这一路用 RIV Hybrid / OpenH264，从新的独立记录开始 |
+| RIV GPU（Windows x64） | 在采集设备上启用 `Path::Interactive`。原尺寸直接借用 BGRA 纹理；需要缩放或旋转时复用 D3D11 视频处理器，保留全范围 RGB。采集池和缩放池都要等 RIV 释放参考图后才能覆写。GPU 检测变化，Core 按需读回像素做无损编码，视频窗口或整屏视频交给 NVENC。NVENC 没有可用格式时，若控制端支持 H.264 则尝试 OpenH264，否则仍可用 D3D11 处理纯无损桌面。GPU 出错时，只有受影响的流切到 CPU，从新的独立记录开始 |
 | 码率控制 | 控制端每帧都回 ACK，被控端限制**在途字节**（≈ 码率 ×（基础 RTT + 50 ms）），网络慢时等待并**跳到最新一帧**，不会越积越卡；码率每次确认都按量到的排队时延和带宽调整（等前面的帧重传也算排队：丢包、被限速时马上降，延迟优先）。估计丢包率超过 10% 也降、超过 2% 时不再加 |
 | 传输 | QUIC + **BBR**；控制、画面使用独立的有界队列和 QUIC 流，声音走 QUIC 数据报，避免视频流内的丢包 / 背压阻塞其它流。画面每帧一条流（[帧流](#帧流与参考帧失效)），一帧丢了包不挡后面的帧。仍共享连接带宽；控制台最后一段（桌面版在本机）仍是单条 WebSocket。打得通[直连](#直连)、并且它不比中转慢时，画面和声音走直连，不经过服务器 |
 | 丢包恢复 | QUIC 重传。持续缺帧时被控端按每路的 `Lost` 反馈放弃过时帧，从已交付的长期参考帧恢复，或发送关键帧。 |
