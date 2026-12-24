@@ -8,6 +8,9 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, Window as TauriWindow } from "@tauri-apps/api/window";
 import type {
   Backend,
+  CacheClearReport,
+  CacheLogDir,
+  CacheLogs,
   DeviceUnlockItem,
   DeviceUnlockView,
   HostState,
@@ -109,6 +112,13 @@ const host: LocalHost = {
   run: (action) => invoke<void>("app_action", { action }),
 };
 
+/** 设置页「缓存」（见 src-tauri/src/cache.rs）：路径由 Rust 按目录标识解析，前端只传标识和文件名 */
+const cacheLogs: CacheLogs = {
+  list: () => invoke<CacheLogDir[]>("cache_logs_list"),
+  tail: (dir, name) => invoke<string>("cache_log_tail", { dir, name }),
+  clear: (dir) => invoke<CacheClearReport>("cache_logs_clear", { dir }),
+};
+
 /**
  * 本机键盘钩子（见 src-tauri/src/keygrab.rs）：远程画面有焦点时把本机的键整个交给远端，
  * 非全屏也能发 Win、Alt+Tab 这些系统快捷键。只有 Windows 有
@@ -129,6 +139,7 @@ class DesktopConsole extends ConsoleLink implements Backend {
   readonly serverSettings = serverSettings;
   readonly host = host;
   readonly keyGrab = keyGrab;
+  readonly cacheLogs = cacheLogs;
 
   constructor() {
     super(() => invoke<string>("console_url"));

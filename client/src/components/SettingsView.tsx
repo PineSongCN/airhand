@@ -5,6 +5,7 @@
 //   以前这些都在托盘菜单里；
 // * 服务器：连接状态、地址和证书指纹（桌面版可以改）；
 // * 快捷键：会话里「默认快捷键面板」用哪套预设（Windows / macOS / Linux），存在本机；
+// * 缓存（桌面版）：查看和清除本机各进程写的日志文件（见 CachePage.tsx）；
 // * 更新（桌面版，有更新源的构建才有）；
 // * 关于：版本、GitHub 仓库、配置文件、快捷键、卸载（macOS）、退出 Airhand。
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
@@ -40,6 +41,7 @@ import {
   IconTrash,
   IconWarn,
 } from "./Icons";
+import { CachePage } from "./CachePage";
 import { Logo } from "./Logo";
 import { PairingCode } from "./PairingCode";
 import { PresetCombosPanel, PresetPlatformTabs } from "./PresetCombosPanel";
@@ -54,6 +56,7 @@ const SECTIONS: { id: SettingsSection; label: MsgKey; icon: typeof IconSettings 
   { id: "host", label: "settings.host", icon: IconMonitor },
   { id: "server", label: "settings.server", icon: IconServer },
   { id: "shortcuts", label: "settings.shortcuts", icon: IconKeyboard },
+  { id: "cache", label: "settings.cache", icon: IconTrash },
   { id: "updates", label: "settings.updates", icon: IconDownload },
   { id: "about", label: "settings.about", icon: IconInfo },
 ];
@@ -65,7 +68,10 @@ export function SettingsView() {
   const update = useStore((s) => s.update);
   const hasHost = !!api.host && !!host?.available;
   const hasUpdates = !!api.updates && !!update?.enabled;
-  const shown = SECTIONS.filter((s) => (s.id === "host" ? hasHost : s.id === "updates" ? hasUpdates : true));
+  const hasCache = !!api.cacheLogs;
+  const shown = SECTIONS.filter((s) =>
+    s.id === "host" ? hasHost : s.id === "updates" ? hasUpdates : s.id === "cache" ? hasCache : true,
+  );
   // 这一部分没有了（例如网页版没有本机）：显示第一部分
   const section = shown.some((s) => s.id === current) ? current : "general";
   const nav = useGlassNav(section);
@@ -117,6 +123,7 @@ export function SettingsView() {
           {section === "host" && host && <HostPage host={host} />}
           {section === "server" && <ServerPage />}
           {section === "shortcuts" && <ShortcutsPage />}
+          {section === "cache" && api.cacheLogs && <CachePage cache={api.cacheLogs} />}
           {section === "updates" && update && <UpdatesPage u={update} />}
           {section === "about" && <AboutPage />}
         </div>

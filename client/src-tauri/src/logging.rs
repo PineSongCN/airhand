@@ -43,6 +43,9 @@ pub enum Role {
 }
 
 impl Role {
+    /// 全部角色：设置页「缓存」按文件名校验日志时用（见 [`is_log_file`]）
+    pub const ALL: [Role; 5] = [Role::App, Role::Service, Role::Agent, Role::Terminal, Role::Cli];
+
     fn file_name(self) -> &'static str {
         match self {
             Role::App => "app",
@@ -97,6 +100,46 @@ fn log_dir(role: Role) -> Option<PathBuf> {
 /// 日志文件的完整路径（导出给托盘/控制台显示给用户时用）
 pub fn path(role: Role) -> Option<PathBuf> {
     log_dir(role).map(|d| d.join(format!("airhand-{}.log", role.file_name())))
+}
+
+/// 本机可能存在的日志目录，按写它的进程身份分组、带稳定标识：`user` 是登录用户的进程
+/// （托盘/控制台/终端；非 Windows 平台只有这一个根），`system` 是 Windows 系统服务与被控端。
+/// 给设置页「缓存」枚举用；不存在的目录不返回。标识与路径的对应关系由这里定，调用方拿不到
+/// 前端传来的路径（见 `super::cache` 的安全边界）
+pub fn dirs() -> Vec<(&'static str, PathBuf)> {
+    let mut out: Vec<(&'static str, PathBuf)> = Vec::new();
+    if let Some(d) = log_dir(Role::App) {
+        out.push(("user", d));
+    }
+    #[cfg(windows)]
+    if let Some(d) = log_dir(Role::Service)
+        && !out.iter().any(|(_, p)| *p == d)
+    {
+        out.push(("system", d));
+    }
+    out
+}
+
+/// 是不是我们的日志文件名（含轮转后缀 `.1`/`.2`）：设置页「缓存」按文件名查文件时只认
+/// 这个形状，其余一律拒（防路径穿越、防误删别人的文件）
+pub fn is_log_file(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("airhand-")
+        .and_then(|r| r.strip_suffix(".log"))
+    else {
+        return false;
+    };
+    let (role, suffix) = match rest.split_once('.') {
+        Some((r, s)) => (r, Some(s)),
+        None => (rest, None),
+    };
+    if !Role::ALL.iter().any(|r| r.file_name() == role) {
+        return false;
+    }
+    match suffix {
+        None => true,
+        Some(s) => s.parse::<u8>().is_ok_and(|n| (1..=KEEP).contains(&n)),
+    }
 }
 
 /// 当前进程的文件 writer：进程只扮演一个角色，第一次用到时确定。
@@ -372,6 +415,39 @@ mod tests {
             numbered(p, 2),
             PathBuf::from("/tmp/logs/airhand-agent.2.log")
         );
+    }
+
+    /// 文件名校验白名单：只认 `airhand-<角色>[.1|.2].log`，带路径分隔符、别的扩展名、
+    /// 未知角色、多余后缀的都拒（设置页「缓存」的安全边界之一）
+    #[test]
+    fn log_file_name_whitelist() {
+        for ok in [
+            "airhand-app.log",
+            "airhand-service.log",
+            "airhand-agent.log",
+            "airhand-terminal.log",
+            "airhand-cli.log",
+            "airhand-app.1.log",
+            "airhand-agent.2.log",
+        ] {
+            assert!(is_log_file(ok), "{ok} 应认");
+        }
+        for bad in [
+            "",
+            "airhand-app..log",
+            "airhand-app.log.1",
+            "airhand-x.log",
+            "airhand-APP.log",
+            "airhand-app.3.log",
+            "airhand-app.0.log",
+            "evil.log",
+            "airhand-app.log.exe",
+            "..\\airhand-app.log",
+            "sub/airhand-app.log",
+            "airhand-.log",
+        ] {
+            assert!(!is_log_file(bad), "{bad} 应拒");
+        }
     }
 
     #[test]

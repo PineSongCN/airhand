@@ -21,6 +21,7 @@
 mod i18n;
 #[cfg(target_os = "macos")]
 mod awdl;
+mod cache;
 mod clipboard;
 mod clipfiles;
 mod config;
@@ -1530,6 +1531,9 @@ pub fn run() {
             local_browse::local_mkdir,
             local_browse::local_rename,
             local_browse::local_remove,
+            cache::cache_logs_list,
+            cache::cache_log_tail,
+            cache::cache_logs_clear,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

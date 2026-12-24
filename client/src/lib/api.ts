@@ -332,6 +332,36 @@ export interface LocalHost {
   run(action: HostAction): Promise<void>;
 }
 
+/** 本机日志目录里的一个文件（与 src-tauri/src/cache.rs 的 CacheFile 对应） */
+export interface CacheLogFile {
+  name: string;
+  bytes: number;
+  /** 修改时间（Unix 毫秒） */
+  modifiedMs: number;
+}
+
+/** 一个日志目录（与 cache.rs 的 CacheDir 对应）。`id`："user" 是登录用户的进程，"system" 是 Windows 系统服务 */
+export interface CacheLogDir {
+  id: string;
+  path: string;
+  files: CacheLogFile[];
+  bytes: number;
+}
+
+/** 清除结果（与 cache.rs 的 CacheClearReport 对应）：删掉的文件名、没删掉的（带原因） */
+export interface CacheClearReport {
+  deleted: string[];
+  failed: string[];
+}
+
+/** 桌面版：设置页「缓存」，查看和清除本机日志文件（网页版没有，方法是 undefined） */
+export interface CacheLogs {
+  list(): Promise<CacheLogDir[]>;
+  /** 一个文件的尾部（最多约 64 KiB，按行截齐） */
+  tail(dir: string, name: string): Promise<string>;
+  clear(dir: string): Promise<CacheClearReport>;
+}
+
 /** 桌面版：在控制台里改中转服务器的设置（网页版的服务器由部署时的环境变量决定，不能在页面里改） */
 export interface ServerSettings {
   get(): Promise<ServerConfig>;
@@ -1032,6 +1062,8 @@ export interface Backend {
   readonly serverSettings?: ServerSettings;
   /** 本机的被控端（只有桌面版；网页版的控制端不能被控制） */
   readonly host?: LocalHost;
+  /** 设置页「缓存」（只有桌面版；网页版没有本机日志可看） */
+  readonly cacheLogs?: CacheLogs;
 }
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */
