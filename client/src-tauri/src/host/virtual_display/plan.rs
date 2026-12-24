@@ -331,8 +331,8 @@ impl Plan {
             if f.virtual_connected == 0 {
                 return Step::Wait;
             }
-            // 防窥也要够块数：桌面上比要的少就停启一次补齐
-            if f.virtual_connected < desired {
+            // 防窥也要够块数：桌面上块数和要的对不上（控制端关屏减块也走这里）就停启一次对齐
+            if f.virtual_connected != desired {
                 return self.reconfigure(now, desired);
             }
             if !self.isolated || f.virtual_active == 0 || f.physical_active {
@@ -363,8 +363,8 @@ impl Plan {
                 Step::Enable
             } else if f.virtual_connected == 0 {
                 Step::Wait
-            } else if f.virtual_connected < desired {
-                // 真叠加：独立桌面也要够 tab 加的那几块，先停启一次补齐块数（定位见 `Step::Extend`）
+            } else if f.virtual_connected != desired {
+                // 真叠加：独立桌面的块数也要和 tab 要的对齐（加屏补齐、关屏减块都走这里，定位见 `Step::Extend`）
                 self.reconfigure(now, desired)
             } else if !f.extended {
                 Step::Extend
@@ -519,12 +519,15 @@ impl Plan {
     }
 }
 
-/// 现在一共要几块虚拟显示器。防窥时桌面上有几块就用几块（至少一块）；别的：本机没显示器时自动补一块
-/// （`extend` 的独立桌面也算这一块的来源），加上控制端在 tab 上手动要的，封顶 [`super::MAX_VIRTUAL`]。
-/// `extend` 和 `extras` 真叠加：独立桌面里也能有手动加的这几块
+/// 现在一共要几块虚拟显示器。防窥恒留一块给被控端看，控制端手动加的 extras 真叠加其上；
+/// 别的：本机没显示器（或 `extend` 的独立桌面）时自动补一块，同样叠加 extras。都封顶
+/// [`super::MAX_VIRTUAL`]。
 pub(super) fn desired(wants: Wants, f: &Facts) -> u8 {
     if wants.privacy {
-        return f.virtual_active.max(1);
+        // 基数恒为 1：防窥下 extend 会被重置（见 step 的 privacy 分支），桌面多于 1 块的虚拟屏
+        // 只可能来自 extras。不能拿 virtual_active 当基数——extras 落地后它已含这几块，再叠
+        // extras 会每轮把目标涨一份，一路顶到 MAX_VIRTUAL。
+        return wants.extras.saturating_add(1).min(super::MAX_VIRTUAL);
     }
     let base = u8::from(wants.extend || (wants.sessions && !f.physical_active));
     (base + wants.extras).min(super::MAX_VIRTUAL)
@@ -639,6 +642,98 @@ mod tests {
             p.without_topology(NOBODY, true, t + FILL_WAIT),
             Some(Step::Disable)
         );
+    }
+
+    /// 防窥开启时控制端手动加的屏（`extras`）要真叠加到隔离基数（1 块）上：`desired` 给
+    /// 1 + extras，桌面块数不够时 privacy 分支停启一次（Reconfigure）补齐，不再是无视 extras
+    /// 的静默 no-op（控制端只能等本地超时）。
+    #[test]
+    fn privacy_honors_manually_added_displays() {
+        let t = Instant::now();
+        // 本机无物理屏，一块虚拟显示器已启用并接上桌面
+        let on = facts(true, true, false);
+        let wants = Wants {
+            extras: 2,
+            ..PRIVACY
+        };
+
+        // 防窥下 desired = 隔离基数 1 + extras 2 = 3（不再只看桌面现有块数）
+        assert_eq!(desired(wants, &on), 3);
+        // 对照：非防窥下 extras 也叠加（base 1 + extras 2 = 3）
+        assert_eq!(desired(Wants { extras: 2, ..SESSION }, &on), 3);
+        // extras=0 时防窥仍只要 1 块（隔离基数），与旧行为一致
+        assert_eq!(desired(PRIVACY, &on), 1);
+
+        // 桌面 1 块 < desired 3：停启一次补齐块数（Reconfigure），不再无视 extras
+        let mut p = Plan::new(false);
+        assert_eq!(p.step(wants, &on, t), Step::Reconfigure(3));
+
+        // 块数接够（connected=3、active=3）且已隔离：Idle
+        let enough = Facts {
+            virtual_connected: 3,
+            virtual_active: 3,
+            ..on
+        };
+        p.isolated = true;
+        assert_eq!(p.step(wants, &enough, t), Step::Idle);
+    }
+
+    /// 控制端关掉手动加的屏（extras 减一）后，防窥/扩展分支的块数对账也要减下来：
+    /// `virtual_connected` 比 `desired` 多同样要停启一次对齐（Reconfigure）。旧逻辑只认
+    /// "少了才补"，关屏永远 no-op，控制端只能等本地超时（0.5.6 切屏实测的关闭失败）
+    #[test]
+    fn closing_a_manually_added_display_reconfigures_down() {
+        let t = Instant::now();
+        // 防窥：隔离基数 1 + 控制端加过 2 块，桌面 3 块都已接上
+        let three = Facts {
+            virtual_connected: 3,
+            virtual_active: 3,
+            ..facts(true, true, false)
+        };
+        let privacy2 = Wants {
+            extras: 2,
+            ..PRIVACY
+        };
+        assert_eq!(desired(privacy2, &three), 3);
+        let mut p = Plan::new(true); // 防窥中，已隔离
+        assert_eq!(p.step(privacy2, &three, t), Step::Idle);
+
+        // 关掉一块（extras 2→1）：desired 2 < connected 3，停启对齐到 2
+        let privacy1 = Wants {
+            extras: 1,
+            ..PRIVACY
+        };
+        assert_eq!(p.step(privacy1, &three, t), Step::Reconfigure(2));
+        // 全关掉（extras→0）：desired 1，对齐到 1
+        assert_eq!(p.step(PRIVACY, &three, t), Step::Reconfigure(1));
+        // 对齐之后（connected 回到 desired）：照常 Idle，不再反复停启
+        let two = Facts {
+            virtual_connected: 2,
+            virtual_active: 2,
+            ..three
+        };
+        assert_eq!(p.step(privacy1, &two, t), Step::Idle);
+
+        // 扩展：独立桌面基数 1 + extras，本机屏在桌面上、虚拟 3 块已接上；关一块同样要减
+        let mut q = Plan::default();
+        let on = Facts {
+            virtual_connected: 3,
+            virtual_active: 3,
+            ..facts(true, true, true)
+        };
+        let extend2 = Wants {
+            extend: true,
+            extras: 2,
+            ..SESSION
+        };
+        assert_eq!(desired(extend2, &on), 3);
+        assert_eq!(q.step(extend2, &on, t), Step::Idle);
+        let extend1 = Wants {
+            extend: true,
+            extras: 1,
+            ..SESSION
+        };
+        assert_eq!(q.step(extend1, &on, t), Step::Reconfigure(2));
     }
 
     #[test]

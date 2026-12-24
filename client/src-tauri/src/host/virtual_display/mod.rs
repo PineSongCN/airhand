@@ -971,11 +971,11 @@ impl Lease {
     /// 管理线程会先停再启用，按新的块数重来（见 [`super::plan::Step::Reconfigure`]）。到上限就不加。
     /// 加不了时返回原因（让控制端告诉用户，而不是点了没反应）
     pub fn add_virtual_display(&self) -> Result<(), String> {
-        let mut w = HUB.wants.lock().unwrap();
-        if !w.sessions.contains(&self.session_id) {
-            return Err("the session has ended".into());
-        }
-        if max_virtual_displays() == 0 {
+        // 驱动能力判定要读注册表、查 CM 设备节点（device::usable），插拔 churn 期间可能阻塞数秒：
+        // 放在 wants 锁里做，线程就会持锁卡死，manager 的 condvar 重拿锁跟着冻住，防窥/加屏全部停摆
+        // （2026-12-23 排查）。能力结论在锁外算好，锁内只做纯字段变更。
+        let max = max_virtual_displays();
+        let unavailable = if max == 0 {
             #[cfg(windows)]
             let detail = if !device::usable() {
                 tracing::warn!(
@@ -988,6 +988,15 @@ impl Lease {
             };
             #[cfg(not(windows))]
             let detail = "this platform can't add virtual displays";
+            Some(detail)
+        } else {
+            None
+        };
+        let mut w = HUB.wants.lock().unwrap();
+        if !w.sessions.contains(&self.session_id) {
+            return Err("the session has ended".into());
+        }
+        if let Some(detail) = unavailable {
             return Err(detail.into());
         }
         // 在一个 block 里改完 extras 并取出新计数，结束对 w.extras 的可变借用，

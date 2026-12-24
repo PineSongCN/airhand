@@ -4,13 +4,14 @@
 //! 都要几百毫秒到几秒，放在自己的线程上，不挡会话的任务；改完了告诉会话（`Hub::displays`），
 //! 会话马上重新列出显示器，不等定时检查。
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use airhand_proto::session::{
     VirtualDisplayAction, VirtualDisplaySettings as Settings, VirtualDisplayState as State,
     VirtualDisplayStatus as Status,
 };
-use tracing::{info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::block::Blocker;
 use super::plan::{Capture, Facts, Plan, Step, Wants, desired};
@@ -32,6 +33,95 @@ const APPEAR: Duration = Duration::from_secs(15);
 const LOOK_TRIES: u32 = 10;
 /// 连着这么多轮都要"只留虚拟显示器"（改不成，或者改完了又被放回去），防窥就算失败
 const MAX_FAILURES: u32 = 4;
+
+// ── 诊断（2026-12-23 加、定位 manager 卡死用；2026-12-24 拍板保留 phase/watchdog 这套
+// 事件级诊断提交，只去掉每轮循环的 tick 日志——它是唯一持续写入的开销，心跳已覆盖）──
+// PHASE 记录走到哪个检查点，PHASE_SEQ 每进一个检查点 +1。独立 watchdog 每 2s 看一次：
+// SEQ 超过 6s 没变 ⇒ manager 卡在上次报的检查点里。phase 12 是 wait() 的 condvar 睡眠
+// （合法时长可到 IDLE=30s），不判卡死。
+static PHASE: AtomicUsize = AtomicUsize::new(0);
+static PHASE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const PHASE_NAMES: [&str; 16] = [
+    "0-tick-entry",
+    "1-after-wants-snapshot",
+    "2-after-desktop-follow",
+    "3-after-device-enabled",
+    "4-after-topology-facts",
+    "5-after-step",
+    "6-enable-after-write_settings",
+    "7-enable-after-set_enabled",
+    "8-enable-after-bump",
+    "9-tail-after-wants-lock",
+    "10-tail-after-publish",
+    "11-wait-entry",
+    "12-wait-inside-condvar",
+    "13-wait-returned",
+    "14-post-loop-before-drop-blocker",
+    "15-post-loop-after-drop-blocker",
+];
+
+fn set_phase(p: usize) {
+    PHASE.store(p, Ordering::Relaxed);
+    PHASE_SEQ.fetch_add(1, Ordering::Relaxed);
+}
+
+fn spawn_watchdog() {
+    if let Err(e) = std::thread::Builder::new()
+        .name("airhand-vdd-watchdog".into())
+        .spawn(|| {
+            let mut last_seq = u64::MAX;
+            let mut stuck = 0u32;
+            let mut polls = 0u32;
+            let mut held = 0u32;
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                polls += 1;
+                let seq = PHASE_SEQ.load(Ordering::Relaxed);
+                let phase = PHASE.load(Ordering::Relaxed);
+                // wants 锁探针：合法持锁都是微秒级，连续 3 个 poll（6s+）拿不到 ⇒ 有人持锁卡死
+                if HUB.wants.try_lock().is_ok() {
+                    held = 0;
+                } else {
+                    held += 1;
+                    if held == 3 || held.is_multiple_of(15) {
+                        error!(
+                            phase,
+                            name = PHASE_NAMES.get(phase).copied().unwrap_or("?"),
+                            held_s = held * 2,
+                            "DIAG: wants mutex held by someone"
+                        );
+                    }
+                }
+                // 每 10s 无条件心跳：证明 watchdog 活着，并给出它眼中的 phase/seq
+                if polls.is_multiple_of(5) {
+                    debug!(
+                        phase,
+                        name = PHASE_NAMES.get(phase).copied().unwrap_or("?"),
+                        seq,
+                        "DIAG watchdog heartbeat"
+                    );
+                }
+                if seq == last_seq && phase != 12 {
+                    stuck += 1;
+                    if stuck == 3 || stuck.is_multiple_of(15) {
+                        error!(
+                            phase,
+                            name = PHASE_NAMES.get(phase).copied().unwrap_or("?"),
+                            stuck_s = stuck * 2,
+                            "DIAG: manager thread appears stuck"
+                        );
+                    }
+                } else {
+                    last_seq = seq;
+                    stuck = 0;
+                }
+            }
+        })
+    {
+        warn!("DIAG: can't start watchdog: {e}");
+    }
+}
 
 pub(super) fn spawn() -> bool {
     if let Err(e) = std::thread::Builder::new()
@@ -182,6 +272,7 @@ impl AbsentWatch {
 
 fn run() {
     info!("virtual display manager started");
+    spawn_watchdog(); // DIAG
     let mut plan = Plan::new(device::was_isolated());
     let mut blocker: Option<Blocker> = None;
     // 上次启用成功的时刻，只给防窥等待的失败判定用（见 Step::Wait）：不要拿它给加屏失败计时——
@@ -206,6 +297,7 @@ fn run() {
     // 失败诊断快照（节流 + 缓存，避免每 500ms 重试时反复执行重量级查询）
     let mut diag = Diagnostics::new();
     loop {
+        set_phase(0); // DIAG
         let now = Instant::now();
         let (wants, stopping, layout, placement_pending, screen, usable, live, settings, applied) = {
             let w = HUB.wants.lock().unwrap();
@@ -239,6 +331,7 @@ fn run() {
                 applied,
             )
         };
+        set_phase(1); // DIAG
         // 要退出了：什么都不要了，恢复原样
         let mut wants = if stopping { Wants::default() } else { wants };
         if !wants.privacy || !usable {
@@ -280,9 +373,11 @@ fn run() {
             continue;
         }
         desktop::follow();
+        set_phase(2); // DIAG
         // Code 22 是设备状态，不依赖 CCD。无屏时即使 QueryDisplayConfig 一直失败也可以重新启用。
         let state = device::enabled();
         let enabled = state.as_ref().ok().copied();
+        set_phase(3); // DIAG
         // 断线重连只保留已有的补屏。恢复过程中最后一个会话走了就不用再启用。
         if !live && enabled == Some(false) {
             wants.sessions = false;
@@ -307,6 +402,7 @@ fn run() {
                 None
             }
         };
+        set_phase(4); // DIAG
         // 查询显示设置、探测 GPU 都可能耗时。不能凭过期的无屏报告去改设备。
         if wants.capture == Capture::Empty && !still_empty() {
             continue;
@@ -327,6 +423,7 @@ fn run() {
             });
             continue;
         };
+        set_phase(5); // DIAG
         let physical = facts.as_ref().is_some_and(|f| f.physical_active);
         if physical
             && !plan.isolated
@@ -446,7 +543,6 @@ fn run() {
         // 这一轮中途新加的屏请求已经排进队了，按旧值清会把它误清掉
         if let Some(f) = facts.as_ref()
             && step == Step::Idle
-            && !wants.privacy
             && f.enabled
         {
             let mut w = HUB.wants.lock().unwrap();
@@ -508,6 +604,7 @@ fn run() {
                 // 写设置失败就别启用：驱动读的还是旧块数，启用了也是白启。写失败也记退避
                 // （fill_attempted 在分支外）：下一次 Enable 等 3 秒，不是每轮 BUSY 重试
                 let write = device::write_settings(target, &gpu, Some(mode), count);
+                set_phase(6); // DIAG
                 if !wants.privacy && !wants.extend {
                     plan.fill_attempted(Instant::now());
                 }
@@ -535,6 +632,7 @@ fn run() {
                     mode_set = false;
                     bump();
                 }
+                set_phase(7); // DIAG
             }
             Step::Disable => {
                 if wants.extend && !reload {
@@ -745,6 +843,7 @@ fn run() {
         // 只留着虚拟显示器、本机的显示器都撤下了，才算开着
         {
             let mut w = HUB.wants.lock().unwrap();
+            set_phase(9); // DIAG
             if enabled == Some(false) && w.controls.result.take().is_some() {
                 mode_set = false;
                 bump();
@@ -757,6 +856,7 @@ fn run() {
                 }
             }
             super::publish(&w);
+            set_phase(10); // DIAG
             if stopping && step == Step::Idle {
                 break;
             }
@@ -770,7 +870,9 @@ fn run() {
         };
         wait(period);
     }
+    set_phase(14); // DIAG
     drop(blocker);
+    set_phase(15); // DIAG
     let mut w = HUB.wants.lock().unwrap();
     w.running = false;
     w.on = false;
@@ -824,10 +926,13 @@ fn still_empty() -> bool {
 
 /// 等 `period`，有人叫醒（会话加入、离开，开关防窥，要退出了）就提前回来
 pub(super) fn wait(period: Duration) {
+    set_phase(11); // DIAG
     let mut w = HUB.wants.lock().unwrap();
+    set_phase(12); // DIAG
     if w.stopping {
         // 要退出了：只差恢复原样那几步，不等太久（出了错也不空转）
         drop(w);
+        set_phase(13); // DIAG
         std::thread::sleep(Duration::from_millis(200));
         return;
     }
@@ -838,6 +943,7 @@ pub(super) fn wait(period: Duration) {
             .unwrap()
             .0;
     }
+    set_phase(13); // DIAG
     w.poked = false;
 }
 
