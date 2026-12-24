@@ -52,7 +52,7 @@ fn mf_available() -> bool {
     })
 }
 
-fn ensure_init() -> Result<()> {
+pub(super) fn ensure_init() -> Result<()> {
     static MF: OnceLock<bool> = OnceLock::new();
     if !mf_available() {
         bail!("Media Foundation (mfplat.dll) is missing");
@@ -308,6 +308,8 @@ pub(crate) struct GpuInput {
     blit: VideoBlit,
     targets: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     next: usize,
+    /// 采集设备所在显卡的 LUID：复用池的键成分（采集设备编号每次重开都会变，LUID 不会，见 pool.rs）
+    luid: u64,
 }
 
 /// 同一条 D3D11 缩放、旋转路径。MFT 要 NV12；RIV 在分析桌面前必须保留 BGRA。
@@ -546,6 +548,7 @@ impl GpuInput {
                 blit,
                 targets,
                 next: 0,
+                luid: g.d3d().luid(),
             })
         }
     }
@@ -556,6 +559,11 @@ impl GpuInput {
         self.next = (self.next + 1) % self.targets.len();
         self.blit.render(g, out_view)?;
         Ok(tex.clone())
+    }
+
+    /// 设备管理器：复用池重绑到新采集设备时重发给编码器（见 `MfEncoder::set_d3d_manager`）
+    pub(super) fn manager(&self) -> &IMFDXGIDeviceManager {
+        &self.manager
     }
 }
 
@@ -651,9 +659,15 @@ impl MfEncoder {
         gpu: Option<&GpuFrame>,
     ) -> Result<Self> {
         // GPU 零拷贝和虚拟显示器选卡用同一套枚举。旧系统不能按显卡枚举时仍按原来的方式试。
+        let diag_enum = Instant::now(); // DIAG
         let encoders = gpu
             .and_then(|g| enum_mfts(codec, Some(g.d3d().luid())).ok())
             .unwrap_or_else(|| enum_hardware(codec));
+        tracing::info!( // DIAG
+            took_ms = diag_enum.elapsed().as_millis() as u64,
+            gpu = gpu.is_some(),
+            "DIAG MfEncoder: enum"
+        );
         Self::open_first(encoders, codec, w, h, fps, kbps, gpu)
     }
 
@@ -682,9 +696,17 @@ impl MfEncoder {
                 // 视频处理器不行，换哪个编码器都一样
                 Err(e) => return Err(e.context("the GPU can't scale and convert the frames")),
             };
+            let diag_open = Instant::now(); // DIAG
             match unsafe { Self::open(activate.clone(), &name, codec, w, h, fps, kbps, input, gpu) }
             {
-                Ok(e) => return Ok(e),
+                Ok(e) => {
+                    tracing::info!( // DIAG
+                        name = %name,
+                        took_ms = diag_open.elapsed().as_millis() as u64,
+                        "DIAG MfEncoder: open (activate+init)"
+                    );
+                    return Ok(e);
+                }
                 Err(e) => {
                     unsafe {
                         let _ = activate.ShutdownObject();
@@ -709,7 +731,12 @@ impl MfEncoder {
         first: Option<&GpuFrame>,
     ) -> Result<Self> {
         unsafe {
+            let diag_act = Instant::now(); // DIAG
             let transform: IMFTransform = activate.ActivateObject().context("ActivateObject")?;
+            tracing::info!( // DIAG
+                took_ms = diag_act.elapsed().as_millis() as u64,
+                "DIAG MfEncoder: ActivateObject"
+            );
             let attrs = transform.GetAttributes().context("GetAttributes")?;
             let is_async = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
             if is_async {
@@ -1193,7 +1220,92 @@ impl MfEncoder {
             Ok(EncodedFrame { data, key, ltr })
         }
     }
+
+    // ───────────────────────────── 复用池接口（见 pool.rs） ─────────────────────────────
+
+    pub(super) fn fps(&self) -> u8 {
+        self.fps
+    }
+
+    /// GPU 零拷贝绑定的采集设备编号（[`VideoBlit::source`]）；内存路径是 None
+    pub(super) fn gpu_binding(&self) -> Option<u64> {
+        self.gpu.as_ref().map(|g| g.blit.source)
+    }
+
+    /// GPU 零拷贝绑定的采集设备所在显卡的 LUID
+    pub(super) fn gpu_luid(&self) -> Option<u64> {
+        self.gpu.as_ref().map(|g| g.luid)
+    }
+
+    pub(super) fn set_gpu_input(&mut self, gpu: GpuInput) {
+        self.gpu = Some(gpu);
+    }
+
+    /// 把设备管理器重发给编码器：切回同一显示器会开新的采集设备实例，池里编码器的旧绑定失效
+    pub(super) fn set_d3d_manager(&mut self, manager: &IMFDXGIDeviceManager) -> Result<()> {
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+                .context("MFT_MESSAGE_SET_D3D_MANAGER")
+        }
+    }
+
+    /// FLUSH 掉旧流排着的帧，并把剩余事件排干（错误状态照旧报错）
+    pub(super) fn flush(&mut self) -> Result<()> {
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
+                .context("MFT_MESSAGE_COMMAND_FLUSH")?;
+            if let Some(events) = &self.events {
+                while let Ok(e) = events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    let status = e.GetStatus()?;
+                    if status.is_err() {
+                        bail!("the hardware encoder reported an error while flushing: {status:?}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 复用前重新武装输入流：FLUSH 清掉旧队列，再重发 `BEGIN_STREAMING` + `START_OF_STREAM`。
+    ///
+    /// 异步 MFT 的 `METransformNeedInput` 事件靠 `START_OF_STREAM` 武装（初始化序列同此，见
+    /// [`MfEncoder::open`] 里 FLUSH→BEGIN→START）。只 FLUSH 不重发：要么事件被 drain 吃掉、
+    /// [`process_sample`] 等不到 NeedInput 卡死到超时，要么 ProcessInput 被拒（0xC00D36B5）。
+    /// 见诊断测试 `encoder_reuse_diag` 变体 A/B/C。
+    ///
+    /// 不 drain 事件：FLUSH/START 触发的 NeedInput 要留给 `process_sample` 的 pump_event 读
+    pub(super) fn restart_stream(&mut self) -> Result<()> {
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
+                .context("MFT_MESSAGE_COMMAND_FLUSH")?;
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .context("MFT_MESSAGE_NOTIFY_BEGIN_STREAMING")?;
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .context("MFT_MESSAGE_NOTIFY_START_OF_STREAM")?;
+        }
+        Ok(())
+    }
+
+    /// FLUSH 之后重置运行态（媒体类型、序列头、LTR 槽位能力不变）
+    pub(super) fn reset_for_reuse(&mut self) {
+        self.need_input = 0;
+        self.have_output = 0;
+        self.next_ltr = LtrControl::default();
+        self.epoch = Instant::now();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.next = 0;
+        }
+    }
 }
+
+/// 管线线程都是 MTA（[`ensure_init`] 里 `COINIT_MULTITHREADED`），MFT 与 D3D 对象是
+/// free-threaded COM；复用池在管线线程之间移动编码器（见 pool.rs），池的锁只保护簿记
+unsafe impl Send for MfEncoder {}
 
 impl VideoEncoder for MfEncoder {
     fn info(&self) -> &EncoderInfo {
@@ -1245,6 +1357,10 @@ impl VideoEncoder for MfEncoder {
         let tex = input.convert(frame)?;
         let sample = self.texture_input(&tex)?;
         self.submit(sample, force_key)
+    }
+
+    fn release(self: Box<Self>) -> bool {
+        super::pool::put(*self)
     }
 }
 
@@ -1514,6 +1630,180 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// 复用池生命周期诊断（手动跑：`cargo test --lib encoder_reuse_diag -- --ignored --nocapture`）。
+    /// 内存路径建真硬件编码器、合成黑帧，复现「put→take→再编」是否卡死，并对比几种复用策略：
+    /// A 当前实现（FLUSH+drain，不重发流消息）；B take 时 FLUSH 后重发 BEGIN/START 重新武装、不 drain；
+    /// C FLUSH 不 drain（看异步 NeedInput 能否被 pump 读到）；D put 停流（END_OF_STREAM+END_STREAMING）、take 重启。
+    #[test]
+    #[ignore]
+    fn encoder_reuse_diag() {
+        ensure_init().unwrap();
+        let (w, h) = (320u32, 240u32);
+        let black = vec![0u8; (w * h * 4) as usize];
+        let baseline = |tag: &str| -> MfEncoder {
+            let mut enc = MfEncoder::new(Codec::H264, w, h, 30, 1000, None)
+                .unwrap_or_else(|e| panic!("{tag}: create hw encoder: {e:#}"));
+            println!("[{tag}] async={} encoder={}", enc.events.is_some(), enc.info.name);
+            let t = Instant::now();
+            let f = enc
+                .encode(&black, true)
+                .unwrap_or_else(|e| panic!("{tag}: baseline encode: {e:#}"));
+            println!("[{tag}] baseline encode: {:?} key={:?}", t.elapsed(), f.map(|f| f.key));
+            enc
+        };
+
+        println!("\n=== A 当前实现：flush+drain，不重发 ===");
+        {
+            let mut enc = baseline("A");
+            let t = Instant::now();
+            enc.flush().unwrap();
+            enc.reset_for_reuse();
+            println!(
+                "[A] put(flush+reset): {:?} need_input={} have_output={}",
+                t.elapsed(),
+                enc.need_input,
+                enc.have_output
+            );
+            let t = Instant::now();
+            enc.flush().unwrap();
+            enc.reset_for_reuse();
+            println!(
+                "[A] take(flush+reset): {:?} need_input={} have_output={}",
+                t.elapsed(),
+                enc.need_input,
+                enc.have_output
+            );
+            let t = Instant::now();
+            match enc.encode(&black, true) {
+                Ok(f) => println!("[A] reuse encode: {:?} key={:?}", t.elapsed(), f.map(|f| f.key)),
+                Err(e) => println!("[A] reuse encode FAILED after {:?}: {e:#}", t.elapsed()),
+            }
+        }
+
+        println!("\n=== B：take 时 flush 后重发流消息（re-arm），不 drain ===");
+        {
+            let mut enc = baseline("B");
+            enc.flush().unwrap();
+            enc.reset_for_reuse();
+            let t = Instant::now();
+            let flush_r =
+                unsafe { enc.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+            let begin_r =
+                unsafe { enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) };
+            let start_r =
+                unsafe { enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) };
+            println!(
+                "[B] take(flush+re-arm): {:?} flush={} begin={} start={}",
+                t.elapsed(),
+                flush_r.is_ok(),
+                begin_r.is_ok(),
+                start_r.is_ok()
+            );
+            enc.reset_for_reuse();
+            for i in 0..5 {
+                let t = Instant::now();
+                match enc.encode(&black, i == 0) {
+                    Ok(f) => println!(
+                        "[B] reuse frame {i}: {:?} key={:?}",
+                        t.elapsed(),
+                        f.map(|f| f.key)
+                    ),
+                    Err(e) => {
+                        println!("[B] reuse frame {i} FAILED after {:?}: {e:#}", t.elapsed());
+                        break;
+                    }
+                }
+            }
+        }
+
+        println!("\n=== C：flush 不 drain，不重发 ===");
+        {
+            let mut enc = baseline("C");
+            let t = Instant::now();
+            unsafe { enc.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }.unwrap();
+            enc.reset_for_reuse();
+            println!("[C] put(flush, no drain): {:?} need_input={}", t.elapsed(), enc.need_input);
+            unsafe { enc.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }.unwrap();
+            enc.reset_for_reuse();
+            let t = Instant::now();
+            match enc.encode(&black, true) {
+                Ok(f) => println!("[C] reuse encode: {:?} key={:?}", t.elapsed(), f.map(|f| f.key)),
+                Err(e) => println!("[C] reuse encode FAILED after {:?}: {e:#}", t.elapsed()),
+            }
+        }
+
+        println!("\n=== D：put 停流（END_OF_STREAM+END_STREAMING），take 重启（BEGIN+START）===");
+        {
+            let mut enc = baseline("D");
+            let t = Instant::now();
+            let eos =
+                unsafe { enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0) };
+            let est =
+                unsafe { enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0) };
+            println!(
+                "[D] put(end_of_stream+end_streaming): {:?} eos={} est={}",
+                t.elapsed(),
+                eos.is_ok(),
+                est.is_ok()
+            );
+            enc.reset_for_reuse();
+            let t = Instant::now();
+            let begin =
+                unsafe { enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) };
+            let start =
+                unsafe { enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) };
+            println!(
+                "[D] take(begin+start): {:?} begin={} start={}",
+                t.elapsed(),
+                begin.is_ok(),
+                start.is_ok()
+            );
+            let t = Instant::now();
+            match enc.encode(&black, true) {
+                Ok(f) => println!("[D] reuse encode: {:?} key={:?}", t.elapsed(), f.map(|f| f.key)),
+                Err(e) => println!("[D] reuse encode FAILED after {:?}: {e:#}", t.elapsed()),
+            }
+        }
+
+        println!("\n=== E：GPU 零拷贝路径的 restart_stream（生产卡死正是这条路）===");
+        for (name, src) in sources() {
+            let g = two_colors(&src, 1920, 1080, Rotation::None);
+            let mut e = match MfEncoder::open_any(Codec::H264, 1280, 720, 30, 4000, Some(&g)) {
+                Ok(e) => e,
+                Err(err) => {
+                    println!("[E] {name}: 打不开 GPU 编码器：{err:#}");
+                    continue;
+                }
+            };
+            println!("[E] {name}: async={} encoder={}", e.events.is_some(), e.info.name);
+            let t = Instant::now();
+            if let Err(err) = e.encode_gpu(&g, true) {
+                println!("[E] {name} baseline encode_gpu FAILED after {:?}: {err:#}", t.elapsed());
+                continue;
+            }
+            println!("[E] {name} baseline encode_gpu: {:?}", t.elapsed());
+            let t = Instant::now();
+            if let Err(err) = e.restart_stream() {
+                println!("[E] {name} restart_stream FAILED after {:?}: {err:#}", t.elapsed());
+                continue;
+            }
+            println!("[E] {name} restart_stream: {:?}", t.elapsed());
+            e.reset_for_reuse();
+            for i in 0..3 {
+                let t = Instant::now();
+                match e.encode_gpu(&g, i == 0) {
+                    Ok(Some(f)) => println!("[E] {name} reuse frame {i}: {:?} key={}", t.elapsed(), f.key),
+                    Ok(None) => println!("[E] {name} reuse frame {i}: no output"),
+                    Err(err) => {
+                        println!("[E] {name} reuse frame {i} FAILED after {:?}: {err:#}", t.elapsed());
+                        break;
+                    }
+                }
+            }
+            break; // 只测第一个能打开 GPU 编码器的适配器
         }
     }
 

@@ -737,6 +737,7 @@ impl Desktop {
     /// 改看 `view`（[`resolve_view`] 过的）：换了显示器的那几路停掉现在的编码管线、重新开始（新管线从关键帧开始，
     /// 旧的编码帧不能夹在中间），只是大小变了的更新画质，不再看的停掉。返回看的显示器变没变
     async fn apply_view(&mut self, view: Vec<StreamView>) -> bool {
+        let diag_t0 = std::time::Instant::now(); // DIAG
         let old = std::mem::replace(&mut self.view, view);
         let moved = old.len() != self.view.len()
             || old
@@ -748,6 +749,7 @@ impl Desktop {
                 // 按着的鼠标键、按键不要带到另一个显示器上
                 injector.release_all();
             }
+            let diag_stop = std::time::Instant::now(); // DIAG
             for (stream, (was, now)) in old.iter().zip(&self.view).enumerate() {
                 if was.display != now.display
                     && let Some(p) = self.pipelines[stream].take()
@@ -755,9 +757,17 @@ impl Desktop {
                     p.stop().await;
                 }
             }
+            info!( // DIAG
+                took_ms = diag_stop.elapsed().as_millis() as u64,
+                "DIAG apply_view: stop old pipelines"
+            );
             info!(session_id = self.session_id, view = ?self.view, "showing displays");
         }
         self.sync_video().await;
+        info!( // DIAG
+            total_ms = diag_t0.elapsed().as_millis() as u64,
+            "DIAG apply_view: total"
+        );
         moved
     }
 

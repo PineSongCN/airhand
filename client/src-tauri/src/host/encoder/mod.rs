@@ -26,6 +26,8 @@ mod linux;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
+mod pool;
+#[cfg(windows)]
 pub(super) use mf::probe_adapter;
 #[cfg(any(windows, target_os = "linux"))]
 mod riv;
@@ -165,6 +167,11 @@ pub trait VideoEncoder {
     fn encode_gpu(&mut self, _frame: &GpuFrame, _force_key: bool) -> Result<Option<EncodedFrame>> {
         bail!("this encoder only takes frames in memory")
     }
+    /// 把编码器交还给复用池（Windows 硬件编码器，见 `pool.rs`）：true 是收进池子了，
+    /// false 是照常拆掉。默认实现直接拆
+    fn release(self: Box<Self>) -> bool {
+        false
+    }
 }
 
 fn crop_only((src_w, src_h): (u32, u32), (w, h): (u32, u32)) -> bool {
@@ -286,6 +293,14 @@ fn hardware_encoder(
     kbps: u32,
     gpu: Option<&GpuFrame>,
 ) -> Result<Box<dyn VideoEncoder>> {
+    // 先看复用池：切显示器时规格常常一样，命中就省掉整段编码器初始化（见 pool.rs）
+    if let Some(e) = pool::take(codec, w, h, fps, gpu) {
+        info!(
+            encoder = %e.info().name,
+            w, h, fps, "encoder reused from the pool"
+        );
+        return Ok(Box::new(e));
+    }
     Ok(Box::new(mf::MfEncoder::new(codec, w, h, fps, kbps, gpu)?))
 }
 
@@ -437,6 +452,11 @@ impl Encoder {
 
     pub fn info(&self) -> &EncoderInfo {
         self.inner.info()
+    }
+
+    /// 拆掉编码器：能交回复用池的就交回（见 [`VideoEncoder::release`]），否则照常销毁
+    pub fn release(self) -> bool {
+        self.inner.release()
     }
 
     /// 直接接收采集纹理。RIV 的无损路径仍会按需读回像素。

@@ -126,11 +126,16 @@ impl Pipeline {
     /// Join off the async worker before replacing a pipeline: old encoded frames
     /// must not interleave with the new encoder's keyframe.
     pub async fn stop(mut self) {
+        let diag_t0 = Instant::now(); // DIAG
         self.ctrl.stop.store(true, Ordering::Release);
         self.ctrl.flow.wake();
         if let Some(thread) = self.thread.take() {
             let _ = tokio::task::spawn_blocking(move || thread.join()).await;
         }
+        info!( // DIAG
+            took_ms = diag_t0.elapsed().as_millis() as u64,
+            "DIAG pipeline stop: flag to join"
+        );
     }
 
     /// 暂停或不再看这一路：先等编码线程退出（释放采集订阅），再清在途帧，
@@ -197,6 +202,14 @@ fn drop_encoder(enc: &mut Option<Encoder>) {
     }
 }
 
+/// 把健康的编码器交回复用池（见 encoder/pool.rs）：收不进去就照常拆掉。
+/// 坏掉的编码器不走这里（编码失败处直接拆，别把坏的放回池子）
+fn recycle_encoder(enc: &mut Option<Encoder>) {
+    if let Some(e) = enc.take() {
+        e.release();
+    }
+}
+
 #[derive(Default)]
 struct EncoderFailures {
     hardware: u32,
@@ -236,12 +249,20 @@ fn run(
     out: Outbox,
 ) {
     capture::raise_priority();
+    let diag_t0 = Instant::now(); // DIAG
     // 先读版本，避免恢复时紧跟着的画质更新落在读设置和读版本之间而被漏掉。
     let mut ver = ctrl.settings_ver.load(Ordering::Acquire);
     let mut settings = *ctrl.settings.lock().unwrap();
     // 控制端的游戏模式要光标画进画面：读带光标的那一路（见 capture 的"带光标的画面"）
     let mut draw = settings.draw_cursor;
+    let mut diag_first_frame: Option<u64> = None; // DIAG
+    let mut diag_first_key_sent: Option<u64> = None; // DIAG
     let mut sub = screen.subscribe(settings.fps, settings.max_short, draw);
+    info!( // DIAG
+        screen = sub.index(),
+        took_ms = diag_t0.elapsed().as_millis() as u64,
+        "DIAG pipeline: capture subscribe"
+    );
     let mut enc: Option<Encoder> = None;
     // 硬件编码器连续失败时改用软件编码；GPU 零拷贝连续失败时硬件编码器改用内存里的画面
     let mut failures = EncoderFailures::default();
@@ -268,7 +289,7 @@ fn run(
     let send = |msg: &HostMsg| send_msg_cancellable(&out, &ctrl.stop, msg);
     let notice = |n: Notice| send(&HostMsg::Notice(Some(n)));
 
-    while !ctrl.stop.load(Ordering::Acquire) {
+    'main: while !ctrl.stop.load(Ordering::Acquire) {
         let v = ctrl.settings_ver.load(Ordering::Acquire);
         if v != ver {
             ver = v;
@@ -396,13 +417,18 @@ fn run(
             .wait_window(settings.fps, &ctrl.stop, Duration::from_millis(50))
         {
             if ctrl.stop.load(Ordering::Acquire) {
-                return;
+                break 'main;
             }
         }
         // 取等待期间到达的最新一帧；没有的话重新编码上一帧（关键帧、补画质）
         let (frame, fresh) = match slot.try_newer(frame_seq, draw) {
             Some((s, f)) => {
                 frame_seq = s;
+                if diag_first_frame.is_none() {
+                    let ms = diag_t0.elapsed().as_millis() as u64; // DIAG
+                    info!(ms, "DIAG pipeline: first frame"); // DIAG
+                    diag_first_frame = Some(ms); // DIAG
+                }
                 (f, true)
             }
             None => match &last_frame {
@@ -418,7 +444,8 @@ fn run(
             .as_ref()
             .is_some_and(|e| e.compatible(&frame, &settings))
         {
-            drop_encoder(&mut enc);
+            // 规格变了要重建：旧编码器还健康的话交回复用池（切显示器来回切时大概率命中）
+            recycle_encoder(&mut enc);
             match Encoder::new(
                 &frame,
                 &settings,
@@ -501,7 +528,7 @@ fn run(
                     .wait_room(size, &ctrl.stop, Duration::from_millis(50))
                 {
                     if ctrl.stop.load(Ordering::Acquire) {
-                        return;
+                        break 'main;
                     }
                 }
                 let (seq, reference) = ctrl.flow.sent_frame(size, ef.key, plan, ef.ltr);
@@ -529,6 +556,11 @@ fn run(
                 if !send_cancellable(&video, &ctrl.stop, packet) {
                     ctrl.flow.discard(seq);
                     break;
+                }
+                if diag_first_key_sent.is_none() && ef.key {
+                    let ms = diag_t0.elapsed().as_millis() as u64; // DIAG
+                    info!(ms, "DIAG pipeline: first keyframe sent"); // DIAG
+                    diag_first_key_sent = Some(ms); // DIAG
                 }
             }
             Ok(None) => {
@@ -558,6 +590,8 @@ fn run(
         }
         last_frame = Some(frame);
     }
+    // 管线退出：健康的编码器交回复用池，下次同规格直接命中
+    recycle_encoder(&mut enc);
     info!(stream, screen = sub.index(), "encoding pipeline stopped");
 }
 
