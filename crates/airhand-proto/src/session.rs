@@ -266,6 +266,11 @@ pub enum HostMsg {
         state: PrivacyState,
         #[n(1)]
         detail: Option<String>,
+        /// 被控端这次防窥用的是不是「隐私屏保」（Windows；`Some(false)` = 物理屏幕隔离等其他方式）。
+        /// 旧版本被控端没有这个字段（`None` = 没说，控制端不据此禁用东西）：屏保盖着桌面期间被控端
+        /// 不管理虚拟显示器，「加显示器」命令不会被兑现，控制端据此禁用加屏按钮并说明原因
+        #[n(2)]
+        saver: Option<bool>,
     },
     /// 被控端现在能不能接手柄（见模块说明的"手柄"）。Hello 之后发一次，之后有变化再发；不发的被控端不能接。
     /// `detail`：出错时给排查问题用的技术信息（英文，同 [`Notice::CaptureFailed`]）
@@ -1999,15 +2004,27 @@ mod tests {
             SessionLane::Control
         );
 
-        // 防窥模式：新版本加的状态留着原值（控制端当作不支持）
+        // 防窥模式：新版本加的状态留着原值（控制端当作不支持）；saver 标志原样往返
         let privacy = HostMsg::Privacy {
             state: PrivacyState::Unknown(42),
             detail: Some("x".into()),
+            saver: Some(true),
         };
         let back: HostMsg = minicbor::decode(&minicbor::to_vec(&privacy).unwrap()).unwrap();
         assert!(matches!(
             back,
-            HostMsg::Privacy { state: PrivacyState::Unknown(42), detail: Some(ref d) } if d == "x"
+            HostMsg::Privacy { state: PrivacyState::Unknown(42), detail: Some(ref d), saver: Some(true) } if d == "x"
+        ));
+        // 旧版本被控端不带 saver：解码成 None（字段缺席），不炸
+        let old = minicbor::to_vec(&HostMsg::Privacy {
+            state: PrivacyState::On,
+            detail: None,
+            saver: None,
+        }).unwrap();
+        let back: HostMsg = minicbor::decode(&old).unwrap();
+        assert!(matches!(
+            back,
+            HostMsg::Privacy { state: PrivacyState::On, detail: None, saver: None }
         ));
         assert_eq!(back.lane(), SessionLane::Control);
         let on = ControllerMsg::Privacy { on: true };

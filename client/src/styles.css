@@ -1335,6 +1335,16 @@ kbd {
 .display-add.busy svg {
   animation: spin 1s linear infinite;
 }
+/* 隐私屏保防窥：看着禁用但仍可点，点击给提示（.blocked:hover 盖过上面的悬停高亮） */
+.display-add.blocked {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.display-add.blocked:hover {
+  background: transparent;
+  border-color: var(--border-2);
+  color: var(--text-3);
+}
 .dtab {
   flex: none;
   height: 30px;

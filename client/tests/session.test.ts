@@ -2713,6 +2713,34 @@ test("虚拟屏等待状态：上限以对方声明的能力为准，断开和�
   assert.equal(added().length, 2, "到上限不该再发命令");
 });
 
+test("隐私屏保防窥：加屏禁用标志在防窥期间为真（含 starting/screenOnly），关防窥恢复，旧被控端不报 saver 就不禁用", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  Object.assign(s, { sid: 7, state: "live" });
+  virtHello(s, 4);
+
+  // 物理屏幕隔离（saver=false）：照常能加
+  s.onEvent({ type: "privacy", state: "on", detail: null, saver: false });
+  assert.equal(s.privacySaverBlocksAdd, false);
+
+  // 隐私屏保：开着、正在开（方式已定）、只遮盖（USB 键鼠已放）期间都加不了
+  s.onEvent({ type: "privacy", state: "starting", detail: null, saver: true });
+  assert.equal(s.privacySaverBlocksAdd, true);
+  s.onEvent({ type: "privacy", state: "on", detail: null, saver: true });
+  assert.equal(s.privacySaverBlocksAdd, true);
+  s.onEvent({ type: "privacy", state: "screenOnly", detail: null, saver: true });
+  assert.equal(s.privacySaverBlocksAdd, true);
+
+  // 关掉防窥：就算最近一次方式是屏保也恢复
+  s.onEvent({ type: "privacy", state: "off", detail: null, saver: true });
+  assert.equal(s.privacySaverBlocksAdd, false);
+
+  // 旧版被控端（没有 saver 字段）：未知 = 不禁用，维持原行为
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  assert.equal(s.privacySaver, false);
+  assert.equal(s.privacySaverBlocksAdd, false);
+});
+
 test("锁屏：连上后发现锁屏按设备设置自动试一次解锁，凭据随命令发来；失败不自动重试，解锁清掉后能再试", async () => {
   const h = sessionHarness(async () => granted);
   const s = h.create("desktop");

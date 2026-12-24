@@ -282,16 +282,19 @@ export function SessionView({ s }: { s: RemoteSession }) {
           {!fileMode && <>
             <DisplayTabs s={s} onToast={setToast} />
             {/* 新增虚拟显示器：显示器标签右边的加号按钮。对方能力为 0（补不了：手机 / macOS /
-                没装驱动的旧版本）就不显示，免得点了白等 20 秒或直接报错；到上限时给提示 */}
+                没装驱动的旧版本）就不显示，免得点了白等 20 秒或直接报错；到上限时给提示；
+                「隐私屏保」防窥期间对方兑现不了加屏，置灰按钮、点击说明原因 */}
             {s.maxVirtualDisplays > 0 && (
             <button
-              className={`display-add ${s.addingVirtualDisplay ? "busy" : ""}`}
+              className={`display-add ${s.addingVirtualDisplay ? "busy" : ""} ${s.privacySaverBlocksAdd ? "blocked" : ""}`}
               type="button"
-              title={t("session.addVirtualDisplay")}
+              title={s.privacySaverBlocksAdd ? t("session.virtualDisplaySaverBlocked") : t("session.addVirtualDisplay")}
               aria-label={t("session.addVirtualDisplayShort")}
+              aria-disabled={s.privacySaverBlocksAdd || undefined}
               disabled={s.addingVirtualDisplay}
               onClick={() => {
-                if (s.virtualDisplayCount >= s.virtualDisplayLimit) setToast(t("session.virtualDisplayLimit"));
+                if (s.privacySaverBlocksAdd) setToast(t("session.virtualDisplaySaverBlocked"));
+                else if (s.virtualDisplayCount >= s.virtualDisplayLimit) setToast(t("session.virtualDisplayLimit"));
                 else s.addVirtualDisplay();
               }}
             >

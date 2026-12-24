@@ -307,6 +307,9 @@ export class RemoteSession implements GamepadTarget {
   privacyWarning = false;
   /** 要防窥模式（开关）：重连时在连接选项里带上，对方就一直保持防窥。跟着对方说的状态变 */
   privacyWanted = false;
+  /** 对方这次防窥的方式是不是「隐私屏保」（新版被控端才报；旧的不报 = false）：屏保防窥
+      开着期间对方不管理虚拟显示器，"加显示器"命令不会被兑现 */
+  privacySaver = false;
   virtualDisplay: VirtualDisplayStatus | null = null;
   /** 用户的选择和被控端的报告分开。每次连接只恢复一次，不用读回值覆盖偏好。 */
   private virtualDisplayChoice: VirtualDisplaySettings | null = null;
@@ -680,6 +683,7 @@ export class RemoteSession implements GamepadTarget {
     this.privacyState = null;
     this.privacyDetail = null;
     this.privacyWarning = false;
+    this.privacySaver = false;
     this.extensionState = null;
     this.syncVirtualDisplay(null);
     this.restoreDisplayPending = !!this.virtualDisplayChoice;
@@ -1088,6 +1092,7 @@ export class RemoteSession implements GamepadTarget {
         const requested = this.privacyState === null && this.privacyWanted;
         this.privacyState = ev.state;
         this.privacyDetail = ev.detail;
+        this.privacySaver = ev.saver ?? false;
         // 开关跟着对方说的变：别的控制端打开 / 关掉了、没能打开，都以对方的为准
         this.privacyWanted = ev.state === "on" || ev.state === "screenOnly" || ev.state === "starting";
         this.privacyWarning = (requested && !this.privacyWanted) || ev.state === "screenOnly"
@@ -2321,6 +2326,13 @@ export class RemoteSession implements GamepadTarget {
     return this.maxVirtualDisplays;
   }
 
+  /** 「隐私屏保」防窥开着期间加不了屏：被控端的屏保循环不管理虚拟显示器，加了也没人兑现。
+      旧版被控端不报 saver（未知），不禁用，维持原行为 */
+  get privacySaverBlocksAdd(): boolean {
+    return this.privacySaver
+      && (this.privacyState === "starting" || this.privacyState === "on" || this.privacyState === "screenOnly");
+  }
+
   /**
    * 重连 / 新握手 / 销毁：清掉虚拟显示器的"等对方回话"状态。
    * 旧定时器会在 20 秒后弹出、覆盖新连接的提示；旧标志会让加屏/关屏按钮一直不响应
@@ -2714,6 +2726,7 @@ export class RemoteSession implements GamepadTarget {
       this.clipboardSync = false;
       this.micEnabled = this.privacyWanted = this.hostMuteWanted = false;
       this.micState = this.gamepadState = this.privacyState = this.hostMute = null;
+      this.privacySaver = false;
       this.syncVirtualDisplay(null);
       this.hostMuteFailed = this.privacyWarning = false;
       this.syncMic();

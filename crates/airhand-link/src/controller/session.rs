@@ -339,10 +339,14 @@ pub enum SessionEvent {
         state: airhand_proto::session::CameraState,
     },
     /// 被控端的防窥模式（见 [`super`] 的"防窥模式"）：会话开始时一次，之后有变化再来。
-    /// 被控端不支持时不会有。`detail`：没能打开时给排查问题用的技术信息（英文）
+    /// 被控端不支持时不会有。`detail`：没能打开时给排查问题用的技术信息（英文）；
+    /// `saver`：这次防窥用的是不是「隐私屏保」（旧版本被控端不带 = 未知；屏保盖着桌面期间
+    /// 被控端不管理虚拟显示器，控制台据此禁用加屏按钮）
     Privacy {
         state: PrivacyState,
         detail: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        saver: Option<bool>,
     },
     /// 本会话请求静音被控端的状态；不支持时不发
     HostMute { on: bool, failed: bool },
@@ -1087,14 +1091,14 @@ pub(super) async fn run(
                     let status = status.filter(|s| s.state.is_known() && s.settings.valid());
                     let _ = out.event(SessionEvent::VirtualDisplay { status });
                 }
-                HostMsg::Privacy { state, detail } => {
+                HostMsg::Privacy { state, detail, saver } => {
                     // 对方版本新增的状态：不知道是什么意思，当作开不了（界面显示开关，但不能打开）
                     let state = if state.is_known() {
                         state
                     } else {
                         PrivacyState::Unavailable
                     };
-                    let _ = out.event(SessionEvent::Privacy { state, detail });
+                    let _ = out.event(SessionEvent::Privacy { state, detail, saver });
                 }
                 HostMsg::Extension {
                     state,

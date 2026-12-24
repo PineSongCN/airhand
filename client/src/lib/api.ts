@@ -727,8 +727,8 @@ export type SessionEvent =
   /** 一次远程解锁的结果（自动的或界面请求的）：ok 为 false 时凭据不对或者被控端中途锁了回去 */
   | { type: "unlockResult"; ok: boolean; method: UnlockMethod }
   | { type: "virtualDisplay"; status: VirtualDisplayStatus | null }
-  /** 被控端的防窥模式：会话开始时一次，之后有变化再来；对方不支持（Linux、手机、版本旧）时没有。detail：没能打开的原因 */
-  | { type: "privacy"; state: PrivacyState; detail: string | null }
+  /** 被控端的防窥模式：会话开始时一次，之后有变化再来；对方不支持（Linux、手机、版本旧）时没有。detail：没能打开的原因；saver：这次方式是不是「隐私屏保」（旧版被控端没有 = 未知，屏保防窥期间加不了显示器） */
+  | { type: "privacy"; state: PrivacyState; detail: string | null; saver?: boolean }
   | { type: "extension"; state: ExtensionState; landscape?: boolean; shared?: boolean; position?: ExtensionPosition }
   /** 被控端能不能接本机的手柄：会话开始时一次，之后有变化再来；对方不能接（手机、版本旧）时没有。detail：出错时的技术信息 */
   | { type: "gamepad"; state: GamepadSupport; detail: string | null }

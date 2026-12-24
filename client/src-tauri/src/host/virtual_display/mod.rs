@@ -129,6 +129,9 @@ impl Default for Mode {
 pub struct Privacy {
     pub state: PrivacyState,
     pub detail: Option<String>,
+    /// 这次防窥用的是不是「隐私屏保」（非 Windows 恒 false）：屏保盖着桌面期间管理线程
+    /// 不跑 VDD 计划，控制端的加屏命令不会被兑现，控制端据此禁用加屏按钮
+    pub saver: bool,
 }
 
 struct Hub {
@@ -613,6 +616,7 @@ static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
     privacy: watch::Sender::new(Privacy {
         state: PrivacyState::Unavailable,
         detail: None,
+        saver: false,
     }),
     displays: watch::Sender::new(0),
     failure: watch::Sender::new(None),
@@ -679,7 +683,16 @@ fn privacy_status(w: &Wanted, now: Instant) -> Privacy {
     } else {
         (PrivacyState::Off, None)
     };
-    Privacy { state, detail }
+    let saver = {
+        #[cfg(windows)]
+        {
+            w.use_saver(now)
+        }
+        // 非 Windows（macOS 窗帘）没有屏保方式
+        #[cfg(not(windows))]
+        false
+    };
+    Privacy { state, detail, saver }
 }
 
 /// 按现在想要的、管理线程报告的，更新发给控制端的状态
@@ -1525,6 +1538,28 @@ mod tests {
         assert_eq!(privacy_status(&w, now).state, PrivacyState::On);
         w.set_privacy(1, false, now);
         assert_eq!(privacy_status(&w, now).state, PrivacyState::Off);
+    }
+
+    /// 报给控制端的 saver 标志就是「加屏按钮禁不禁用」的依据：隔离模式 false、屏保 true
+    #[cfg(windows)]
+    #[test]
+    fn privacy_reports_the_method_so_the_controller_can_guard_add_display() {
+        let now = Instant::now();
+        let mut w = desktop(PrivacyPolicy::Manual);
+        w.set_privacy(1, true, now);
+        w.on = true;
+        assert_eq!(privacy_status(&w, now).state, PrivacyState::On);
+        assert!(!privacy_status(&w, now).saver, "隔离模式：加屏照常可用");
+        w.set_privacy(1, false, now);
+
+        let mut w = desktop(PrivacyPolicy::Manual);
+        w.saver = true;
+        w.set_privacy(1, true, now);
+        w.on = true;
+        assert_eq!(privacy_status(&w, now).state, PrivacyState::On);
+        assert!(privacy_status(&w, now).saver, "屏保防窥期间：控制端禁用加屏");
+        w.set_privacy(1, false, now);
+        assert!(privacy_status(&w, now).saver, "关掉后报配置所选方式");
     }
 
     #[cfg(windows)]

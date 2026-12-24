@@ -545,6 +545,7 @@ export default {
   "session.addVirtualDisplay": "在对方电脑上加一块虚拟显示器",
   "session.addVirtualDisplayShort": "加显示器",
   "session.virtualDisplayLimit": "已经加到虚拟显示器上限了",
+  "session.virtualDisplaySaverBlocked": "对方正用「隐私屏保」防窥，这时加不了虚拟显示器：先关掉防窥再试",
   "session.removeVirtualDisplay": "关闭这块虚拟显示器",
   "session.popOut": "在新窗口中打开",
   "session.popIn": "放回主窗口",

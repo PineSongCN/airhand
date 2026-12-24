@@ -410,6 +410,7 @@ fn session_messages_layout() {
         HostMsg::Privacy {
             state: PrivacyState::On,
             detail: None,
+            saver: None,
         },
         "820e8104",
     );
@@ -417,6 +418,7 @@ fn session_messages_layout() {
         HostMsg::Privacy {
             state: PrivacyState::Failed,
             detail: Some("x".into()),
+            saver: None,
         },
         "820e82056178",
     );
@@ -424,8 +426,26 @@ fn session_messages_layout() {
         HostMsg::Privacy {
             state: PrivacyState::ScreenOnly,
             detail: None,
+            saver: None,
         },
         "820e8106",
+    );
+    // 新字段：这次防窥用不用屏保（Some 才编码，None 与旧版字节一致）
+    golden(
+        HostMsg::Privacy {
+            state: PrivacyState::On,
+            detail: None,
+            saver: Some(true),
+        },
+        "820e8304f6f5",
+    );
+    golden(
+        HostMsg::Privacy {
+            state: PrivacyState::ScreenOnly,
+            detail: Some("y".into()),
+            saver: Some(false),
+        },
+        "820e83066179f4",
     );
     golden(ControllerMsg::Privacy { on: true }, "820d81f5");
     golden(ControllerMsg::HostMute { on: true }, "821181f5");

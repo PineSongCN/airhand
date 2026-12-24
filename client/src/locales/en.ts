@@ -533,6 +533,7 @@ const en: Record<MsgKey, Msg> = {
   "session.addVirtualDisplay": "Add a virtual display on the remote computer",
   "session.addVirtualDisplayShort": "Add display",
   "session.virtualDisplayLimit": "The maximum number of virtual displays has been added",
+  "session.virtualDisplaySaverBlocked": "The remote computer is using Privacy screen mode, so displays can't be added right now: turn privacy off there and try again",
   "session.removeVirtualDisplay": "Close this virtual display",
   "session.popOut": "Open in a new window",
   "session.popIn": "Move back to the main window",

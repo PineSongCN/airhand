@@ -583,6 +583,7 @@ impl Desktop {
         self.out.send(&HostMsg::Privacy {
             state: p.state,
             detail: p.detail.clone(),
+            saver: Some(p.saver),
         })?;
         self.privacy_sent = Some(p);
         Ok(())
