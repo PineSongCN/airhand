@@ -14,11 +14,15 @@
 // 列表里的项悬浮时在右侧给重命名、删除（本机走 local_rename / local_remove 命令，远程
 // 走会话的 panelRename / panelRemove；"此电脑"根和远程根列表是虚拟的/公告的根，不给）。
 // 任务行的方向标签后面跟着接收方的路径（上传 = 远程目录 + 文件名，下载 = 本机落点）。
+//
+// 两栏各自能排序（名称 / 修改时间 / 大小 / 类型，升序降序），规矩在 lib/file-sort.ts：
+// 文件夹始终在前，值读不出来的排在最后。默认修改时间降序（DEFAULT_SORT），只记在组件状态里，关掉面板就回到它。
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FileEntry, Problem } from "../lib/api";
 import { FILE_ERRORS } from "../lib/files";
-import { useT } from "../lib/i18n";
+import { sortEntries, type SortDir, type SortKey } from "../lib/file-sort";
+import { useT, type MsgKey } from "../lib/i18n";
 import { problemText } from "../lib/messages";
 import { OS } from "../lib/platform";
 import type { RemoteSession } from "../lib/session";
@@ -33,6 +37,8 @@ import {
   IconPencil,
   IconRefresh,
   IconServer,
+  IconSortAsc,
+  IconSortDesc,
   IconTrash,
   fileKind,
   type FileKind,
@@ -42,6 +48,20 @@ import {
 const CHUNK = 1 << 20;
 /** 单个文件最多这么多字节（panel_download_save 的上限） */
 const MAX_BYTES = 1 << 30;
+
+/** 一栏的排序选择（两栏各一份，只本次面板） */
+type SortState = { key: SortKey; dir: SortDir };
+
+/** 打开面板时的排序：修改时间降序，新的在前 */
+const DEFAULT_SORT: SortState = { key: "mtime", dir: "desc" };
+
+/** 排序方式的下拉选项（标签在 locales 里） */
+const SORT_KEYS: { key: SortKey; label: MsgKey }[] = [
+  { key: "name", label: "filePanel.sort.name" },
+  { key: "mtime", label: "filePanel.sort.mtime" },
+  { key: "size", label: "filePanel.sort.size" },
+  { key: "type", label: "filePanel.sort.type" },
+];
 
 let nextFile = 1;
 
@@ -177,6 +197,8 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
   const entries = useRef(new Map<string, FileEntry>());
   /** 点进一个目录时排个号：快速切换时只认最后一次的回答 */
   const navSeq = useRef(0);
+  /** 这一栏的排序 */
+  const [remoteSort, setRemoteSort] = useState<SortState>(DEFAULT_SORT);
 
   // 本机栏浏览状态：面包屑（空数组是"此电脑"）、当前目录的项、勾选的文件（绝对路径做键）
   const [localCrumb, setLocalCrumb] = useState<Crumb[]>([]);
@@ -185,6 +207,8 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
   const [localLoadFailed, setLocalLoadFailed] = useState(false);
   const [localSelected, setLocalSelected] = useState<ReadonlySet<string>>(new Set());
   const localNavSeq = useRef(0);
+  /** 这一栏的排序 */
+  const [localSort, setLocalSort] = useState<SortState>(DEFAULT_SORT);
   /** 新建文件夹：输入条开没开、名字 */
   const [mkdir, setMkdir] = useState(false);
   const [mkdirName, setMkdirName] = useState("");
@@ -390,6 +414,18 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
   useEffect(() => {
     if (panel) void go(null);
   }, [panel]);
+
+  // ── 排序 ──
+
+  /** 两栏显示出来的顺序（规矩见 lib/file-sort.ts）：列表换了或者换了排序方式时重算 */
+  const shownLocal = useMemo(
+    () => sortEntries(localItems, localSort.key, localSort.dir, (e) => e.name),
+    [localItems, localSort],
+  );
+  const shownRemote = useMemo(
+    () => sortEntries(items, remoteSort.key, remoteSort.dir, (e) => lastName(e.path)),
+    [items, remoteSort],
+  );
 
   // ── 发送 / 接收（demo 中间那两个方向按钮） ──
 
@@ -703,6 +739,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
                 <span className="fp-count">{t("filePanel.count", { n: localItems.length })}</span>
               </span>
               <span className="fp-tools">
+                <SortControls value={localSort} onChange={setLocalSort} />
                 <button
                   className="icon-btn"
                   aria-label={t("filePanel.refresh")}
@@ -779,7 +816,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
               ) : localItems.length === 0 ? (
                 <div className="fp-note">{t("filePanel.empty")}</div>
               ) : (
-                localItems.map((e) => {
+                shownLocal.map((e) => {
                   if (e.kind === "link") {
                     return (
                       <div key={e.path} className="fp-item link" title={e.path}>
@@ -858,6 +895,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
                 <span className="fp-count">{t("filePanel.count", { n: items.length })}</span>
               </span>
               <span className="fp-tools">
+                <SortControls value={remoteSort} onChange={setRemoteSort} />
                 <button
                   className="icon-btn"
                   aria-label={t("filePanel.refresh")}
@@ -903,7 +941,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
               ) : items.length === 0 ? (
                 <div className="fp-note">{t("filePanel.empty")}</div>
               ) : (
-                items.map((entry) => {
+                shownRemote.map((entry) => {
                   const full = here ? [...here, ...entry.path] : entry.path;
                   const k = key(full);
                   const name = lastName(entry.path);
@@ -1064,6 +1102,38 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
         </div>
       )}
     </dialog>
+  );
+}
+
+/** 一栏的排序控件：下拉选排什么，旁边一个按钮翻升序还是降序（图标是现在这个方向，
+ * 标签说的是点一下会变成什么）。两栏各一个，排序的规矩见 lib/file-sort.ts */
+function SortControls({ value, onChange }: { value: SortState; onChange: (next: SortState) => void }) {
+  const t = useT();
+  const asc = value.dir === "asc";
+  return (
+    <>
+      <select
+        className="fp-sort"
+        value={value.key}
+        aria-label={t("filePanel.sortBy")}
+        title={t("filePanel.sortBy")}
+        onChange={(e) => onChange({ ...value, key: e.target.value as SortKey })}
+      >
+        {SORT_KEYS.map((o) => (
+          <option key={o.key} value={o.key}>
+            {t(o.label)}
+          </option>
+        ))}
+      </select>
+      <button
+        className="icon-btn"
+        aria-label={asc ? t("filePanel.sortDesc") : t("filePanel.sortAsc")}
+        title={asc ? t("filePanel.sortDesc") : t("filePanel.sortAsc")}
+        onClick={() => onChange({ ...value, dir: asc ? "desc" : "asc" })}
+      >
+        {asc ? <IconSortAsc size={14} /> : <IconSortDesc size={14} />}
+      </button>
+    </>
   );
 }
 

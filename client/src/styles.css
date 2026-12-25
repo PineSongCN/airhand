@@ -4482,6 +4482,41 @@ html.os-mac .stage .remote-canvas.metal-ready { opacity: 0; }
   gap: 4px;
   flex-shrink: 0;
 }
+/* 一栏的排序方式（见 components/FilePanel.tsx）：排什么 + 升序还是降序。
+   栏窄的时候先挤它（min-width: 0），刷新、新建文件夹那两个按钮不让位 */
+.fp-sort {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 96px;
+  padding: 0 19px 0 7px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-2);
+  background: var(--sunken);
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-2) 50%),
+    linear-gradient(135deg, var(--text-2) 50%, transparent 50%);
+  background-position:
+    calc(100% - 11px) calc(50% + 1px),
+    calc(100% - 7px) calc(50% + 1px);
+  background-size: 4px 4px, 4px 4px;
+  background-repeat: no-repeat;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  appearance: none;
+}
+.fp-sort:hover {
+  border-color: var(--text-3);
+  color: var(--text);
+}
+.fp-sort:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.fp-sort option {
+  background: var(--surface);
+  color: var(--text);
+}
 .fp-mid {
   width: 76px;
   display: flex;

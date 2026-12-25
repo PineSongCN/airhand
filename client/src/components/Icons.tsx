@@ -372,6 +372,16 @@ export const IconKey = (p: P) =>
 export const IconArrowLeft = (p: P) => base(p, <path d="M19 12H5M11 6l-6 6 6 6" />);
 export const IconArrowUp = (p: P) => base(p, <path d="M12 19V5M5 12l7-7 7 7" />);
 export const IconArrowDown = (p: P) => base(p, <path d="M12 5v14M5 12l7 7 7-7" />);
+/** 排序方向：升序（三条线由短到长，箭头朝上） */
+export const IconSortAsc = (p: P) => base(p, <>
+  <path d="M3 6h5M3 12h9M3 18h12" />
+  <path d="M20 17V6M17.5 8.5 20 6l2.5 2.5" />
+</>);
+/** 排序方向：降序（三条线由长到短，箭头朝下） */
+export const IconSortDesc = (p: P) => base(p, <>
+  <path d="M3 6h12M3 12h9M3 18h5" />
+  <path d="M20 7v11M17.5 15.5 20 18l2.5-2.5" />
+</>);
 /** 更新 */
 export const IconDownload = (p: P) => base(p, <path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14" />);
 /** 文件夹（文件面板） */
