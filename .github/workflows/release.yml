@@ -67,9 +67,7 @@ env:
   AIRHAND_UPDATE_REPO: ${{ github.repository }}
   AIRHAND_UPDATE_PUBLIC_KEY: ${{ vars.AIRHAND_UPDATE_PUBLIC_KEY }}
   CARGO_TERM_COLOR: always
-  # macOS / iOS 想要的 Xcode 版本，和开发时用的一致。macOS 那两个 job 跑在 GA 镜像（macos-26）上，
-  # 里面装的是 26.x、未必有这个版本——选 Xcode 那步走 .github/scripts/select-xcode.sh，没有就退回
-  # 镜像里 newest 的那个；iOS job 仍要 xcode-27（见那条 job 上的注释），所以它没有回退
+  # macOS / iOS 用的 Xcode（xcode-27 机器上装着的版本之一），和开发时用的一致
   XCODE_VERSION: "27.2"
 
 defaults:
@@ -259,12 +257,9 @@ jobs:
             target: aarch64-apple-darwin
           - arch: x64
             target: x86_64-apple-darwin
-    # GA 标签，不用公共预览标签 xcode-27：预览池容量小，排队 15 分钟抢不到 runner 就被取消
-    # （rc.11 / rc.12 / rc.13 连着三轮，见 dev-release.yml 里同样的注释）。macos-26 只有 Apple 芯片的
-    # 机器：Intel 版在上面交叉编译，SDK 照样能编 x86_64（部署目标是 13，远低于 SDK 版本）；
-    # C 依赖由 cc / cmake 按 --target 编（cmake-rs 会设 CMAKE_OSX_ARCHITECTURES）。
-    # Xcode 版本靠 .github/scripts/select-xcode.sh 兜：镜像里没有 XCODE_VERSION 指的那个就挑装着的最新的
-    runs-on: macos-26
+    # Xcode 27 只有 Apple 芯片的机器：Intel 版在上面交叉编译。Xcode 27 的 SDK 仍然能编 x86_64（部署目标低于
+    # macOS 27 即可，这里是 13）；C 依赖由 cc / cmake 按 --target 编（cmake-rs 会设 CMAKE_OSX_ARCHITECTURES）
+    runs-on: xcode-27
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -272,7 +267,9 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Select Xcode
-        run: bash .github/scripts/select-xcode.sh
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          xcodebuild -version
 
       - uses: actions/setup-node@v6
         with:
@@ -404,10 +401,7 @@ jobs:
   ios:
     name: iOS
     needs: prepare
-    # 代码用到了新 SDK 的接口（如 allowBluetoothHFP），macos-15 默认的 Xcode 16.4 编不过；和开发时一样用 Xcode 27。
-    # ⚠️ 这条 job 留在公共预览标签 xcode-27 上、不跟着 macOS 那几条改 GA 的 macos-26：GA 镜像里没有 27.x，
-    # select-xcode.sh 的回退会挑一个更旧的 SDK，那它就不是"排不到 runner"而是"编不过"了——宁可在预览池里排队。
-    # 预览池容量波动时这条会同样排队被取消，但 iOS 产物不在 dev-release 里、不挡发版
+    # 代码用到了新 SDK 的接口（如 allowBluetoothHFP），macos-15 默认的 Xcode 16.4 编不过；和开发时一样用 Xcode 27
     runs-on: xcode-27
     timeout-minutes: 60
     env:
