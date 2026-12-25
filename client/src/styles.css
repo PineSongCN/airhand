@@ -4666,16 +4666,30 @@ html.os-mac .stage .remote-canvas.metal-ready { opacity: 0; }
   color: var(--text-2);
   flex-shrink: 0;
 }
-/* 悬浮在文件行右侧出现的重命名、删除：平时收着，悬浮（或里面的按钮有着焦点）时显示 */
+/* 悬浮在文件行右侧出现的传输、重命名、删除：平时收着，悬浮（或里面的按钮有着焦点）时显示。
+   收着的时候用 opacity + 零宽，不用 display:none——display:none（和 visibility:hidden）的子元素
+   不进 tab 序，:focus-within 就永远等不到，键盘再也按不到这几个按钮。零宽 + overflow 是为了
+   收着时不占位（和原来一样挤不到名字），pointer-events:none 是别让看不见的那块截走点击 */
 .fp-fops {
-  display: none;
+  display: flex;
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
+  max-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  /* 收着的时候它是个零宽的 flex item，父级 .fp-item 的 gap:10px 照样在它前面留一份，
+     每行右边就凭空多 10px、名字列短一截（原来 display:none 时它根本不是 flex item，没这份）。
+     用负 margin 把那一档抵掉，显形时再还回去 */
+  margin-inline-start: -10px;
 }
 .fp-item:hover .fp-fops,
 .fp-item:focus-within .fp-fops {
-  display: flex;
+  max-width: none;
+  opacity: 1;
+  pointer-events: auto;
+  margin-inline-start: 0;
 }
 /* 新建文件夹的输入条 */
 .fp-mkdir {

@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use airhand_proto::SessionLane;
 use airhand_proto::files::{
-    CHUNK, FileEntry, FileError, FileKind, FileMsg, MAX_OFFER, MAX_SERVING, MAX_TREE, PAGE, reset,
-    valid_path,
+    CHUNK, FileEntry, FileError, FileKind, FileMsg, MAX_DEPTH, MAX_OFFER, MAX_SERVING, MAX_TREE,
+    PAGE, reset, valid_path,
 };
 use airhand_proto::framing::PREFIX;
 use airhand_proto::handshake::SEAL_OVERHEAD;
@@ -399,7 +399,9 @@ impl Offer {
 }
 
 /// 整棵树（路径相对 `root`，先浅后深，每个目录里按 [`Provider::read_dir`] 的先后）和其中文件的总大小。
-/// 链接不跟随。超过 [`MAX_TREE`] 项是 [`FileError::TooMany`]；给了 `budget` 时总大小超过它就停下（返回到那时为止的）
+/// 链接不跟随。超过 [`MAX_TREE`] 项是 [`FileError::TooMany`]；给了 `budget` 时总大小超过它就停下（返回到那时为止的）。
+/// 深到 [`MAX_DEPTH`] 的子目录不往下展开、也不报错——这条是存量口径（剪贴板传输一直这么走），
+/// 控制端上传那侧撞到自己的深度封顶是**报错**的，两边不对称：下载一个特别深的文件夹可能悄悄少几项
 fn walk(
     provider: &dyn Provider,
     root: &[String],
@@ -415,7 +417,7 @@ fn walk(
             let mut path = rel.clone();
             path.extend(e.path);
             if e.kind == FileKind::Dir {
-                if path.len() + root.len() < airhand_proto::files::MAX_DEPTH {
+                if path.len() + root.len() < MAX_DEPTH {
                     dirs.push_back(path.clone());
                 } else {
                     continue;

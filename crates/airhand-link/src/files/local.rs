@@ -118,13 +118,133 @@ impl LocalFs {
     /// `path` 在本机的哪里：第一段是公告里的一项（面板的根名可以是盘符这种带冒号的：只用来对根，不拼进路径），
     /// 之后的每一段都不能是链接（最后一段由调用的一方检查）
     fn resolve(&self, path: &[String], kind: FileKind) -> Result<PathBuf, FileError> {
-        let rest = self.check(path)?;
-        let (root, _) = self
-            .roots
+        let root = self.offered_root(path, kind)?;
+        self.join_checked(root, &path[1..])
+    }
+
+    /// 公告里的一项（面板的根）的真实路径：`path` 合不合规矩、第一段对不对得上公告都在里面查。
+    /// 删、改不看类型，走的是 [`LocalFs::resolve_item`] 里另一套对根的法子
+    fn offered_root(&self, path: &[String], kind: FileKind) -> Result<&Path, FileError> {
+        self.check(path)?;
+        self.roots
             .iter()
             .find(|(_, item)| matches_offered_root(item, path, kind))
-            .ok_or(FileError::NotFound)?;
-        self.join_checked(root, rest)
+            .map(|(root, _)| root.as_path())
+            .ok_or(FileError::NotFound)
+    }
+
+    /// 把几段接到根下面，还没有的那几段建出来（只给上传用，见 [`LocalFs::create`]）：
+    /// 已经有的每一段都还得是真的目录、不是链接——链接指到哪儿都不算。
+    /// 回建好的路径，和**这次新建的那几段**（后面哪一步没成，调用的一方照倒序收回去）。
+    /// 自己中途失败时先就地收回已建的那几段再报错：建到一半停下，被控端也不该多出几层空目录
+    fn make_dirs(
+        &self,
+        root: &Path,
+        rest: &[String],
+    ) -> Result<(PathBuf, Vec<PathBuf>), FileError> {
+        let mut full = root.to_path_buf();
+        let mut made: Vec<PathBuf> = Vec::new();
+        let outcome = Self::build_dirs(&mut full, &mut made, rest);
+        if outcome.is_err() {
+            undo_dirs(&made);
+        }
+        outcome?;
+        Ok((full, made))
+    }
+
+    /// [`LocalFs::make_dirs`] 走的那几段：往 `full` 上接着推、建出来的记进 `made`
+    fn build_dirs(
+        full: &mut PathBuf,
+        made: &mut Vec<PathBuf>,
+        rest: &[String],
+    ) -> Result<(), FileError> {
+        for part in rest {
+            full.push(part);
+            match std::fs::symlink_metadata(&*full) {
+                Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                    return Err(FileError::NotFound);
+                }
+                // 还没有：建出来。撞上别人在同一当口建了一个不算错，回头确认它是真目录就接着走
+                // （和 [`LocalFs::join_checked`] 对中间几段的口径一致）
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::create_dir(&*full) {
+                        Ok(()) => made.push(full.clone()),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if !is_real_dir(&*full) {
+                                return Err(FileError::NotFound);
+                            }
+                        }
+                        Err(e) => return Err(io_error(e)),
+                    }
+                }
+                Err(e) => return Err(io_error(e)),
+                Ok(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// 在 `dir` 里给上传开一个临时文件：[`LocalFs::create`] 把目录建好之后的那几步。
+    /// 目录合不合规矩在这儿再查一遍（建目录和开文件之间别人可能动了它）
+    fn open_upload(dir: &Path, name: &str, overwrite: bool) -> Result<CreatedUpload, FileError> {
+        let meta = std::fs::symlink_metadata(dir).map_err(io_error)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(FileError::NotFound);
+        }
+        let target = dir.join(name);
+        // 重名的：链接和目录不覆盖（覆盖链接等于写它指的地方），普通文件看 `overwrite`
+        match std::fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err(FileError::Invalid);
+            }
+            Ok(_) if !overwrite => return Err(FileError::AlreadyExists),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_error(e)),
+            _ => {}
+        }
+        // 内容先写在同目录的临时文件里，收尾时才改成正式的名字：取消、失败清掉临时文件就行，
+        // 目标位置不留半成品；重名要覆盖的原文件在这之前也一直好好的。进程被杀时临时文件会
+        // 留在目录里（下次传同名文件不冲突：编号各不相同）
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let temp = dir.join(format!(
+            ".airhand-upload-{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = o.open(&temp).map_err(io_error)?;
+        if !file.metadata().map_err(io_error)?.is_file() {
+            return Err(FileError::Invalid);
+        }
+        let finish: Box<dyn FnOnce(bool) -> Result<(), FileError> + Send> =
+            Box::new(move |done: bool| {
+                if !done {
+                    let _ = std::fs::remove_file(&temp);
+                    return Ok(());
+                }
+                // 不覆盖的：收尾时目标位置又有了重名的（传的过程当中对方建的）就不改了，
+                // 临时文件也清掉，报错让调用的一方告诉控制端
+                if !overwrite && std::fs::symlink_metadata(&target).is_ok() {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(FileError::AlreadyExists);
+                }
+                match std::fs::rename(&temp, &target) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&temp);
+                        Err(io_error(e))
+                    }
+                }
+            });
+        Ok(CreatedUpload {
+            writer: Box::new(file),
+            finish,
+        })
     }
 
     /// 删掉、改名的一项在本机的哪里：最上层那一项文件、目录都行（删、改不看类型）；
@@ -239,65 +359,19 @@ impl Provider for LocalFs {
         if !valid_local_name(name) {
             return Err(FileError::Invalid);
         }
-        let dir = self.resolve(path, FileKind::Dir)?;
-        let meta = std::fs::symlink_metadata(&dir).map_err(io_error)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(FileError::NotFound);
-        }
-        let target = dir.join(name);
-        // 重名的：链接和目录不覆盖（覆盖链接等于写它指的地方），普通文件看 `overwrite`
-        match std::fs::symlink_metadata(&target) {
-            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-                return Err(FileError::Invalid);
+        // 目录还没有就建出来：控制端传文件夹时，里面的子目录是跟着文件一起建的
+        // （[`LocalFs::make_dirs`] 自己中途失败会就地收回，不用这儿管）
+        let root = self.offered_root(path, FileKind::Dir)?;
+        let (dir, made) = self.make_dirs(root, &path[1..])?;
+        // 目录建好之后哪一步没成（重名、目录被人换掉、开临时文件失败），就把这次新建的
+        // 几段按倒序收回去：传一个文件不该在被控端多出几层空目录
+        match Self::open_upload(&dir, name, overwrite) {
+            Ok(created) => Ok(created),
+            Err(e) => {
+                undo_dirs(&made);
+                Err(e)
             }
-            Ok(_) if !overwrite => return Err(FileError::AlreadyExists),
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_error(e)),
-            _ => {}
         }
-        // 内容先写在同目录的临时文件里，收尾时才改成正式的名字：取消、失败清掉临时文件就行，
-        // 目标位置不留半成品；重名要覆盖的原文件在这之前也一直好好的。进程被杀时临时文件会
-        // 留在目录里（下次传同名文件不冲突：编号各不相同）
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let temp = dir.join(format!(
-            ".airhand-upload-{}-{}.tmp",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.custom_flags(libc::O_NOFOLLOW);
-        }
-        let file = o.open(&temp).map_err(io_error)?;
-        if !file.metadata().map_err(io_error)?.is_file() {
-            return Err(FileError::Invalid);
-        }
-        let finish: Box<dyn FnOnce(bool) -> Result<(), FileError> + Send> =
-            Box::new(move |done: bool| {
-                if !done {
-                    let _ = std::fs::remove_file(&temp);
-                    return Ok(());
-                }
-                // 不覆盖的：收尾时目标位置又有了重名的（传的过程当中对方建的）就不改了，
-                // 临时文件也清掉，报错让调用的一方告诉控制端
-                if !overwrite && std::fs::symlink_metadata(&target).is_ok() {
-                    let _ = std::fs::remove_file(&temp);
-                    return Err(FileError::AlreadyExists);
-                }
-                match std::fs::rename(&temp, &target) {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        let _ = std::fs::remove_file(&temp);
-                        Err(io_error(e))
-                    }
-                }
-            });
-        Ok(CreatedUpload {
-            writer: Box::new(file),
-            finish,
-        })
     }
 
     fn remove(&self, path: &[String]) -> Result<(), FileError> {
@@ -375,6 +449,21 @@ fn entry(name: String, meta: &Metadata, full: &Path) -> FileEntry {
 fn mtime(meta: &Metadata) -> Option<u64> {
     let t = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     u64::try_from(t.as_millis()).ok()
+}
+
+/// 是真的目录、不是链接（`make_dirs` 撞上别人在同一当口建的那一段用）
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+}
+
+/// 把这次新建的几段按**倒序**收回去：传一个文件不该在被控端多出几层空目录。`remove_dir`
+/// 只收得了空目录，里面有了东西自己会失败，不会误删别人刚放进去的
+fn undo_dirs(made: &[PathBuf]) {
+    for p in made.iter().rev() {
+        let _ = std::fs::remove_dir(p);
+    }
 }
 
 fn io_error(e: std::io::Error) -> FileError {
@@ -525,6 +614,90 @@ mod tests {
         assert_eq!((c.finish)(true).err(), Some(FileError::AlreadyExists));
         assert_eq!(std::fs::read(dir.join("race.txt")).unwrap(), b"theirs");
         assert!(temps(&dir).is_empty());
+    }
+
+    /// 上传的目标目录还没有：还没有的那几段建出来（控制端传文件夹时，子目录是跟着文件一起建的）。
+    /// 已经有的每一段都还得是真的目录、不是文件、不是链接
+    #[test]
+    fn create_makes_the_missing_directories() {
+        let t = Temp::new("updir");
+        let dir = t.0.join("d");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let fs = LocalFs::panel(vec![(dir.clone(), "d".to_string())]);
+
+        // 还没有的两层：建出来，文件落在最里面
+        let mut c = fs.create(&p(&["d", "2024", "05"]), "a.txt", false).unwrap();
+        c.writer.write_all(b"hello").unwrap();
+        drop(c.writer);
+        (c.finish)(true).unwrap();
+        assert_eq!(std::fs::read(dir.join("2024").join("05").join("a.txt")).unwrap(), b"hello");
+
+        // 再传一个进刚建好的目录：照旧
+        let mut c = fs.create(&p(&["d", "2024", "05"]), "b.txt", false).unwrap();
+        c.writer.write_all(b"world").unwrap();
+        drop(c.writer);
+        (c.finish)(true).unwrap();
+        assert_eq!(std::fs::read(dir.join("2024").join("05").join("b.txt")).unwrap(), b"world");
+
+        // 目录本来就在：不动它
+        let mut c = fs.create(&p(&["d", "sub"]), "c.txt", false).unwrap();
+        c.writer.write_all(b"c").unwrap();
+        drop(c.writer);
+        (c.finish)(true).unwrap();
+        assert_eq!(std::fs::read(dir.join("sub").join("c.txt")).unwrap(), b"c");
+
+        // 中间的一段是个文件：不是目录，拒绝，也不去改它
+        std::fs::write(dir.join("notadir"), b"x").unwrap();
+        assert_eq!(
+            fs.create(&p(&["d", "notadir", "in"]), "d.txt", false).err(),
+            Some(FileError::NotFound)
+        );
+
+        // `..` 之类的在建目录之前就拦下了（check）
+        assert_eq!(
+            fs.create(&p(&["d", "..", "out"]), "e.txt", false).err(),
+            Some(FileError::Invalid)
+        );
+        assert!(!t.0.join("out").exists());
+
+        // 公告外面的一项
+        assert_eq!(
+            fs.create(&p(&["secret"]), "f.txt", false).err(),
+            Some(FileError::NotFound)
+        );
+    }
+
+    /// 建到一半失败：这次已经建出来的那几段要收回去，别在被控端留下空目录。
+    /// 失败用超长名字制造——`valid_local_name` 放行到 `MAX_NAME`（1024），可文件系统单个
+    /// 名字段放不下这么多（Unix 超 `NAME_MAX`，Windows 超成分量上限），前一段建好之后
+    /// 走下一段就报错。收不回的话这层空目录就留在那儿了
+    #[test]
+    fn create_undoes_dirs_made_before_a_later_segment_fails() {
+        let t = Temp::new("upundo");
+        let dir = t.0.join("d");
+        std::fs::create_dir(&dir).unwrap();
+        let fs = LocalFs::panel(vec![(dir.clone(), "d".to_string())]);
+        let long = "a".repeat(1000);
+
+        let err = fs.create(&p(&["d", "made-by-us", &long]), "x.txt", false).err();
+        assert!(err.is_some(), "超长的那一段该报错");
+        assert!(!dir.join("made-by-us").exists(), "建出来的那层该收回去");
+    }
+
+    /// 中间的一段是链接：不跟随，链接指到哪儿都不算数
+    #[cfg(unix)]
+    #[test]
+    fn create_does_not_follow_a_linked_directory() {
+        let t = Temp::new("uplink");
+        let dir = t.0.join("d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(t.0.join("key"), b"secret").unwrap();
+        std::os::unix::fs::symlink(t.0.join("key"), dir.join("fake")).unwrap();
+        let fs = LocalFs::panel(vec![(dir.clone(), "d".to_string())]);
+        assert_eq!(
+            fs.create(&p(&["d", "fake", "in"]), "a.txt", false).err(),
+            Some(FileError::NotFound)
+        );
     }
 
     /// 面板里的一项删掉、改名（被控端的文件面板）：目录连里面一起删；重名的不改；

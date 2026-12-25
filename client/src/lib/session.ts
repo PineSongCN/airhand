@@ -2912,6 +2912,17 @@ export class RemoteSession implements GamepadTarget {
     return this.link.remoteList(this.sid, fp.clip, path, false);
   }
 
+  /**
+   * 文件面板：把被控端的一个目录整棵列出来（行内"传输"传文件夹时用；面板关了就是空，
+   * 列不动了 reject，由调用的一方报原因）。回答里每一项的 `path` 是**相对这个目录**的几段
+   * （被控端 walk 的口径，见 airhand-link 的 files/serve.rs），最后一段是名字
+   */
+  panelListTree(path: string[]): Promise<FileEntry[]> {
+    const fp = this.filePanel;
+    if (this.sid === null || !fp) return Promise.resolve([]);
+    return this.link.remoteList(this.sid, fp.clip, path, true);
+  }
+
   /** 文件面板：下载时从 offset 起读一个文件的一段（file 是这边挑的编号，读完要 panelCloseFile） */
   panelRead(file: number, path: string[], size: number, mtime: number | null, offset: number, len: number): Promise<Uint8Array> {
     const fp = this.filePanel;

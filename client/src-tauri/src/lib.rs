@@ -1528,6 +1528,7 @@ pub fn run() {
             update_set_auto_check,
             panel_download::panel_download_save,
             local_browse::local_list,
+            local_browse::local_walk,
             local_browse::local_mkdir,
             local_browse::local_rename,
             local_browse::local_remove,

@@ -15,10 +15,16 @@
 // 走会话的 panelRename / panelRemove；"此电脑"根和远程根列表是虚拟的/公告的根，不给）。
 // 任务行的方向标签后面跟着接收方的路径（上传 = 远程目录 + 文件名，下载 = 本机落点）。
 //
+// 重命名、删除旁边还有一个传输按钮（本机栏朝上=发送、远程栏朝下=接收，和中间那两个方向
+// 按钮一个意思）：点下去只传这一行，不用先去中间勾了再点方向按钮。文件夹也传——本机那侧
+// 先 local_walk 走一棵树、被控端那侧先 panelListTree 整棵列出来，里面一个文件一个任务行，
+// 它所在的子目录跟着一起建（本机落点由 panel_download_save 建，被控端那边由
+// airhand-link 的 LocalFs::create 建）。中间那两个按钮还是按勾选型走。
+//
 // 两栏各自能排序（名称 / 修改时间 / 大小 / 类型，升序降序），规矩在 lib/file-sort.ts：
 // 文件夹始终在前，值读不出来的排在最后。默认修改时间降序（DEFAULT_SORT），只记在组件状态里，关掉面板就回到它。
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FileEntry, Problem } from "../lib/api";
 import { FILE_ERRORS } from "../lib/files";
 import { sortEntries, type SortDir, type SortKey } from "../lib/file-sort";
@@ -126,6 +132,16 @@ interface LocalEntry {
   path: string;
 }
 
+/** 本机目录树里的一项（local_walk 命令的回答，见 src-tauri/src/local_browse.rs）：传文件夹时先走一棵树 */
+interface WalkEntry {
+  name: string;
+  size: number;
+  /** 绝对路径 */
+  path: string;
+  /** 相对走的那棵根的子目录几段（根下面直接的文件是空的）；被控端按这几段把目录建出来 */
+  rel: string[];
+}
+
 /** 本机栏的面包屑一节 */
 interface Crumb {
   name: string;
@@ -153,6 +169,13 @@ interface DlTask {
   startedAt: number;
 }
 
+/** 排进下载队列的一项：对方那项的完整路径（第一段是根名）+ 它相对落点还要建的子目录几段。
+ * 不叫 `Pick`：TS 内置的同名工具类型会被这个文件遮掉 */
+interface RecvPick {
+  entry: FileEntry;
+  rel: string[];
+}
+
 /** 任务面板里渲染的一行（上传、下载统一成这个） */
 interface Row {
   id: string;
@@ -167,6 +190,9 @@ interface Row {
   errorText: string | null;
   startedAt: number;
 }
+
+/** 任务行的操作只认这两样：编号（`u`/`d` 前缀 + 序号）和方向。行内按钮手里就这些，不用整行 */
+type RowRef = { id: string; dir: "up" | "down" };
 
 /** 悬浮"重命名 / 删除"对着的那一项：本机是父目录的绝对路径 + 名字，远程是完整路径（最后一段就是名字） */
 type EditTarget =
@@ -226,7 +252,10 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
   /** 发送中（双击方向按钮不会把同一批文件传两遍） */
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [conflict, setConflict] = useState<{ name: string; resolve: (overwrite: boolean) => void } | null>(null);
+  /** 提示行（不是错）：传一整个文件夹之前先报一句这一趟要传多少。和 error 分开走，
+   * 别拿 `role="alert"` 把一句好消息念成警报 */
+  const [note, setNote] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<{ path: string; resolve: (overwrite: boolean) => void } | null>(null);
   /** 上传任务编号 → 本机文件（重试、重名覆盖重试用） */
   const origins = useRef(new Map<number, { dir: string[]; path: string; name: string }>());
   const asked = useRef(new Set<number>());
@@ -238,7 +267,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
 
   /** 等用户决定重名怎么办的（下载、上传同时撞上会排成队列，只弹队首）；
    * 面板关了（组件卸载）时都当作跳过，别让任务一直挂着 */
-  const pendingConflicts = useRef<{ name: string; resolve: (overwrite: boolean) => void }[]>([]);
+  const pendingConflicts = useRef<{ path: string; resolve: (overwrite: boolean) => void }[]>([]);
   useEffect(
     () => () => {
       for (const c of pendingConflicts.current.splice(0)) c.resolve(false);
@@ -248,9 +277,11 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
     [],
   );
 
-  function askOverwrite(name: string): Promise<boolean> {
+  /** 重名了问用户跳过还是覆盖。报的是**落点全路径**不是光文件名：文件夹下载时
+   * docs/a.txt 和 pics/a.txt 撞在一起，只看名字分不清在问哪一个 */
+  function askOverwrite(path: string): Promise<boolean> {
     return new Promise((resolve) => {
-      pendingConflicts.current.push({ name, resolve });
+      pendingConflicts.current.push({ path, resolve });
       setConflict((cur) => cur ?? pendingConflicts.current[0]);
     });
   }
@@ -268,7 +299,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
       if (u.state !== "failed" || u.error !== "alreadyExists" || asked.current.has(u.id)) continue;
       asked.current.add(u.id);
       const o = origins.current.get(u.id);
-      void askOverwrite(u.name).then((overwrite) => {
+      void askOverwrite(o ? [...o.dir, o.name].join("/") : u.name).then((overwrite) => {
         if (!overwrite || !o) return;
         s.removeUploadTask(u.id);
         void s.startUpload(o.dir, o.path, o.name, true).then((task) => {
@@ -429,21 +460,75 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
 
   // ── 发送 / 接收（demo 中间那两个方向按钮） ──
 
-  /** 本机栏里勾中的文件（链接和文件夹发不了） */
+  /** 本机栏里勾中的文件（点目录行是进去、勾不上，所以这里只有文件） */
   const sendFiles = localItems.filter((e) => localSelected.has(e.path) && e.kind === "file");
+
+  /** 发送的目的地：远程栏正在浏览的目录（还在根列表就是公告里的第一项） */
+  function remoteDestDir(): string[] {
+    return here ?? panel?.roots[0]?.path ?? [];
+  }
 
   /** 发送：本机勾选的文件逐个上传；目的地是远程栏正在浏览的目录 */
   async function runSend() {
     if (sending || sendFiles.length === 0) return;
     setSending(true);
     try {
-      const dir = here ?? panel?.roots[0]?.path ?? [];
+      const dir = remoteDestDir();
       setError(null);
+      setNote(null);
       for (const f of sendFiles) {
         const task = await s.startUpload(dir, f.path, f.name, false);
         if (task) origins.current.set(task.id, { dir, path: f.path, name: f.name });
       }
       setLocalSelected(new Set());
+    } finally {
+      setSending(false);
+    }
+  }
+
+  /**
+   * 行内的"传输"（本机栏）：只传这一行，不看勾中了什么。文件直接传；文件夹先走一棵树
+   * （local_walk），里面每个文件一个上传任务，它所在的子目录跟着 `dir` 一起报过去
+   * （被控端那边按这几段把目录建出来，见 airhand-link 的 LocalFs::create）。
+   * 空文件夹没什么可传、走树失败、有几个没起起来，都写进提示；走成了的总量写进提示行
+   */
+  async function sendRow(e: LocalEntry) {
+    if (sending) return;
+    setSending(true);
+    setError(null);
+    setNote(null);
+    try {
+      const dir = remoteDestDir();
+      if (e.kind === "dir") {
+        const tree = await invoke<WalkEntry[]>("local_walk", { path: e.path });
+        if (tree.length === 0) {
+          setError(t("filePanel.noFiles"));
+          return;
+        }
+        // 走完了才报得出总量：大盘符点下去要转一阵，先让用户知道这一趟要传多少
+        const total = tree.reduce((n, f) => n + f.size, 0);
+        setNote(t("filePanel.folderTotal", { n: tree.length, size: fmtSize(total) }));
+        // 一个起不来不带走整批：被控端是逐个拒的（macOS 上合法、Windows 上非法的名字就是这么
+        // 来的），为它停下后面的等于悄悄少传。只有连接没了才真没法治，那就 break；
+        // 单个被拒的原因在会话提示里，结尾再报一句有几个没成
+        let failed = 0;
+        for (const f of tree) {
+          if (s.sid === null) break;
+          const to = [...dir, ...f.rel];
+          const task = await s.startUpload(to, f.path, f.name, false);
+          if (!task) {
+            failed++;
+            continue;
+          }
+          origins.current.set(task.id, { dir: to, path: f.path, name: f.name });
+        }
+        if (failed > 0) setError(t("filePanel.someFailed", { n: failed }));
+      } else {
+        const task = await s.startUpload(dir, e.path, e.name, false);
+        if (task) origins.current.set(task.id, { dir, path: e.path, name: e.name });
+      }
+    } catch (err) {
+      setError(describeError(err));
     } finally {
       setSending(false);
     }
@@ -526,12 +611,40 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
         await invoke("panel_download_save", envelope(task.target, parts, false));
       } catch (e) {
         if (String(e) !== "exists") throw e;
-        if (!(await askOverwrite(task.name))) return false;
+        if (!(await askOverwrite(task.target))) return false;
         await invoke("panel_download_save", envelope(task.target, parts, true));
       }
       return true;
     } finally {
       s.panelCloseFile(file);
+    }
+  }
+
+  /** 把一批排进下载队列并逐个跑：落点是 `destDir`，后面再接各项自己的 `rel` 那几段子目录。
+   * 单个超过上限的（1 GiB，内存里拼不下）直接是失败行，用户可重试。
+   * `busy` 不归这里管：调用方一进来就得置上（列树那一趟网络往返期间按钮要消失，连点第二下才进不来） */
+  async function queueReceive(picked: RecvPick[], destDir: string) {
+    const sep = OS === "win" ? "\\" : "/";
+    const tasks: DlTask[] = picked.map(({ entry: f, rel }) => {
+      const name = lastName(f.path);
+      const tooLarge = f.size > MAX_BYTES;
+      return {
+        id: dlSeq.current++,
+        name,
+        entry: f,
+        target: [destDir, ...rel, name].join(sep),
+        state: tooLarge ? ("failed" as TaskState) : ("queued" as TaskState),
+        sent: 0,
+        error: tooLarge ? t("filePanel.tooLarge") : null,
+        speed: 0,
+        startedAt: performance.now(),
+      };
+    });
+    setDlTasks((cur) => [...cur, ...tasks]);
+    for (const task of tasks) {
+      if (cancelFlags.current.has(task.id)) continue;
+      if (task.state === "failed") continue; // 太大：已经是失败行，用户可重试
+      await runOne(task);
     }
   }
 
@@ -544,31 +657,46 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
     const destDir = localDestDir();
     if (files.length === 0 || destDir == null) return;
     setError(null);
-    const sep = OS === "win" ? "\\" : "/";
-    const tasks: DlTask[] = files.map((f) => {
-      const name = lastName(f.path);
-      const tooLarge = f.size > MAX_BYTES;
-      return {
-        id: dlSeq.current++,
-        name,
-        entry: f,
-        target: [destDir, name].join(sep),
-        state: tooLarge ? ("failed" as TaskState) : ("queued" as TaskState),
-        sent: 0,
-        error: tooLarge ? t("filePanel.tooLarge") : null,
-        speed: 0,
-        startedAt: performance.now(),
-      };
-    });
-    setDlTasks((cur) => [...cur, ...tasks]);
+    setNote(null);
     setRemoteSelected(new Set());
     setBusy(true);
     try {
-      for (const task of tasks) {
-        if (cancelFlags.current.has(task.id)) continue;
-        if (task.state === "failed") continue; // 太大：已经是失败行，用户可重试
-        await runOne(task);
+      await queueReceive(files.map((entry) => ({ entry, rel: [] })), destDir);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /**
+   * 行内的"传输"（远程栏）：只收这一行，不看勾中了什么。文件直接收；文件夹先把整棵树列出来
+   * （panelListTree，回答里的路径相对这一行），里面每个文件一个下载任务，它所在的子目录跟着
+   * 落点一起拼。空文件夹、列树失败，都把原因写进提示
+   */
+  async function recvRow(full: string[], entry: FileEntry) {
+    if (busy) return;
+    const destDir = localDestDir();
+    if (destDir == null) return;
+    setError(null);
+    setNote(null);
+    // busy 一进来就置上，不等排队：列树要一个网络往返，那期间按钮还在的话，
+    // 连点第二下会把同一批文件完整排两遍（发送那侧的 sending 本来就是同步置的）
+    setBusy(true);
+    try {
+      let picked: RecvPick[];
+      if (entry.kind === "dir") {
+        const files = (await s.panelListTree(full)).filter((f) => f.kind === "file");
+        if (files.length === 0) {
+          setError(t("filePanel.noFiles"));
+          return;
+        }
+        // 树里每一项的 path 是相对这一行的；下载要的是完整路径（第一段是根名），落点要的是相对的那几段
+        picked = files.map((f) => ({ entry: { ...f, path: [...full, ...f.path] }, rel: f.path.slice(0, -1) }));
+      } else {
+        picked = [{ entry: { ...entry, path: full }, rel: [] }];
       }
+      await queueReceive(picked, destDir);
+    } catch (e) {
+      setError(describeError(e));
     } finally {
       setBusy(false);
     }
@@ -590,24 +718,27 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
   }
 
   // ── 任务行的操作（上传、下载统一分派） ──
+  // 三个都包成 useCallback 的恒定引用：TaskRow 是 memo 的，进度每 200 毫秒刷一次，回调每回
+  // 都换引用就等于整列表重渲染。里面因此只读 ref 和会话对象（下载队列走 dlTasksRef），
+  // 别在这儿读组件作用域里的 state
 
-  function cancelRow(row: Row) {
+  const cancelRow = useCallback((row: RowRef) => {
     const id = Number(row.id.slice(1));
     if (row.dir === "up") s.cancelUpload(id);
     else cancelDl(id);
-  }
+  }, [s]);
 
-  function retryRow(row: Row) {
+  const retryRow = useCallback((row: RowRef) => {
     const id = Number(row.id.slice(1));
     if (row.dir === "up") {
       void retryUpload(id);
       return;
     }
-    const task = dlTasks.find((tk) => tk.id === id);
+    const task = dlTasksRef.current.find((tk) => tk.id === id);
     if (task) void runOne(task);
-  }
+  }, [s]);
 
-  function removeRow(row: Row) {
+  const removeRow = useCallback((row: RowRef) => {
     const id = Number(row.id.slice(1));
     if (row.dir === "up") {
       const u = s.uploads.find((x) => x.id === id);
@@ -619,7 +750,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
       setDlTasks((cur) => cur.filter((tk) => tk.id !== id));
       dlMeter.current.delete(id);
     }
-  }
+  }, [s]);
 
   /** 清除已完成（连同已取消的；都是停了的任务） */
   function clearDone() {
@@ -835,6 +966,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
                         name={e.name}
                         kind="dir"
                         onActivate={() => enterLocal(e)}
+                        transfer={sending ? undefined : { dir: "up", run: () => void sendRow(e) }}
                         onRename={localParent ? () => setRenaming({ where: "local", dir: localParent, name: e.name, input: e.name, error: null }) : undefined}
                         onDelete={localParent ? () => setDeleting({ where: "local", dir: localParent, name: e.name }) : undefined}
                       />
@@ -847,6 +979,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
                       kind="file"
                       size={e.size}
                       mtime={e.mtime}
+                      transfer={sending ? undefined : { dir: "up", run: () => void sendRow(e) }}
                       selected={localSelected.has(e.path)}
                       onActivate={() =>
                         setLocalSelected((cur) => {
@@ -964,6 +1097,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
                         name={name}
                         kind="dir"
                         onActivate={() => void go(full)}
+                        transfer={busy ? undefined : { dir: "down", run: () => void recvRow(full, entry) }}
                         onRename={here ? () => setRenaming({ where: "remote", full, name, input: name, error: null }) : undefined}
                         onDelete={here ? () => setDeleting({ where: "remote", full, name }) : undefined}
                       />
@@ -976,6 +1110,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
                       kind="file"
                       size={entry.size}
                       mtime={entry.mtime}
+                      transfer={busy ? undefined : { dir: "down", run: () => void recvRow(full, entry) }}
                       selected={remoteSelected.has(k)}
                       onActivate={() =>
                         setRemoteSelected((cur) => {
@@ -995,6 +1130,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
           </section>
         </div>
         {error && <p className="field-error" role="alert">{error}</p>}
+        {note && <p className="fp-note">{note}</p>}
         <section className="fp-transfers" aria-label={t("filePanel.transfers")}>
           <div className="fp-task-head">
             <span className="fp-task-head-title">{t("filePanel.transfers")}</span>
@@ -1027,10 +1163,10 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
               rows.map((r) => (
                 <TaskRow
                   key={r.id}
-                  row={r}
-                  onCancel={() => cancelRow(r)}
-                  onRetry={() => retryRow(r)}
-                  onRemove={() => removeRow(r)}
+                  {...r}
+                  onCancel={cancelRow}
+                  onRetry={retryRow}
+                  onRemove={removeRow}
                 />
               ))
             )}
@@ -1041,7 +1177,7 @@ export default function FilePanel({ s, embedded = false }: { s: RemoteSession; e
         <div className="fp-conflict" role="alertdialog" aria-label={t("filePanel.existsTitle")}>
           <div className="fp-conflict-card">
             <h2 className="dialog-title">{t("filePanel.existsTitle")}</h2>
-            <p className="dialog-body">{t("filePanel.existsBody", { name: conflict.name })}</p>
+            <p className="dialog-body">{t("filePanel.existsBody", { path: conflict.path })}</p>
             <div className="dialog-actions">
               <button className="ghost-btn" autoFocus onClick={() => resolveConflict(false)}>
                 {t("filePanel.skip")}
@@ -1137,8 +1273,8 @@ function SortControls({ value, onChange }: { value: SortState; onChange: (next: 
   );
 }
 
-/** 文件列表里的一项（demo 的 file-item）：类型图标 / 名字 + 副行（文件夹或修改时间）/ 大小；点一下选中（目录是进去）。
- * 悬浮时右侧出现重命名、删除按钮（onRename / onDelete 没给的项不出现，比如链接） */
+/** 文件列表里的一项：类型图标 / 名字 + 副行（文件夹或修改时间）/ 大小；点一下选中（目录是进去）。
+ * 悬浮时右侧出现传输、重命名、删除按钮（没给的那个不出现：链接不给重命名删除，正在传别的时不给传输） */
 function FileItem({
   name,
   kind,
@@ -1146,6 +1282,7 @@ function FileItem({
   mtime,
   selected,
   onActivate,
+  transfer,
   onRename,
   onDelete,
 }: {
@@ -1155,11 +1292,17 @@ function FileItem({
   mtime?: number | null;
   selected?: boolean;
   onActivate: () => void;
+  /**
+   * 行内的传输按钮（只传这一行，不看勾中了什么）：`dir` 是方向——朝上=发送到被控端、
+   * 朝下=下载到本机，和中间那两个方向按钮一个意思。不给就没有这个按钮
+   */
+  transfer?: { dir: "up" | "down"; run: () => void };
   onRename?: () => void;
   onDelete?: () => void;
 }) {
   const t = useT();
   const icon: FileKind = kind === "dir" ? "folder" : fileKind(name);
+  const transferLabel = transfer?.dir === "up" ? t("filePanel.sendRow") : t("filePanel.recvRow");
   return (
     <div
       className={`fp-item${selected ? " selected" : ""}`}
@@ -1168,7 +1311,7 @@ function FileItem({
       title={name}
       onClick={onActivate}
       onKeyDown={(e) => {
-        // 里面的按钮（重命名、删除）自己处理按键，别让整行的"选中/进去"跟着触发
+        // 里面的按钮（传输、重命名、删除）自己处理按键，别让整行的"选中/进去"跟着触发
         if (e.target !== e.currentTarget) return;
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
@@ -1182,8 +1325,21 @@ function FileItem({
         <span className="fp-fsub">{kind === "dir" ? t("filePanel.folder") : fmtMtime(mtime ?? null)}</span>
       </span>
       <span className="fp-fsize">{kind === "dir" || size == null ? "—" : fmtSize(size)}</span>
-      {(onRename || onDelete) && (
+      {(transfer || onRename || onDelete) && (
         <span className="fp-fops">
+          {transfer && (
+            <button
+              className="icon-btn"
+              aria-label={transferLabel}
+              title={transferLabel}
+              onClick={(e) => {
+                e.stopPropagation();
+                transfer.run();
+              }}
+            >
+              {transfer.dir === "up" ? <IconArrowUp size={13} /> : <IconArrowDown size={13} />}
+            </button>
+          )}
           {onRename && (
             <button
               className="icon-btn"
@@ -1216,58 +1372,81 @@ function FileItem({
   );
 }
 
-/** 任务面板里的一行：方向、名字+方向标签、大小、进度、速度、剩余、状态 chip、操作 */
-function TaskRow({ row, onCancel, onRetry, onRemove }: { row: Row; onCancel: () => void; onRetry: () => void; onRemove: () => void }) {
+/** 任务行要的字段：`Row` 去掉 `startedAt`——那个只用来排序（新的在前），行里不显示，
+ * 展开进去只是白占一份 memo 的浅比较 */
+type TaskRowProps = Omit<Row, "startedAt"> & {
+  onCancel: (row: RowRef) => void;
+  onRetry: (row: RowRef) => void;
+  onRemove: (row: RowRef) => void;
+};
+
+/** 任务面板里的一行：方向、名字+方向标签、大小、进度、速度、剩余、状态 chip、操作。
+ *
+ * 字段一个个拆开传（调用方 `{...r}` 展开），不给整个 Row 对象：memo 的默认浅比较认原始值，
+ * 进度每 200 毫秒刷一次时只有真在跑的那一行重渲染。任务列表最多能到两万行（local_walk 的封顶），
+ * 整列表跟着每一下重排会卡住界面。三个回调是调用方 useCallback 给的恒定引用，一起才省得下来 */
+const TaskRow = memo(function TaskRow({
+  id,
+  dir,
+  name,
+  dest,
+  size,
+  sent,
+  state,
+  speed,
+  errorText,
+  onCancel,
+  onRetry,
+  onRemove,
+}: TaskRowProps) {
   const t = useT();
-  const pct =
-    row.size > 0 ? Math.min(100, Math.floor((row.sent * 100) / row.size)) : row.state === "done" ? 100 : 0;
-  const eta =
-    row.state === "running" && row.speed > 0 && row.size > row.sent ? fmtEta((row.size - row.sent) / row.speed) : "—";
+  const pct = size > 0 ? Math.min(100, Math.floor((sent * 100) / size)) : state === "done" ? 100 : 0;
+  const eta = state === "running" && speed > 0 && size > sent ? fmtEta((size - sent) / speed) : "—";
   const chip =
-    row.state === "running"
+    state === "running"
       ? t("filePanel.running")
-      : row.state === "queued"
+      : state === "queued"
         ? t("filePanel.queued")
-        : row.state === "done"
+        : state === "done"
           ? t("filePanel.done")
-          : row.state === "cancelled"
+          : state === "cancelled"
             ? t("filePanel.cancelled")
             : t("filePanel.failed");
   return (
     <div className="fp-task-row">
-      <span className={`fp-task-dir ${row.dir}`} aria-hidden>
-        {row.dir === "up" ? <IconArrowUp size={14} /> : <IconArrowDown size={14} />}
+      <span className={`fp-task-dir ${dir}`} aria-hidden>
+        {dir === "up" ? <IconArrowUp size={14} /> : <IconArrowDown size={14} />}
       </span>
-      <span className="fp-task-name" title={row.errorText ?? row.name}>
-        <span className="fp-task-title">{row.name}</span>
-        <span className="fp-task-dirlabel">{row.dir === "up" ? t("filePanel.dirUp") : t("filePanel.dirDown")}</span>
-        {row.dest && <span className="fp-task-dest" title={row.dest}>{row.dest}</span>}
+      <span className="fp-task-name" title={errorText ?? name}>
+        <span className="fp-task-title">{name}</span>
+        <span className="fp-task-dirlabel">{dir === "up" ? t("filePanel.dirUp") : t("filePanel.dirDown")}</span>
+        {dest && <span className="fp-task-dest" title={dest}>{dest}</span>}
       </span>
-      <span className="muted small fp-task-size">{fmtSize(row.size)}</span>
+      <span className="muted small fp-task-size">{fmtSize(size)}</span>
       <span className="fp-task-prog">
         <span className="fp-bar"><span style={{ width: `${pct}%` }} /></span>
         <span className="muted small">{pct}%</span>
       </span>
       <span className="muted small fp-task-speed">
-        {row.state === "running" && row.speed > 0 ? `${fmtSize(row.speed)}/s` : "—"}
+        {state === "running" && speed > 0 ? `${fmtSize(speed)}/s` : "—"}
       </span>
       <span className="muted small fp-task-eta">{eta}</span>
-      <span className={`fp-chip st-${row.state}`} title={row.errorText ?? undefined}>{chip}</span>
+      <span className={`fp-chip st-${state}`} title={errorText ?? undefined}>{chip}</span>
       <span className="fp-task-btns">
-        {(row.state === "running" || row.state === "queued") && (
-          <button className="ghost-btn small" aria-label={t("filePanel.cancel")} title={t("filePanel.cancel")} onClick={onCancel}>
+        {(state === "running" || state === "queued") && (
+          <button className="ghost-btn small" aria-label={t("filePanel.cancel")} title={t("filePanel.cancel")} onClick={() => onCancel({ id, dir })}>
             <IconClose size={13} />
           </button>
         )}
-        {(row.state === "failed" || row.state === "cancelled") && (
-          <button className="ghost-btn small" aria-label={t("filePanel.retry")} title={t("filePanel.retry")} onClick={onRetry}>
+        {(state === "failed" || state === "cancelled") && (
+          <button className="ghost-btn small" aria-label={t("filePanel.retry")} title={t("filePanel.retry")} onClick={() => onRetry({ id, dir })}>
             <IconRefresh size={13} />
           </button>
         )}
-        <button className="ghost-btn small" aria-label={t("filePanel.remove")} title={t("filePanel.remove")} onClick={onRemove}>
+        <button className="ghost-btn small" aria-label={t("filePanel.remove")} title={t("filePanel.remove")} onClick={() => onRemove({ id, dir })}>
           <IconTrash size={13} />
         </button>
       </span>
     </div>
   );
-}
+});
