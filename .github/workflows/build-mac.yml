@@ -28,7 +28,9 @@ defaults:
 jobs:
   macos:
     name: macOS ${{ matrix.arch }}
-    runs-on: xcode-27
+    # GA 标签，不用公共预览标签 xcode-27（预览池容量小，排队 15 分钟抢不到 runner 就被取消，
+    # 见 dev-release.yml 里同样的注释）。Xcode 版本靠 .github/scripts/select-xcode.sh 兜
+    runs-on: macos-26
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -42,9 +44,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Select Xcode
-        run: |
-          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
-          xcodebuild -version
+        run: bash .github/scripts/select-xcode.sh
 
       - uses: actions/setup-node@v6
         with:

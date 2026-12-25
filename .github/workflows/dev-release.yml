@@ -43,7 +43,8 @@ env:
   # 自动更新从这个仓库的 Releases 取新版本
   AIRHAND_UPDATE_REPO: ${{ github.repository }}
   CARGO_TERM_COLOR: always
-  # macOS 用的 Xcode（xcode-27 机器上装着的版本之一），和 release.yml / build-mac.yml 一致
+  # macOS 想要的 Xcode 版本，和 release.yml / build-mac.yml 一致。GA 镜像（macos-26）里装的是 26.x，
+  # 未必有这个版本——选 Xcode 那步走 .github/scripts/select-xcode.sh，没有就退回镜像里 newest 的那个
   XCODE_VERSION: "27.2"
 
 defaults:
@@ -158,7 +159,11 @@ jobs:
   macos:
     name: macOS arm64
     needs: prepare
-    runs-on: xcode-27
+    # GA 标签，不用公共预览标签 xcode-27：预览池容量小，rc.11 / rc.12 / rc.13 连着三轮排队 15 分钟
+    # 没抢到 runner、一步没跑就被取消（annotation "The job was not acquired by Runner of type hosted
+    # even after multiple attempts"），macOS 产物就这么连着缺了三个 dmg。Xcode 版本靠
+    # .github/scripts/select-xcode.sh 兜（镜像里没有 XCODE_VERSION 指的那个就挑装着的最新的）
+    runs-on: macos-26
     timeout-minutes: 90
     # macOS 构建失败不阻塞发布（E0004：Request::Unlock 缺 cfg(not(windows)) 分支；
     # 修复已合入 62c763a，排查见 dev/排查归档/macOS构建失败排查归档.md）：
@@ -170,9 +175,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Select Xcode
-        run: |
-          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
-          xcodebuild -version
+        run: bash .github/scripts/select-xcode.sh
 
       - uses: actions/setup-node@v6
         with:
