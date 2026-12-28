@@ -77,6 +77,7 @@ import type { ShortcutMode } from "./keyboard-lock";
 import { gamepads, MAX_PADS, type GamepadTarget } from "./gamepad";
 import type { AvSyncStats } from "./avsync";
 import { bestCodec, codecUsable } from "./codec";
+import { rivVideoMask } from "./riv";
 import type { MediaView, NativeVideoStatus, VideoRect } from "./console";
 import { RECOVERS, type SessionNotice } from "./messages";
 import { CODEC_LABEL } from "./presets";
@@ -241,7 +242,7 @@ export class RemoteSession implements GamepadTarget {
   private virtualRemoveTimer: number | undefined;
   /** 同时看对方所有的显示器（用户开关，默认只看一个） */
   allDisplays = false;
-  hostCodecs: Codec[] = ["h264"];
+  hostCodecs?: Codec[];
   /** 对方报告的平台（hello 之前为 null，这时按 hostOs 猜） */
   hostPlatform: Platform | null = null;
   /** 对方支持的系统操作（手机的返回、主页……）；电脑为空 */
@@ -1240,6 +1241,11 @@ export class RemoteSession implements GamepadTarget {
         this.attempt.invalidate();
         clearTimeout(this.retryTimer);
         for (const input of this.inputs) input.reset();
+        // 后台标签没有主画面重新挂载触发布局。独立窗口也要马上恢复系统指针，
+        // 下次连接收到新形状前不能再用上一台主机的图像或隐藏状态。
+        this.cursorRaw = null;
+        this.cursorVisible = true;
+        this.cursorInFrame = false;
         if (this.application) this.clearApplication();
         if (ev.retry) {
           this.scheduleRetry(ev.reason);
@@ -1257,6 +1263,7 @@ export class RemoteSession implements GamepadTarget {
           this.state = "closed";
           this.emit();
         }
+        this.applyCursor();
         return;
     }
     this.emit();
@@ -1275,7 +1282,7 @@ export class RemoteSession implements GamepadTarget {
   }
 
   private videoRecovered() {
-    if (this.notice?.kind === "h264Undecodable") { this.notice = null; this.emit(); }
+    if (this.notice?.kind === "noCommonCodec") { this.notice = null; this.emit(); }
   }
 
   /**
@@ -1285,14 +1292,14 @@ export class RemoteSession implements GamepadTarget {
    */
   private onUndecodable(codec: Codec, rivVideo?: Codec, scope: UndecodableScope = "device") {
     if (this.nativePrepared) return; // 接管前 WebCodecs 的迟到回调
+    if (codec === "riv" && rivVideo) {
+      // 仅撤回本次 RIV 的视频层（都撤回时仍保留无损层），不影响普通 AV1/HEVC、其他连接或保存的偏好。
+      if (this.requestedCodec !== "riv" || !this.rivDecoders.includes(rivVideo)) return;
+      this.rivDecoders = this.rivDecoders.filter((c) => c !== rivVideo);
+      this.refreshCodec();
+      return;
+    }
     if (codec === "riv") {
-      if (rivVideo === "av1" || rivVideo === "h265") {
-        // 仅降级本次 RIV 的视频层，不影响普通 AV1/HEVC、其他连接或保存的偏好。
-        if (this.requestedCodec !== "riv" || !this.rivDecoders.includes(rivVideo)) return;
-        this.rivDecoders = this.rivDecoders.filter((c) => c !== rivVideo);
-        this.refreshCodec();
-        return;
-      }
       // 整条 RIV 都解不出来（rivVideo 为空）。单条记录或单帧的问题只让本次连接改用普通格式：
       // 既不动全局支持列表，也不改写已保存的设备偏好——一次链路丢字节不该永久关掉 RIV。
       if (scope === "session") {
@@ -1304,16 +1311,16 @@ export class RemoteSession implements GamepadTarget {
       // scope 为 device：软件解也不出图、看门狗连续无输出，整条路径确实走不通。
       // 落到下面的通用分支，从全局支持列表里去掉并改写已保存的偏好。
     }
-    if (codec === "h264") {
-      this.notice = { kind: "h264Undecodable" };
-      this.emit();
-      return;
-    }
     const { webDecoders, nativeDecoders } = store.get();
     const web = webDecoders.filter((c) => c !== codec);
     if (webDecoders.includes(codec)) store.setWebDecoders(web);
     if (this.settings.codec === codec && !nativeDecoders.includes(codec)) {
       const to = bestCodec(web, this.hostCodecs);
+      if (!to) {
+        this.notice = { kind: "noCommonCodec" };
+        this.emit();
+        return;
+      }
       console.warn(`can't decode ${codec} here, switching to ${to}`);
       this.notice = { kind: "codecFallback", codec: CODEC_LABEL[codec], to: CODEC_LABEL[to] };
       this.updateSettings({ ...this.settings, codec: to });
@@ -1357,14 +1364,18 @@ export class RemoteSession implements GamepadTarget {
 
   /** 按每个画面（主窗口的、弹出窗口的）的显示比例缩放远端光标。系统和软件光标共用形状、热点、可见性。 */
   private applyCursor() {
-    const software = store.get().softwareCursor && this.mode === "desktop"
+    const { softwareCursor, immersive } = store.get();
+    const desktop = this.state === "live" && this.mode === "desktop" && !this.annotating
       && this.hostPlatform !== "android" && this.hostPlatform !== "ios";
-    const apply = (input: RemoteInput, scaleOf: () => number) =>
-      input.cursor.set(this.cursorFor(input, scaleOf), software && input.mode !== "game");
-    apply(this.input, () => this.streamScale(this.mainStreams[0] ?? 0));
+    // 键盘锁定也能让网页全屏。光标只看各自窗口的全屏状态，不看 document.fullscreenElement。
+    const apply = (input: RemoteInput, fullscreen: boolean, scaleOf: () => number) => {
+      const software = desktop && input.mode !== "game" && (softwareCursor === "fullscreen" ? fullscreen : softwareCursor);
+      input.cursor.set(this.cursorFor(input, scaleOf), software);
+    };
+    apply(this.input, immersive, () => this.streamScale(this.mainStreams[0] ?? 0));
     for (const d of this.popouts.values()) {
       const i = this.canvasHome.indexOf(d.popout);
-      apply(d.input, () => this.streamScale(Math.max(0, i)));
+      apply(d.input, d.popout.fullscreen, () => this.streamScale(Math.max(0, i)));
     }
   }
 
@@ -1420,6 +1431,8 @@ export class RemoteSession implements GamepadTarget {
     this.detach();
     this.hostEl = host;
     host.appendChild(this.screen);
+    const root = host.closest<HTMLElement>(".session-view");
+    if (root && store.get().softwareCursor) this.input.cursor.attach(root);
     this.scroller.attach(host);
     this.resizeObs = new ResizeObserver(() => this.layout());
     this.resizeObs.observe(host);
@@ -1431,6 +1444,7 @@ export class RemoteSession implements GamepadTarget {
     this.resizeObs?.disconnect();
     this.resizeObs = null;
     this.scroller.detach();
+    this.input.cursor.detach();
     if (this.hostEl && this.screen.parentElement === this.hostEl) this.hostEl.removeChild(this.screen);
     this.hostEl = null;
   }
@@ -2239,7 +2253,12 @@ export class RemoteSession implements GamepadTarget {
       if (this.settings.codec === "av1High" || this.settings.codec === "riv") this.refreshCodec();
       return;
     }
-    this.updateSettings({ ...this.settings, codec: bestCodec(decoders, this.hostCodecs) });
+    const codec = bestCodec(decoders, this.hostCodecs);
+    if (codec) this.updateSettings({ ...this.settings, codec });
+    else {
+      this.notice = { kind: "noCommonCodec" };
+      this.emit();
+    }
   }
 
   /**
@@ -2250,17 +2269,15 @@ export class RemoteSession implements GamepadTarget {
   private effectiveSettings(): QualitySettings {
     const s = { ...this.settings };
     // 握手、初始化和回退期间仍由 Worker 负责画面。只有收到 prepared 后才请求原生专属格式。
-    const { nativeDecoders, webDecoders } = store.get();
+    const { webDecoders } = store.get();
     if (((s.codec === "av1High" || s.codec === "riv") && !codecUsable(s.codec, webDecoders, this.hostCodecs)) ||
         (this.rivBlocked && s.codec === "riv") ||
-        (!this.nativePrepared && nativeDecoders.includes(s.codec) && !webDecoders.includes(s.codec))) {
-      s.codec = bestCodec(webDecoders, this.hostCodecs);
+        (!this.nativePrepared && !webDecoders.includes(s.codec))) {
+      s.codec = bestCodec(webDecoders, this.hostCodecs) ?? s.codec;
     }
     delete s.rivVideoMask;
     if (s.codec === "riv") {
-      const supports = (c: Codec) => webDecoders.includes(c) && this.rivDecoders.includes(c);
-      const mask = (supports("h265") ? 1 : 0) | (supports("av1") ? 2 : 0);
-      if (mask) s.rivVideoMask = mask;
+      s.rivVideoMask = rivVideoMask(this.rivDecoders.filter((c) => webDecoders.includes(c)));
     }
     // 游戏模式：让对方把光标画进画面里（本机指针锁定着、不显示，看到的就是对方真实的光标）。它跟着鼠标模式走，
     // 不算画质：保存的画质里就算带着也不用
@@ -2560,8 +2577,8 @@ export class RemoteSession implements GamepadTarget {
   /** 弹出窗口准备好了：这个显示器的画面换过去，挂上鼠标键盘 */
   private attachPopout(name: string, popout: Popout) {
     this.appPopupBlocked = false;
-    if (this.application) popout.root.classList.add("application");
     const input = this.newInput(popout.screen, (x, y) => this.locatePopout(popout, x, y));
+    if (store.get().softwareCursor) input.cursor.attach(popout.root);
     input.setMode(this.input.mode, false);
     input.setRemoteCursorHidden(!this.cursorVisible);
     const d: Detached = { name, popout, input };
@@ -2602,7 +2619,10 @@ export class RemoteSession implements GamepadTarget {
         if (this.appState === "minimized") this.requestActivation();
       }
     };
-    popout.onChange = () => this.emit();
+    popout.onChange = () => {
+      this.applyCursor();
+      this.emit();
+    };
     // 主窗口里按着的键、鼠标键先放开
     this.releaseAll();
     this.popoutsChanged();
@@ -3024,6 +3044,7 @@ export class RemoteSession implements GamepadTarget {
     } else {
       this.input.interactive = this.interactive && !this.viewOnly;
     }
+    this.applyCursor();
     this.syncGamepads();
     this.emit();
   }

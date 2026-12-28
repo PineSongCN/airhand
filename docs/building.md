@@ -98,7 +98,7 @@ The output is under `client/src-tauri/target/release/`:
 
 ### RIV
 
-Standard desktop builds include [RIV](https://github.com/sqlpxc/riv). Desktop controllers decode the lossless layer in native Rust. Windows and Linux hosts can encode RIV; Windows x64 also includes `riv-gpu` for NVIDIA D3D11/NVENC acceleration. No extra build flags or Wasm target are needed. Select **Quality & bandwidth → Codec → RIV** during a session. Automatic selection still uses AV1, HEVC or H.264.
+Standard desktop builds include [RIV](https://github.com/sqlpxc/riv). Desktop controllers decode the lossless layer in native Rust. Windows and Linux hosts can encode RIV; Windows x64 also includes `riv-gpu` for NVIDIA D3D11/NVENC acceleration. No extra build flags or Wasm target are needed. Select **Quality & bandwidth → Codec → RIV** during a session. Automatic selection favors AV1, HEVC and H.264, then tries RIV if both endpoints support it. An empty RIV video capability set selects a lossless desktop.
 
 For the web console, `npm run dev`, `npm run build`, `npm test` and the Docker build automatically prepare `riv_web.wasm`. The build checks the RIV revision in `src-tauri/Cargo.lock` and verifies the SHA-256 of both the GitHub release archive and the decoder. The browser loads it from the web console, not GitHub. Run `npm run riv:web` in `client/` to populate the local cache before working offline.
 
@@ -138,11 +138,11 @@ Windows cannot cross-compile `.dmg` bundles, but `build-mac.bat` in the reposito
 
 ## Android (APK)
 
-Requirements: JDK 17 or later (the one bundled with Android Studio works), the Android SDK (platform 35) and NDK 27, Rust's Android targets and [cargo-ndk](https://github.com/bbqsrc/cargo-ndk):
+Requirements: JDK 17 or later (the one bundled with Android Studio works), the Android SDK (platform 36.1) and NDK 27, Rust's Android targets and [cargo-ndk](https://github.com/bbqsrc/cargo-ndk):
 
 ```bash
 # sdkmanager from the Android SDK (or tick them in Android Studio's SDK Manager)
-sdkmanager "platforms;android-35" "build-tools;36.0.0" "ndk;27.2.12479018"
+sdkmanager "platforms;android-36.1" "build-tools;36.0.0" "ndk;27.2.12479018"
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 cargo install cargo-ndk
 ```

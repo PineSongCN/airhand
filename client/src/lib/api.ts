@@ -18,6 +18,7 @@ import type { LocalFiles } from "./files";
 import type { Lang } from "./i18n";
 import type { ModifierMap } from "./modifier-map";
 import type { ThemePref } from "./theme";
+import type { ToolbarPreferences } from "./toolbar";
 import type { VisibilityWindow } from "./visibility";
 import type { Wallpaper } from "./wallpaper";
 
@@ -46,7 +47,7 @@ export interface QualitySettings {
   drawCursor?: boolean;
   /** 仅本次视频订阅；旧被控端忽略，按同一条设置里的低帧率和低码率发送。 */
   videoPaused?: boolean;
-  /** RIV 视频层的额外解码能力，按会话动态生成，不保存：HEVC=1、AV1 Main=2。 */
+  /** RIV VideoSet，按会话动态生成，不保存。0 表示只接收无损桌面。 */
   rivVideoMask?: number;
 }
 
@@ -510,6 +511,9 @@ export interface UnlockCreds {
  */
 export type ResumeToken = number[];
 
+/** 一条服务器连接上已确认的设备状态。没有条目表示未知，不是离线。 */
+export type DevicePresence = ReadonlyMap<string, boolean>;
+
 export interface SessionInfo {
   sid: number;
   code: string;
@@ -914,7 +918,7 @@ export type AppWindowAction =
 export type SessionLink = Pick<Backend,
   "view" | "connect" | "command" | "offerFiles" | "remoteList" | "remoteRead" | "remoteClose"
   | "panelUpload" | "panelCancel" | "panelRename" | "panelRemove"
-  | "serverStatus" | "onServerStatus" | "onHostOnline">;
+  | "serverStatus" | "onServerStatus" | "onHostOnline" | "watchDevices">;
 
 export interface SessionTarget {
   server: string;
@@ -975,6 +979,8 @@ export interface Backend {
   ): Promise<SessionInfo>;
   /** 在等的被控端（connect 返回过 hostOffline）重新上线了，参数是控制码（数字）。返回取消订阅的函数 */
   onHostOnline(cb: (code: number) => void): () => void;
+  /** 订阅当前服务器的设备列表，返回取消函数；与等待重连的会话无关。 */
+  watchDevices(server: string, saved: readonly SavedDevice[], update: (presence: DevicePresence) => void): () => void;
   /** 对会话的操作（画面的确认由 Worker 在收到画面时自己发） */
   command(c: Command): Promise<void>;
   /** 读取本机剪贴板文本（用于"作为按键输入"） */
@@ -986,9 +992,8 @@ export interface Backend {
   /** 主页背景只保存在当前设备（桌面版按登录用户，网页版按浏览器）。 */
   loadWallpaper(): Promise<Wallpaper>;
   saveWallpaper(value: Wallpaper): Promise<void>;
-  /** 桌面版在 config.toml 里记住软件光标开关；网页版由 store 写入浏览器存储。 */
-  saveSoftwareCursor?(on: boolean): Promise<void>;
   savePlayRemoteSound?(on: boolean): Promise<void>;
+  saveToolbar?(toolbar: ToolbarPreferences): Promise<void>;
   /** 语言被切换（包括在托盘菜单里切换） */
   onLangChanged(cb: (lang: Lang) => void): () => void;
   /** 让窗口全屏（桌面版；网页版只有网页全屏，什么也不做） */

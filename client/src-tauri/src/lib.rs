@@ -11,7 +11,7 @@
 //! * macOS 的登录时自动启动是系统的登录项（见 [`login_item`]），第一次从"应用程序"文件夹运行时默认打开；
 //! * `config.toml`（见 [`config`]）保存服务器设置、本机的控制码、控制台的"我的设备"
 //!   （见 [`devices`]）。Windows 在安装目录，macOS 在 `~/Library/Application Support/app.airhand.client/`，
-//!   Linux 在 `~/.config/airhand/`；被删掉了会自动重新生成。主窗口大小、主页背景和防窥图片单独存放，临时文件退出时删除（见 [`ephemeral`]）；
+//!   Linux 在 `~/.config/airhand/`；被删掉了会自动重新生成。主窗口大小、悬浮条偏好、主页背景和防窥图片单独存放，临时文件退出时删除（见 [`ephemeral`]）；
 //! * 界面支持中文 / 英文，默认跟随系统语言，选过的记在 `config.toml` 里（见 [`i18n`]）；
 //! * macOS 可以在远程控制时暂停 AWDL（隔空投送等用的 Wi-Fi 直连），走 Wi-Fi 时不再周期性地卡顿（见 `awdl`）；
 //! * 自动检查更新（GitHub Releases，正式版 / 预发布版两个通道），托盘菜单、控制台里一键更新（见 [`update`]）。
@@ -48,6 +48,7 @@ mod single_instance;
 pub mod status;
 mod sysinfo;
 mod theme;
+mod toolbar;
 mod tray;
 #[cfg(target_os = "macos")]
 mod uninstall;
@@ -99,7 +100,6 @@ pub struct AppState {
     /// 主窗口的外观（见 [`theme`]）
     theme: Mutex<theme::Theme>,
     /// 控制台关闭再打开时沿用上次的控制端偏好。
-    software_cursor: AtomicBool,
     play_remote_sound: AtomicBool,
 }
 
@@ -111,9 +111,7 @@ impl AppState {
         let connected = self.hub.borrow().service.is_some_and(|s| s.connected);
         let queued = matches!(
             msg,
-            ToAgent::SetTheme { .. }
-                | ToAgent::SetSoftwareCursor { .. }
-                | ToAgent::SetPlayRemoteSound { .. }
+            ToAgent::SetTheme { .. } | ToAgent::SetPlayRemoteSound { .. }
         );
         match &self.services.lock().unwrap().host {
             Some(Hosting::Service(link)) if connected || queued => {
@@ -343,12 +341,13 @@ fn show_console_window(app: &AppHandle) {
     let app = app.clone();
     let state = app.state::<AppState>();
     let theme = *state.theme.lock().unwrap();
-    let software_cursor = state.software_cursor.load(Ordering::Relaxed);
+    let software_cursor = serde_json::json!(config::settings().software_cursor);
     let play_remote_sound = state.play_remote_sound.load(Ordering::Relaxed);
     // Windows 上在主线程同步创建 WebView2 可能死锁，放到异步任务中创建
     tauri::async_runtime::spawn(async move {
         let handle = app.clone();
         let size = window_size::initial(&app);
+        let toolbar = serde_json::json!(toolbar::initial(&app));
         let min = window_size::MIN.cast::<f64>();
         let builder =
             WebviewWindowBuilder::new(&app, CONSOLE, WebviewUrl::App("index.html".into()))
@@ -383,6 +382,7 @@ fn show_console_window(app: &AppHandle) {
             .initialization_script(format!(
                 "window.__AIRHAND_LANG__ = {:?}; window.__AIRHAND_THEME__ = {:?}; \
                  window.__AIRHAND_SOFTWARE_CURSOR__ = {software_cursor}; \
+                 window.__AIRHAND_TOOLBAR__ = {toolbar}; \
                  window.__AIRHAND_PLAY_REMOTE_SOUND__ = {play_remote_sound};",
                 i18n::current().code(),
                 theme.code()
@@ -1141,19 +1141,6 @@ async fn set_theme(app: AppHandle, theme: theme::Theme) -> Result<(), Problem> {
 }
 
 #[tauri::command]
-async fn set_software_cursor(state: tauri::State<'_, AppState>, on: bool) -> Result<(), Problem> {
-    state.software_cursor.store(on, Ordering::Relaxed);
-    #[cfg(windows)]
-    if state.service_mode {
-        return state.send_to_service(winsvc::ipc::ToAgent::SetSoftwareCursor { on });
-    }
-    tauri::async_runtime::spawn_blocking(move || config::save_software_cursor(on))
-        .await
-        .map_err(Problem::failed)?
-        .map_err(|e| Problem::failed(format!("{e:#}")))
-}
-
-#[tauri::command]
 async fn set_play_remote_sound(state: tauri::State<'_, AppState>, on: bool) -> Result<(), Problem> {
     state.play_remote_sound.store(on, Ordering::Relaxed);
     #[cfg(windows)]
@@ -1283,7 +1270,7 @@ fn grab_keys(owner: String, on: bool) -> Result<(), Problem> {
 #[tauri::command]
 fn popout_set_fullscreen(app: AppHandle, label: String, on: bool) -> Result<(), Problem> {
     match popout::window(&app, &label) {
-        Some(w) => w.set_fullscreen(on).map_err(Problem::failed),
+        Some(w) => fullscreen::set_native(&w, on).map_err(Problem::failed),
         None => Ok(()),
     }
 }
@@ -1486,7 +1473,6 @@ pub fn run() {
             console: Default::default(),
             updater: Default::default(),
             theme: Mutex::new(config::settings().theme),
-            software_cursor: AtomicBool::new(config::settings().software_cursor),
             play_remote_sound: AtomicBool::new(config::settings().play_remote_sound),
         })
         .invoke_handler(tauri::generate_handler![
@@ -1495,7 +1481,7 @@ pub fn run() {
             set_theme,
             wallpaper::wallpaper_load,
             wallpaper::wallpaper_save,
-            set_software_cursor,
+            toolbar::toolbar_save,
             set_play_remote_sound,
             host_state,
             read_terminal,
@@ -1537,6 +1523,8 @@ pub fn run() {
             cache::cache_logs_clear,
         ])
         .setup(move |app| {
+            #[cfg(windows)]
+            app.wry_plugin(fullscreen::SeparateFullscreen);
             let handle = app.handle().clone();
             // Windows：装好低级键盘钩子线程（开关默认关着，界面调 grab_keys 才接管，见 keygrab.rs）
             #[cfg(windows)]

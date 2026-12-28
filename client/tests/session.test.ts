@@ -5,6 +5,7 @@ import vm from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
 import { ConnectionAttempt } from "../src/lib/connection-attempt.ts";
 import { bestCodec, codecUsable, decoderSupport } from "../src/lib/codec.ts";
+import { rivVideoMask } from "../src/lib/riv.ts";
 import { ApplicationWindow } from "../src/lib/application-window.ts";
 import { extensionResolution, oriented } from "../src/lib/connection-form.ts";
 import { renderPlan } from "../src/lib/enhance.ts";
@@ -20,6 +21,7 @@ import {
   type PresetCombos,
 } from "../src/lib/preset-combos.ts";
 import { defaultModifierMap, sameModifierMap, setModifierKind } from "../src/lib/modifier-map.ts";
+import { TOOLBAR_EDGES } from "../src/lib/toolbar.ts";
 
 /** 沙箱里建的对象原型不同，按 JSON 比较 */
 const plain = (v: unknown) => JSON.parse(JSON.stringify(v));
@@ -64,15 +66,16 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
   let resolve: (value: any) => void = () => {};
   const calls: any[] = [];
   const timers: (() => void)[] = [];
-  const storeState: any = { enhance: "off", ...decoderSupport(["h264"], []), softwareCursor: false, playRemoteSound: true };
+  const storeState: any = { enhance: "off", ...decoderSupport(["h264", "h265"], []), softwareCursor: false, playRemoteSound: true };
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, ConnectionAttempt, ApplicationWindow, oriented, extensionResolution,
+    OS: "win",
     t: (key: string) => key,
     watchLocalScreen(cb: typeof screenChanged) {
       screenChanged = cb;
       return () => { screenChanged = undefined; };
     },
     fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: 1,
-    codecUsable: () => true, bestCodec: () => "h264",
+    codecUsable: () => true, bestCodec: () => "h264", rivVideoMask,
     RECOVERS: { captureRecovered: "captureFailed", audioRecovered: "audioFailed" },
     store: { get: () => storeState, setWebDecoders: (web: any) =>
       Object.assign(storeState, decoderSupport(web, storeState.nativeDecoders)) },
@@ -261,7 +264,7 @@ test("Metal：稳定播放后重置预算；转到后台取消重试，旧定时
 test("已保存的 RIV 偏好等被控端确认支持，失败时只停用 RIV", () => {
   const { session: s, store, sandbox, calls } = sessionHarness();
   Object.assign(sandbox, { bestCodec, codecUsable, CODEC_LABEL: { riv: "RIV", av1: "AV1" } });
-  Object.assign(store, decoderSupport(["av1", "riv"], []));
+  Object.assign(store, decoderSupport(["h264", "av1", "riv"], []));
   Object.assign(s, { sid: 7, settings: { codec: "riv" }, hostCodecs: ["h264"], rivDecoders: ["av1"] });
   s.requestedCodec = s.effectiveSettings().codec;
   assert.equal(s.requestedCodec, "h264");
@@ -287,7 +290,7 @@ test("RIV 单条记录解不出来只降级本次连接，不改设备偏好", (
   const count = calls.length;
   s.onUndecodable("riv", undefined, "session");
   assert.equal(calls.length, count, "同一次连接里不重复发设置");
-  assert.deepEqual(store.webDecoders, ["av1", "h264", "riv"], "设备支持列表不动");
+  assert.deepEqual(store.webDecoders, ["av1", "riv"], "设备支持列表不动");
   assert.equal(s.settings.codec, "riv", "已保存的偏好不动");
   assert.equal(s.notice ?? null, null, "不该弹格式回退提示");
 
@@ -316,32 +319,45 @@ test("RIV 降级之后重连：新链路重新试一次 RIV，设备偏好仍不
   await s.start();
   assert.equal(s.rivBlocked, false);
   assert.equal(s.effectiveSettings().codec, "riv");
-  assert.deepEqual(h.store.webDecoders, ["av1", "h264", "riv"], "设备偏好还是没动");
+  assert.deepEqual(h.store.webDecoders, ["av1", "riv"], "设备偏好还是没动");
 });
 
-test("RIV 视频层按 Worker 能力协商，逐级回退不禁用其他连接的解码器", () => {
+test("RIV 显式声明视频层，撤回 H.264 后只传无损桌面，不禁用其他连接的解码器", () => {
   const { session: s, store, calls } = sessionHarness();
-  Object.assign(store, decoderSupport(["av1", "h265", "riv"], ["av1"]));
+  Object.assign(store, decoderSupport(["av1", "h265", "h264", "riv"], ["av1"]));
   Object.assign(s, { sid: 7, settings: { codec: "riv", rivVideoMask: 255 }, hostCodecs: ["riv"], rivDecoders: ["h265"] });
-  assert.equal(s.effectiveSettings().rivVideoMask, 1);
-  s.rivDecoders = ["av1", "h265"];
+  assert.equal(s.effectiveSettings().rivVideoMask, 8);
+  s.rivDecoders = ["av1", "h265", "h264"];
   s.pushSettings();
-  assert.equal(calls.at(-1)[2].rivVideoMask, 3);
+  assert.equal(calls.at(-1)[2].rivVideoMask, 28);
   s.onUndecodable("riv", "av1");
-  assert.equal(calls.at(-1)[2].rivVideoMask, 1);
+  assert.equal(calls.at(-1)[2].rivVideoMask, 24);
   const count = calls.length;
   s.onUndecodable("riv", "av1");
   assert.equal(calls.length, count);
   s.onUndecodable("riv", "h265");
-  assert.equal(calls.at(-1)[2].rivVideoMask, undefined);
+  assert.equal(calls.at(-1)[2].rivVideoMask, 16);
+  s.onUndecodable("riv", "h264");
+  assert.equal(calls.at(-1)[2].rivVideoMask, 0);
   assert.equal(calls.at(-1)[2].codec, "riv");
   assert.deepEqual(store.webDecoders, ["av1", "h265", "h264", "riv"]);
+});
+
+test("没有公共视频解码器时可通过 RIV 连接，不使用保存的 H.264 能力", () => {
+  const { session: s, store, sandbox, calls } = sessionHarness();
+  Object.assign(sandbox, { bestCodec, codecUsable });
+  Object.assign(store, decoderSupport(["riv"], []));
+  Object.assign(s, { sid: 7, settings: { codec: "h264", rivVideoMask: 16 }, hostCodecs: ["h264", "riv"], rivDecoders: [] });
+  assert.equal(s.effectiveSettings().codec, "riv");
+  s.fitCodec();
+  assert.equal(calls.at(-1)[2].codec, "riv");
+  assert.equal(calls.at(-1)[2].rivVideoMask, 0);
 });
 
 test("已保存的真彩偏好等被控端确认支持；High 解码失败仍能用 Main", () => {
   const { session: s, store, sandbox, calls } = sessionHarness();
   Object.assign(sandbox, { bestCodec, codecUsable, CODEC_LABEL: { av1High: "AV1 4:4:4", av1: "AV1" } });
-  Object.assign(store, decoderSupport(["av1", "av1High"], []));
+  Object.assign(store, decoderSupport(["av1", "av1High", "h264"], []));
   Object.assign(s, { sid: 7, settings: { codec: "av1High" }, hostCodecs: ["h264"] });
   s.requestedCodec = s.effectiveSettings().codec;
   assert.equal(s.requestedCodec, "h264");
@@ -998,7 +1014,7 @@ function loadStore(prefs: Map<string, string>, extra: object = {}) {
     .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
   return vm.runInNewContext(stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nstore", {
     decoderSupport,
-    DEFAULT_PRESET: "balanced", TOOLBAR_EDGES: [], ENHANCE_LEVELS: [], SCROLL_STYLES: [],
+    DEFAULT_PRESET: "balanced", TOOLBAR_EDGES, ENHANCE_LEVELS: [], SCROLL_STYLES: [],
     // 自定义快捷键也走这份 harness 的 localStorage：直接读写 prefs，和其它本机偏好一致
     loadCustomCombos: () => {
       try { return cleanCustomCombos(JSON.parse(prefs.get("airhand.customCombos") ?? "null")); }
@@ -1009,7 +1025,7 @@ function loadStore(prefs: Map<string, string>, extra: object = {}) {
     loadPresetCombos: () => loadPresetCombos(prefsStorage(prefs)),
     savePresetCombos: (combos: PresetCombos) => prefs.set("airhand.presetCombos", JSON.stringify(combos)),
     localStorage: prefsStorage(prefs),
-    api: {}, ...extra,
+    api: {}, OS: "linux", ...extra,
   });
 }
 
@@ -1022,7 +1038,7 @@ test("解码能力：仅桌面版读取注入的 VideoToolbox 列表，WebCodecs
   assert.deepEqual(desktop.get().webDecoders, ["h265", "h264"]);
   const web = loadStore(new Map(), { ...injected, api: { kind: "web" } });
   web.setWebDecoders(["h265"]);
-  assert.deepEqual(web.get().decoders, ["h265", "h264"]);
+  assert.deepEqual(web.get().decoders, ["h265"]);
   assert.deepEqual(web.get().nativeDecoders, []);
 });
 test("选路偏好保存在控制端，未知值回退到自动", () => {
@@ -1035,6 +1051,43 @@ test("选路偏好保存在控制端，未知值回退到自动", () => {
   }
   prefs.set("airhand.route", "invalid");
   assert.equal(load().get().route, "auto");
+});
+
+test("悬浮条默认在顶部自动隐藏，固定和位置一同保存，桌面版不依赖浏览器存储", async () => {
+  const prefs = new Map<string, string>();
+  const web = loadStore(prefs);
+  assert.deepEqual(plain(web.get().toolbar), { edge: "top", pinned: false });
+  await web.setToolbar({ edge: "bottom" });
+  await web.setToolbar({ pinned: true });
+  assert.deepEqual(plain(loadStore(prefs).get().toolbar), { edge: "bottom", pinned: true });
+  const saved: unknown[] = [];
+  const desktop = loadStore(prefs, {
+    __AIRHAND_TOOLBAR__: { edge: "left", pinned: false },
+    api: { kind: "desktop", async saveToolbar(value: unknown) { saved.push(plain(value)); } },
+  });
+  await desktop.setToolbar({ pinned: true });
+  await desktop.setToolbar({ pinned: true });
+  await desktop.setToolbar({ edge: "right" });
+  await desktop.setToolbar({ pinned: false });
+  assert.deepEqual(saved, [
+    { edge: "left", pinned: true }, { edge: "right", pinned: true }, { edge: "right", pinned: false },
+  ]);
+  assert.deepEqual(plain(loadStore(prefs).get().toolbar), { edge: "bottom", pinned: true });
+  prefs.set("airhand.toolbarEdge", "invalid");
+  assert.equal(loadStore(prefs).get().toolbar.edge, "top");
+});
+
+test("无法保存时本次仍可固定，过期的写入失败不影响之后的选择", async () => {
+  const prefs = new Map<string, string>();
+  const web = loadStore(prefs, { localStorage: undefined });
+  await web.setToolbar({ pinned: true });
+  assert.equal(web.get().toolbar.pinned, true);
+  assert.equal(web.get().toolbarSaveFailed, true);
+  const desktop = loadStore(prefs, {
+    api: { kind: "desktop", async saveToolbar({ pinned }: { pinned: boolean }) { if (pinned) throw Error("read-only"); } },
+  });
+  await Promise.all([desktop.setToolbar({ pinned: true }), desktop.setToolbar({ pinned: false })]);
+  assert.equal(desktop.get().toolbarSaveFailed, false);
 });
 
 test("连接时播放远程声音默认开启，桌面配置和浏览器存储互不影响", () => {
@@ -1101,30 +1154,32 @@ test("关闭默认播放：握手和切到前台均不订阅，临时打开只�
   s.dispose();
 });
 
-test("软件光标默认关闭，浏览器和桌面版分别保存，切换立即刷新所有桌面会话", () => {
+test("只有 Windows 桌面版默认全屏时自行绘制光标，尊重配置和网页版旧偏好", () => {
   const prefs = new Map<string, string>();
-  const web = loadStore(prefs);
-  assert.equal(web.get().softwareCursor, false);
-  const refreshed: number[] = [];
-  for (const id of [1, 2]) {
-    web.add({ id, kind: "desktop", setVisible() {}, setForeground() {}, refreshCursor() { refreshed.push(id); } });
+  const desktop = (OS: string, override: boolean | null = null) =>
+    loadStore(prefs, { OS, api: { kind: "desktop" }, __AIRHAND_SOFTWARE_CURSOR__: override });
+  const web = () => loadStore(prefs, { OS: "win", api: { kind: "web" } });
+  assert.equal(web().get().softwareCursor, false);
+  assert.equal(desktop("win").get().softwareCursor, "fullscreen");
+  assert.equal(desktop("mac").get().softwareCursor, false);
+  assert.equal(desktop("linux").get().softwareCursor, false);
+  prefs.set("airhand.softwareCursor", "1");
+  assert.equal(web().get().softwareCursor, true);
+  assert.equal(desktop("win").get().softwareCursor, "fullscreen");
+  assert.equal(desktop("win", false).get().softwareCursor, false);
+  assert.equal(desktop("win", true).get().softwareCursor, true);
+  assert.equal(desktop("mac", true).get().softwareCursor, true);
+});
+
+test("切换窗口全屏时同步刷新当前会话，不等下一帧或远端光标", () => {
+  const st = loadStore(new Map(), { OS: "win", api: { kind: "desktop" } });
+  const refreshed: unknown[] = [];
+  for (const id of ["a", "b"]) {
+    st.add({ id, kind: "desktop", setVisible() {}, setForeground() {}, refreshCursor() { refreshed.push([id, st.get().immersive]); } });
   }
-  web.setSoftwareCursor(true);
-  web.setSoftwareCursor(true);
-  assert.deepEqual(refreshed, [1, 2]);
-  assert.equal(loadStore(prefs).get().softwareCursor, true);
-  const saved: boolean[] = [];
-  const desktop = loadStore(prefs, {
-    __AIRHAND_SOFTWARE_CURSOR__: false,
-    api: { async saveSoftwareCursor(on: boolean) { saved.push(on); } },
-  });
-  assert.equal(desktop.get().softwareCursor, false, "桌面版优先读取配置而不是 localStorage");
-  desktop.setSoftwareCursor(true);
-  desktop.setSoftwareCursor(false);
-  assert.deepEqual(saved, [true, false]);
-  assert.equal(loadStore(prefs).get().softwareCursor, true);
-  web.setSoftwareCursor(false);
-  assert.equal(loadStore(prefs).get().softwareCursor, false);
+  st.setImmersive(true);
+  st.setImmersive(false);
+  assert.deepEqual(refreshed, [["b", true], ["b", false]]);
 });
 
 test("自定义快捷键存进 localStorage：写入立即可读，重新加载能还原，脏数据被清洗", () => {
@@ -1919,22 +1974,39 @@ test("光标画在画面里（对方拖动、缩放窗口）：默认照样显�
   assert.deepEqual(hidden, [false, false, false, false], "一直没有改发相对移动");
 });
 
-test("软件光标只替换自动和桌面模式的本机指针，主窗口和独立窗口一起生效，不要求对方画光标", () => {
+test("软件光标按主窗口和独立窗口各自的全屏状态切换，只替换自动和桌面模式的本机指针", () => {
   const { session: s, store, calls } = sessionHarness();
   const rendered: any[] = [];
   const input = (name: string) => ({
     mode: "auto", relative: false,
     cursor: { set(shape: string, software: boolean) { rendered.push([name, shape, software]); } },
   });
-  Object.assign(s, { input: input("main"), hostPlatform: "mac", cursorVisible: true });
-  s.popouts.set("B", { input: input("B") });
-  const check = (shape: string, software: boolean) => {
+  Object.assign(s, { input: input("main"), state: "live", hostPlatform: "mac", cursorVisible: true });
+  const popout = { fullscreen: false };
+  s.popouts.set("B", { input: input("B"), popout });
+  const check = (shape: string, main: boolean, other = main) => {
     s.refreshCursor();
-    assert.deepEqual(rendered.splice(0), [["main", shape, software], ["B", shape, software]]);
+    assert.deepEqual(rendered.splice(0), [["main", shape, main], ["B", shape, other]]);
   };
+  store.softwareCursor = "fullscreen";
+  store.immersive = false;
+  check("default", false);
+  store.immersive = true;
+  check("default", true, false);
+  popout.fullscreen = true;
+  check("default", true);
+  store.immersive = false;
+  check("default", false, true);
+  store.softwareCursor = false;
   check("default", false);
   store.softwareCursor = true;
   check("default", true);
+  s.annotating = true;
+  check("default", false);
+  s.annotating = false;
+  s.hostPlatform = "android";
+  check("default", false);
+  s.hostPlatform = "mac";
   assert.equal(s.effectiveSettings().drawCursor, undefined);
   s.cursorInFrame = true;
   store.localCursor = false;
@@ -1954,6 +2026,31 @@ test("软件光标只替换自动和桌面模式的本机指针，主窗口和�
   s.mode = "viewOnly";
   check("default", false);
   assert.deepEqual(calls, []);
+});
+
+test("后台会话断开或重连时，独立窗口不等主画面重新挂载就停用软件光标", async () => {
+  for (const retry of [false, true]) {
+    const h = sessionHarness(async () => granted);
+    const s = h.create("desktop", undefined, { mouse: "desktop" });
+    await s.start();
+    h.event(windowsHello);
+    s.setVisible(false);
+    const p = fakePopout(1280, 720);
+    p.fullscreen = true;
+    s.attachPopout("B", p);
+    const other = s.popouts.get("B").input;
+    const rendered: unknown[] = [];
+    other.cursor.set = (shape: unknown, software: boolean) => rendered.push([shape, software]);
+    h.store.softwareCursor = "fullscreen";
+    h.store.localCursor = false;
+    s.cursorInFrame = true;
+    s.refreshCursor();
+    assert.deepEqual(rendered.at(-1), ["none", true]);
+    h.event({ type: "closed", reason: { kind: retry ? "serverLost" : "kicked" }, retry });
+    assert.equal(other.interactive, false);
+    assert.deepEqual(rendered.at(-1), ["default", false]);
+    s.dispose();
+  }
 });
 
 test("手柄：对方说了能不能接、正在查看并可以操作时才交给这个会话；能接时发，接不了时按下按钮说一声为什么；震动交给手柄", () => {

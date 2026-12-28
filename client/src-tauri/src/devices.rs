@@ -314,7 +314,10 @@ fn view_style_from(item: &Item) -> Option<ViewStyle> {
 }
 
 fn virtual_display_from(item: &Item) -> Option<VirtualDisplaySettings> {
-    let t = item.as_table_like()?;
+    display_settings(item.as_table_like()?)
+}
+
+fn display_settings(t: &dyn toml_edit::TableLike) -> Option<VirtualDisplaySettings> {
     Some(VirtualDisplaySettings {
         width: u32::try_from(t.get("width")?.as_integer()?).ok()?,
         height: u32::try_from(t.get("height")?.as_integer()?).ok()?,
@@ -461,13 +464,16 @@ pub fn to_table(d: &Device) -> Option<Table> {
         }
         t["view_style"] = toml_edit::value(it);
     }
-    if let Some(s) = d.virtual_display.filter(custom_display) {
+    let display_table = |s: VirtualDisplaySettings| {
         let mut it = InlineTable::new();
         it.insert("width", i64::from(s.width).into());
         it.insert("height", i64::from(s.height).into());
         it.insert("follow", s.follow.into());
         it.insert("scale", i64::from(s.scale).into());
-        t["virtual_display"] = toml_edit::value(it);
+        it
+    };
+    if let Some(s) = d.virtual_display.filter(custom_display) {
+        t["virtual_display"] = toml_edit::value(display_table(s));
     }
     if let Some(r) = &d.resume {
         t["resume"] = toml_edit::value(STANDARD.encode(r));
