@@ -990,9 +990,11 @@ impl MfEncoder {
                 enc.probing = false;
             }
             diag_mark!("ltr probe");
+            // DIAG：标签取后一个（`p[1].0`），它才是这段时长的名字；取 `p[0].0` 会整体错开一位，
+            // 而且末段 "ltr probe" 就没有后继、永远打不出来
             let phases: Vec<(&str, u64)> = diag_marks
                 .windows(2)
-                .map(|p| (p[0].0, (p[1].1 - p[0].1).as_millis() as u64))
+                .map(|p| (p[1].0, (p[1].1 - p[0].1).as_millis() as u64))
                 .collect();
             tracing::info!( // DIAG
                 encoder = name,
@@ -1435,9 +1437,25 @@ impl VideoEncoder for MfEncoder {
             .gpu
             .as_mut()
             .ok_or_else(|| anyhow!("this encoder takes frames in memory"))?;
+        let diag_t0 = Instant::now(); // DIAG
         let tex = input.convert(frame)?;
+        let diag_convert = diag_t0.elapsed(); // DIAG
         let sample = self.texture_input(&tex)?;
-        self.submit(sample, force_key)
+        let diag_sample = diag_t0.elapsed(); // DIAG
+        let out = self.submit(sample, force_key);
+        let diag_total = diag_t0.elapsed(); // DIAG
+        if diag_total.as_millis() >= 200 {
+            // DIAG：稳态一帧实测到 2046 ms，而 `process_sample` 的泵预算只有 1500 ms、超时必打
+            // `respond in time`。泵没超时就说明时间不在等 MFT，这三段切开才知道花在哪儿
+            tracing::info!(
+                took_ms = diag_total.as_millis() as u64,
+                convert_ms = diag_convert.as_millis() as u64,
+                sample_ms = (diag_sample - diag_convert).as_millis() as u64,
+                submit_ms = (diag_total - diag_sample).as_millis() as u64,
+                "DIAG mf: slow encode_gpu"
+            );
+        }
+        out
     }
 
     fn release(self: Box<Self>) -> bool {
