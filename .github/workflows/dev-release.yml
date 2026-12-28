@@ -16,7 +16,8 @@
 #
 # 发布的文件：
 #   Airhand_V_windows-x64-setup.exe
-#   Airhand_V_macos-arm64.dmg
+#   Airhand_V_macos-arm64.pkg            productbuild，装完即用，无需 xattr
+#   Airhand_V_macos-arm64.dmg            拖进 Applications 后需 xattr 去隔离
 #   SHA256SUMS.txt
 #
 # 清理：每次发布后只保留最近 5 个 v<base>-rc.<N> 的开发版 Release（连同附件），更早的自动删除。
@@ -207,6 +208,11 @@ jobs:
         run: |
           mkdir -p dist
           cp client/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg "dist/Airhand_${VERSION}_macos-arm64.dmg"
+          # .pkg：productbuild 装出来的 app 不带 com.apple.quarantine，用户双击安装即可用，
+          # 不需要再跑 xattr（DMG 里的 app 是用户自己拖进去的，下载来源的隔离属性会跟过去）。
+          productbuild --component client/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Airhand.app \
+            --domain Library --identifier app.airhand.client.pkg \
+            "dist/Airhand_${VERSION}_macos-arm64.pkg"
           ls -l dist
 
       - uses: actions/upload-artifact@v7
@@ -245,17 +251,19 @@ jobs:
           link() { echo "[$1]($url/$1)"; }
           win="dist/Airhand_${v}_windows-x64-setup.exe"
           mac="dist/Airhand_${v}_macos-arm64.dmg"
+          macpkg="dist/Airhand_${v}_macos-arm64.pkg"
           {
             echo "开发版（v2 分支自动发布，提交 \`${GITHUB_SHA:0:7}\`）。基于 \`$BASE\`，版本号 \`$v\`。"
             echo ""
             echo "| Platform | File |"
             echo "|---|---|"
             if [ -f "$win" ]; then echo "| Windows 10 / 11 (x64) | $(link "Airhand_${v}_windows-x64-setup.exe") |"; fi
+            if [ -f "$macpkg" ]; then echo "| macOS 13+ (Apple silicon) | $(link "Airhand_${v}_macos-arm64.pkg") （推荐，装完即用） |"; fi
             if [ -f "$mac" ]; then echo "| macOS 13+ (Apple silicon) | $(link "Airhand_${v}_macos-arm64.dmg") |"; fi
             echo ""
             echo "- 自动更新：客户端设置 → 更新 → 通道切到**预发布**才能收到开发版提示（默认 stable 通道只认正式版）"
-            if [ -f "$mac" ]; then
-              echo "- **macOS**: ad-hoc signed, not notarized. After dragging Airhand into Applications, run: \`xattr -dr com.apple.quarantine /Applications/Airhand.app\`"
+            if [ -f "$macpkg" ]; then
+              echo "- **macOS**: ad-hoc signed, not notarized. 下载 **.pkg** 双击安装即可用（装出来的 app 不带隔离属性）；用 **.dmg** 的话拖进 Applications 后需执行一次 \`xattr -dr com.apple.quarantine /Applications/Airhand.app\`"
             else
               echo "- 本轮 macOS 产物缺失（macOS job 失败，不阻塞发布），仅含 Windows 安装包"
             fi

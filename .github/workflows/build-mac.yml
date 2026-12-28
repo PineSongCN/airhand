@@ -69,6 +69,10 @@ jobs:
         run: |
           mkdir -p dist
           cp client/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg "dist/Airhand_${VERSION}_macos-${{ matrix.arch }}.dmg"
+          # .pkg：productbuild 装出来的 app 不带 com.apple.quarantine，双击安装即可用，不需要 xattr
+          productbuild --component client/src-tauri/target/${{ matrix.target }}/release/bundle/macos/Airhand.app \
+            --domain Library --identifier app.airhand.client.pkg \
+            "dist/Airhand_${VERSION}_macos-${{ matrix.arch }}.pkg"
           ls -l dist
 
       - uses: actions/upload-artifact@v7

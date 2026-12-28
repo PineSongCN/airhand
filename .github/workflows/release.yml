@@ -25,8 +25,10 @@
 #
 # 发布的文件（V = 版本号，如 0.4.0-rc.1）：
 #   Airhand_V_windows-x64-setup.exe      Windows 安装包（NSIS）
-#   Airhand_V_macos-arm64.dmg            macOS Apple 芯片
-#   Airhand_V_macos-x64.dmg              macOS Intel
+#   Airhand_V_macos-arm64.pkg            macOS Apple 芯片（productbuild，装完即用，无需 xattr）
+#   Airhand_V_macos-arm64.dmg            macOS Apple 芯片（拖进 Applications 后需 xattr 去隔离）
+#   Airhand_V_macos-x64.pkg              macOS Intel（同上）
+#   Airhand_V_macos-x64.dmg              macOS Intel（同上）
 #   Airhand_V_linux-x64.deb              Linux x64
 #   Airhand_V_linux-arm64.deb            Linux arm64
 #   Airhand_V_android.apk                Android（arm64-v8a / armeabi-v7a / x86_64）
@@ -295,6 +297,10 @@ jobs:
         run: |
           mkdir -p dist
           cp client/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg "dist/Airhand_${VERSION}_macos-${{ matrix.arch }}.dmg"
+          # .pkg：productbuild 装出来的 app 不带 com.apple.quarantine，双击安装即可用，不需要 xattr
+          productbuild --component client/src-tauri/target/${{ matrix.target }}/release/bundle/macos/Airhand.app \
+            --domain Library --identifier app.airhand.client.pkg \
+            "dist/Airhand_${VERSION}_macos-${{ matrix.arch }}.pkg"
           ls -l dist
 
       - uses: actions/upload-artifact@v7
@@ -660,7 +666,9 @@ jobs:
           | Platform | File |
           |---|---|
           | Windows 10 / 11 (x64) | $(link "Airhand_${v}_windows-x64-setup.exe") |
+          | macOS 13+ (Apple silicon) | $(link "Airhand_${v}_macos-arm64.pkg") (recommended, opens right after install) |
           | macOS 13+ (Apple silicon) | $(link "Airhand_${v}_macos-arm64.dmg") |
+          | macOS 13+ (Intel) | $(link "Airhand_${v}_macos-x64.pkg") (recommended, opens right after install) |
           | macOS 13+ (Intel) | $(link "Airhand_${v}_macos-x64.dmg") |
           | Linux x64 (Debian 12+ / Ubuntu 24.04+) | $(link "Airhand_${v}_linux-x64.deb") |
           | Linux arm64 (Debian 12+ / Ubuntu 24.04+) | $(link "Airhand_${v}_linux-arm64.deb") |
@@ -670,7 +678,7 @@ jobs:
           | Relay server, Linux arm64 | $(link "airhand-server_${v}_linux-arm64.tar.gz") |
           | Relay server, Windows x64 | $(link "airhand-server_${v}_windows-x64.zip") |
 
-          - **macOS**: ad-hoc signed, not notarized, so macOS refuses to open it ("damaged" / "can't be verified"). After dragging Airhand into Applications, run this once in Terminal: \`xattr -dr com.apple.quarantine /Applications/Airhand.app\`
+          - **macOS**: ad-hoc signed, not notarized. Download the **.pkg** and double-click to install — the installed app carries no quarantine attribute, so it opens right away. With the **.dmg**, dragging Airhand into Applications keeps the download's quarantine attribute, so run this once in Terminal: \`xattr -dr com.apple.quarantine /Applications/Airhand.app\`
           - **Android TV / Google TV**: the same APK; sideload it (e.g. \`adb install\`) and it shows up in the TV's launcher. View only, operated entirely with the remote
           - **Linux**: \`sudo apt install ./Airhand_${v}_linux-x64.deb\` (pulls in the tray, audio and GStreamer dependencies)
           - **iOS**: the IPA has no real signature; re-sign it (Sideloadly, AltStore or your own certificate) before installing

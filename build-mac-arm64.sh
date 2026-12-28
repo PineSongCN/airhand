@@ -12,7 +12,7 @@ export AIRHAND_SERVER="${AIRHAND_SERVER:-rd.aie.10000.wiki:4433}"
 export AIRHAND_UPDATE_REPO="${AIRHAND_UPDATE_REPO:-PineSongCN/airhand}"
 export PATH="$HOME/.local/bin:$PATH"
 
-for cmd in node npm npx python3 rustup rustc cargo git curl hdiutil; do
+for cmd in node npm npx python3 rustup rustc cargo git curl hdiutil productbuild; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "[ERROR] 缺少命令: $cmd" >&2; exit 1; }
 done
 
@@ -117,6 +117,17 @@ ln -s /Applications "$src/Applications"
 echo "[INFO] 用 hdiutil 生成 DMG"
 hdiutil create -srcfolder "$src" -volname Airhand -ov -format UDZO "$DMG"
 
+# .pkg：productbuild 装出来的 app 不带 com.apple.quarantine（.pkg 本身不是从浏览器/AirDrop
+# 下来的，写出去的文件没有隔离属性），用户双击安装即可用，不需要再跑 xattr。
+# DMG 里的 app 是用户自己拖进"应用程序"的，下载来源的隔离属性会跟过去，才需要 xattr。
+PKG="$DMG_DIR/Airhand_${VERSION}_aarch64.pkg"
+rm -f "$PKG"
+echo "[INFO] 用 productbuild 生成 .pkg"
+productbuild --component "$APP_DIR/Airhand.app" --domain Library \
+  --identifier app.airhand.client.pkg "$PKG"
+
 mkdir -p dist
 cp -f "$DMG" "dist/Airhand_${VERSION}_macos-arm64.dmg"
+cp -f "$PKG" "dist/Airhand_${VERSION}_macos-arm64.pkg"
 echo "[OK] 产物: $ROOT/dist/Airhand_${VERSION}_macos-arm64.dmg"
+echo "[OK] 产物: $ROOT/dist/Airhand_${VERSION}_macos-arm64.pkg"
