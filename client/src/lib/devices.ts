@@ -61,6 +61,7 @@ export function remember(
     autoHostMute: old?.autoHostMute ?? false,
     viewStyle: old?.viewStyle ?? null,
     virtualDisplay: old?.virtualDisplay ?? null,
+    virtualLayout: old?.virtualLayout,
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的
     hostKey: seen.hostKey ?? old?.hostKey ?? null,
   };
@@ -72,7 +73,7 @@ export function patchDevice(
   list: SavedDevice[],
   id: DeviceId,
   patch: Partial<Pick<SavedDevice,
-    "alias" | "quality" | "mouse" | "modifierMap" | "autoPrivacy" | "autoHostMute" | "viewStyle" | "virtualDisplay"
+    "alias" | "quality" | "mouse" | "modifierMap" | "autoPrivacy" | "autoHostMute" | "viewStyle" | "virtualDisplay" | "virtualLayout"
   >>,
 ) {
   if (!list.some((d) => sameDevice(d, id))) return list;

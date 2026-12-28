@@ -7,7 +7,7 @@ import { ConnectionAttempt } from "../src/lib/connection-attempt.ts";
 import { bestCodec, codecUsable, decoderSupport } from "../src/lib/codec.ts";
 import { rivVideoMask } from "../src/lib/riv.ts";
 import { ApplicationWindow } from "../src/lib/application-window.ts";
-import { extensionResolution, oriented } from "../src/lib/connection-form.ts";
+import { extensionResolution, oriented, validVirtualLayout } from "../src/lib/connection-form.ts";
 import { renderPlan } from "../src/lib/enhance.ts";
 import { fitSize, stricter, viewMaxShort } from "../src/lib/fit.ts";
 import * as media from "../src/lib/media.ts";
@@ -75,6 +75,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
       return () => { screenChanged = undefined; };
     },
     fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: 1,
+    validVirtualLayout,
     codecUsable: () => true, bestCodec: () => "h264", rivVideoMask,
     RECOVERS: { captureRecovered: "captureFailed", audioRecovered: "audioFailed" },
     store: { get: () => storeState, setWebDecoders: (web: any) =>
@@ -98,6 +99,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
       command: async (c: any) => {
         calls.push(
           c.cmd === "settings" || c.cmd === "virtualDisplay" ? [c.cmd, c.sid, c.settings]
+          : c.cmd === "virtualLayout" ? [c.cmd, c.sid, plain(c.monitors)]
           : c.cmd === "mic" || c.cmd === "audio" ? [c.cmd, c.sid, c.enabled]
           : c.cmd === "camera" ? [c.cmd, c.sid, c.generation]
           : c.cmd === "annotate" ? [c.cmd, c.sid, c.generation, plain(c.action)]
@@ -123,6 +125,8 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
     mainVideo: "active", videoMode: "active",
     sentView: null, viewAt: -Infinity, viewport: null, displays: [], currentDisplay: 0,
     shown: [0], maxStreams: 1, allDisplays: false, wantName: null, sentLayouts: [],
+    // 声明式布局的字段：这个对象绕过了构造函数，类字段初始化器不会跑
+    virtualLayout: null, virtualLayoutChoice: [], restoreLayoutPending: false, layoutRequested: false,
     // 第 0 路的 canvas（构造函数里建的）；之后要的假的 canvas 由 newCanvas 建（记着它在哪个窗口里）
     canvases: [fakeCanvas()], canvasHome: [null], screen: { style: {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) },
     newCanvas(home: any) { const c: any = fakeCanvas(); c.home = home; return c; },
@@ -2303,6 +2307,12 @@ const custom = { width: 2560, height: 1440, scale: 150, follow: false };
 const displayReport = (state: string, settings = primary) => ({
   type: "virtualDisplay", status: { settings, state, width: 1920, height: 1080, scale: 125 },
 });
+/** 一块虚拟显示器的目标态：默认 1920×1080、缩放跟随对方、接在右侧 */
+const virtMonitor = (width = 1920, height = 1080, position = "right") => ({
+  settings: { width, height, scale: 0, follow: false }, position,
+});
+/** 用户在加号弹窗里配好、确认后才追加的那一块（addVirtualDisplay 现在收设置，不再自己编默认值） */
+const virtAdded = { width: 1920, height: 1080, scale: 0, follow: false };
 
 test("只记住用户应用的虚拟屏请求，重连等能力和独占权限，恢复一次，不用读回值覆盖", async () => {
   const h = sessionHarness(async () => granted);
@@ -2360,6 +2370,53 @@ test("从我的设备打开：虚拟屏能力早于 sid 或 Hello 也能恢复�
     h.event(windowsHello);
     h.event(displayReport("ready", custom));
     assert.equal(sent().length, 1);
+  }
+});
+
+test("虚拟屏布局跟设备记着：应用过才记，重连时对方报的与记下的不一样就重放一次，记下的不合法就不重放", async () => {
+  const layout = [virtMonitor(1920), virtMonitor(2560)];
+  const report = (monitors: any[], state = "ready") => ({
+    type: "virtualLayout", status: { monitors, state, actual: [] },
+  });
+  const sentOf = (h: any) => h.calls.filter((c: any) => c[0] === "virtualLayout").map((c: any) => plain(c[2]));
+
+  // 应用过才记：整份列表交给设备（逐块独立设置，不是只记一份分辨率）
+  const h0 = sessionHarness(async () => granted);
+  fakeLayoutTimers(h0);
+  const s0 = h0.create("desktop");
+  const changes: any[] = [];
+  s0.onDisplaySettingsChange = (patch: any) => changes.push(plain(patch));
+  await s0.start();
+  h0.event(windowsHello);
+  h0.event(report([]));
+  s0.configureVirtualLayout(layout);
+  assert.deepEqual(changes, [{ virtualLayout: layout }]);
+
+  // 重连：对方报的与记下的不一样（只剩一块）→ 重放一次；之后对方报什么都不再追
+  const h = sessionHarness(async () => granted);
+  fakeLayoutTimers(h);
+  const s = h.create("desktop", undefined, { virtualLayout: layout });
+  await s.start();
+  h.event(windowsHello);
+  h.event(report([virtMonitor(1920)]));
+  assert.deepEqual(sentOf(h), [layout], "对方报的与记下的不一样，重放一次");
+  h.event(report(layout));
+  h.event(report([]));
+  assert.deepEqual(sentOf(h), [layout], "只重放一次，不追着对方的读数反复重发");
+
+  // 记下的布局不合法（缩放跟随本机 / 尺寸为 0 / 缩放不在枚举里）：构造函数就不收，自然也不重放
+  for (const bad of [
+    [{ settings: { width: 1920, height: 1080, scale: 0, follow: true }, position: "right" }],
+    [{ settings: { width: 0, height: 1080, scale: 0, follow: false }, position: "right" }],
+    [{ settings: { width: 1920, height: 1080, scale: 130, follow: false }, position: "right" }],
+  ]) {
+    const hb = sessionHarness(async () => granted);
+    fakeLayoutTimers(hb);
+    const sb = hb.create("desktop", undefined, { virtualLayout: bad });
+    await sb.start();
+    hb.event(windowsHello);
+    hb.event(report([]));
+    assert.deepEqual(sentOf(hb), [], `不该重放: ${JSON.stringify(bad)}`);
   }
 });
 
@@ -2423,7 +2480,7 @@ test("仅观看、扩展屏和远程应用不下发桌面虚拟屏偏好，扩�
   }
 });
 
-test("虚拟屏以被控端报告为准，旧端、共享、调整中及重连时不改显示设置", async () => {
+test("虚拟屏以被控端报告为准，旧端、共享、调整中、布局生效与重连时不改显示设置", async () => {
   const h = sessionHarness(async () => ({ sid: 8, resume: [] }));
   const s = h.session;
   const settings = { width: 1600, height: 2560, scale: 150, follow: true };
@@ -2444,13 +2501,21 @@ test("虚拟屏以被控端报告为准，旧端、共享、调整中及重连�
   assert.deepEqual(sent(), [["virtualDisplay", 8, settings]]);
   report("ready");
   assert.equal(s.virtualDisplay.scale, 125);
+  // 布局生效后单屏那条通道关掉：逐块设置走 configureVirtualLayout（见「虚拟屏加减」）
+  h.event({ type: "virtualLayout", status: { monitors: [{ settings, position: "right" }], state: "ready", actual: [] } });
+  send();
+  assert.equal(sent().length, 1, "布局模式下不该再发单屏设定");
+  // 布局回到自动模式（空列表）又恢复
+  h.event({ type: "virtualLayout", status: { monitors: [], state: "ready", actual: [] } });
+  send();
+  assert.equal(sent().length, 2);
   h.event({ type: "virtualDisplay", status: null });
   send();
   report("ready");
   s.sid = null;
   await s.start();
   assert.equal(s.virtualDisplay, null);
-  assert.equal(sent().length, 1);
+  assert.equal(sent().length, 2, "重连不重发单屏设定");
 });
 
 test("被控端静音和声音播放独立；只在对方支持时发送，重连等待新会话确认支持", async () => {
@@ -2761,56 +2826,99 @@ test("没有显示器时：能加的由对方自动补屏，控制端不重复�
   const h = sessionHarness();
   const s = h.session;
   Object.assign(s, { sid: 7, state: "live", notice: null });
-  const added = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "addVirtualDisplay");
+  const sent = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "virtualLayout");
 
-  // 对方能加（能力 > 0）：空列表不触发加屏命令——对方没本机屏时会自己自动补一块，
-  // 再发命令就给 extras +1 叠成两块；改块数中途的短暂空列表也会被反复累加到上限
+  // 对方能加（能力 > 0）：空列表不触发任何布局命令——对方没本机屏时会自己自动补一块，
+  // 控制端再发一次布局就跟自动补屏叠成两块；改块数中途的短暂空列表也会被反复重发
   virtHello(s, 4);
   s.onEvent({ type: "displays", displays: [], current: 0, shown: [] });
-  assert.deepEqual(added(), []);
+  assert.deepEqual(sent(), []);
   assert.equal(s.notice, null);
-  // 对方开局报"没有显示器"：能补就咽下（补不出来对方会发 VirtualDisplayFailed）
+  // 对方开局报"没有显示器"：能补就咽下（补不出来由对方的布局状态说明）
   s.onEvent({ type: "notice", notice: { kind: "noDisplays" } });
   assert.equal(s.notice, null);
-  assert.deepEqual(added(), []);
+  assert.deepEqual(sent(), []);
 
   // 对方不能加（能力 0：手机 / macOS / 没装驱动）：报"没有显示器"，也不发命令
   virtHello(s, 0);
   s.onEvent({ type: "displays", displays: [], current: 0, shown: [] });
   assert.equal(s.notice?.kind, "noDisplays");
-  assert.deepEqual(added(), []);
+  assert.deepEqual(sent(), []);
 });
 
-test("虚拟屏等待状态：上限以对方声明的能力为准，断开和新握手都作废等待，到上限不再发命令", () => {
+/** 对方报告一轮虚拟显示器布局：monitors 是它收下的目标态，state 是整体结果 */
+const virtLayout = (s: any, monitors: any[], state = "ready") => s.onEvent({
+  type: "virtualLayout", status: { monitors, state, actual: [] },
+});
+
+test("虚拟屏加减：发的是整份布局，上限以对方声明的能力为准，断开和新握手都作废等待", () => {
   const h = sessionHarness();
   const s = h.session;
   Object.assign(s, { sid: 7, state: "live" });
-  const added = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "addVirtualDisplay");
+  const sent = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "virtualLayout").map((c) => c[2]);
   virtHello(s, 4);
   assert.equal(s.virtualDisplayLimit, 4);
 
-  // 点了"+"在等回话
-  s.addVirtualDisplay();
+  // 还没收到对方的布局报告：不知道现在有几块，发不出去
+  s.addVirtualDisplay(virtAdded);
+  assert.deepEqual(sent(), [], "没收到布局报告前不发命令");
+
+  // 对方报告自动模式（一块都没有）：点"+"是往目标态末尾追加一块、整体发回去
+  virtLayout(s, []);
+  s.virtualRequestAt = 0;
+  s.addVirtualDisplay(virtAdded);
   assert.equal(s.addingVirtualDisplay, true);
-  assert.equal(added().length, 1);
+  assert.deepEqual(sent(), [[virtMonitor()]]);
+
+  // 对方回话了：结束等待
+  virtLayout(s, [virtMonitor()]);
+  assert.equal(s.addingVirtualDisplay, false);
+
   // 断开：作废等待状态（旧代码不清，重连后按钮一直锁着、旧定时器还会弹提示）
+  virtLayout(s, []);
+  s.virtualRequestAt = 0;
+  s.addVirtualDisplay(virtAdded);
   s.onEvent({ type: "closed", reason: { kind: "serverLost" }, retry: true });
   assert.equal(s.addingVirtualDisplay, false);
-  // 重连握手：还是干净的，马上能再点
+  assert.equal(s.virtualLayout, null);
+
+  // 重连握手：还是干净的，马上能再点（前面断开前点过一次，共 3 条）
   Object.assign(s, { sid: 7, state: "live" });
   virtHello(s, 4);
-  s.addVirtualDisplay();
-  assert.equal(added().length, 2);
+  virtLayout(s, []);
+  s.addVirtualDisplay(virtAdded);
+  assert.equal(sent().length, 3);
 
-  // 屏出来了：结束等待；到上限后再点：不发命令（界面此时给 toast）
-  const virt = (i: number) => ({ index: i, name: `V${i}`, width: 1920, height: 1080, primary: false, virtual: true });
-  s.onEvent({ type: "displays", displays: [virt(0), virt(1), virt(2), virt(3)], current: 0, shown: [0, 1, 2, 3] });
-  assert.equal(s.addingVirtualDisplay, false);
-  s.addVirtualDisplay();
-  assert.equal(added().length, 2, "到上限不该再发命令");
+  // 到上限（4 块）后再点：不发命令（界面此时给 toast）
+  virtLayout(s, [virtMonitor(), virtMonitor(), virtMonitor(), virtMonitor()]);
+  s.addVirtualDisplay(virtAdded);
+  assert.equal(sent().length, 3, "到上限不该再发命令");
 });
 
-test("隐私屏保防窥：加屏禁用标志在防窥期间为真（含 starting/screenOnly），关防窥恢复，旧被控端不报 saver 就不禁用", () => {
+test("逐屏独立：加一块时既有各项的设置原样保留，只有新加那一项是弹窗里选的那份，位置沿用最后一块", () => {
+  const h = sessionHarness();
+  // 看门狗挂的是真 setTimeout，这里换成假的且不触发，免得测试进程为它多等 20 秒
+  fakeLayoutTimers(h);
+  const s = h.session;
+  Object.assign(s, { sid: 7, state: "live" });
+  const sent = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "virtualLayout").map((c) => plain(c[2]));
+  virtHello(s, 4);
+  // 已有两块，各是一份不同的设置（不是一份共用：拍板 3 推翻了旧语义）
+  virtLayout(s, [virtMonitor(1920, 1080), virtMonitor(2560, 1440, "above")]);
+  s.virtualRequestAt = 0;
+  // 弹窗里给新的一块选了别的尺寸与缩放，确认后才发
+  s.addVirtualDisplay({ width: 1280, height: 720, scale: 150, follow: false });
+  assert.equal(sent().length, 1);
+  const [layout] = sent();
+  assert.deepEqual(layout[0], virtMonitor(1920, 1080), "第一块不该被动过");
+  assert.deepEqual(layout[1], virtMonitor(2560, 1440, "above"), "第二块不该被动过");
+  // 新加的那一块排在末尾、位置沿用最后一块（同一条边上依次往外接，见 host 的 ExtensionLayout::origin）
+  assert.deepEqual(layout[2], {
+    settings: { width: 1280, height: 720, scale: 150, follow: false }, position: "above",
+  });
+});
+
+test("隐私屏保防窥：加屏禁用标志在防窥期间为真（含 starting/screenOnly），关防窥恢复，旧被控端不报 saver 就不禁用；布局被推迟时也算", () => {
   const h = sessionHarness();
   const s = h.session;
   Object.assign(s, { sid: 7, state: "live" });
@@ -2836,6 +2944,189 @@ test("隐私屏保防窥：加屏禁用标志在防窥期间为真（含 startin
   s.onEvent({ type: "privacy", state: "on", detail: null });
   assert.equal(s.privacySaver, false);
   assert.equal(s.privacySaverBlocksAdd, false);
+
+  // 布局被推迟（被控端正拿物理屏隔离，不会为一次改动重启驱动）：防窥没开也加不了
+  s.onEvent({ type: "privacy", state: "off", detail: null, saver: false });
+  virtLayout(s, [virtMonitor()], "deferred");
+  assert.equal(s.privacySaverBlocksAdd, true);
+  // 隔离结束、这一轮布局真生效了就恢复
+  virtLayout(s, [virtMonitor()], "ready");
+  assert.equal(s.privacySaverBlocksAdd, false);
+});
+
+/** 把沙箱里的 setTimeout / clearTimeout 换成手动触发的假定时器（布局看门狗用的是裸 setTimeout，不是 window 的） */
+function fakeLayoutTimers(h: ReturnType<typeof sessionHarness>) {
+  const pending = new Map<number, { fn: () => void; ms: number }>();
+  let id = 0;
+  Object.assign(h.sandbox, {
+    setTimeout(fn: () => void, ms: number) { pending.set(++id, { fn, ms }); return id; },
+    clearTimeout(key: number) { pending.delete(key); },
+  });
+  return { pending, fire: () => { const all = [...pending.values()]; pending.clear(); for (const p of all) p.fn(); } };
+}
+
+test("布局看门狗：20 秒没收到报告就当没生效，复位等待标志与节流、弹提示；对方回话了就停表，失败状态派生提示", () => {
+  const h = sessionHarness();
+  const timer = fakeLayoutTimers(h);
+  const s = h.session;
+  Object.assign(s, { sid: 7, state: "live", notice: null });
+  const sent = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "virtualLayout");
+  virtHello(s, 4);
+  virtLayout(s, []);
+
+  s.addVirtualDisplay(virtAdded);
+  assert.equal(sent().length, 1);
+  // 必须大于被控端判定失败用的 15 秒（host/virtual_display/manager.rs 的 APPEAR），否则会在对方正常处理途中误报
+  const waits = [...timer.pending.values()].map((p) => p.ms);
+  assert.ok(waits.includes(20_000), `看门狗没挂上: ${waits}`);
+
+  // 超时：清忙标志与节流时间戳（用户点重试不必再等 3 秒），弹一条提示
+  timer.fire();
+  assert.equal(s.layoutRequested, false);
+  assert.equal(s.addingVirtualDisplay, false);
+  assert.equal(s.virtualRequestAt, 0);
+  // 提示对象是在 vm 沙箱里造的（另一个 realm），deepStrictEqual 会连原型一起比，只能逐字段比
+  assert.equal(s.notice?.kind, "virtualLayoutFailed");
+  assert.equal(s.notice?.state, null);
+  assert.equal(timer.pending.size, 0, "超时后定时器已经清掉");
+
+  // 失败状态派生提示：等对方回话期间收到 failed / deferred / scaleFailed 都弹一条，且看门狗停表
+  for (const state of ["failed", "deferred", "scaleFailed"] as const) {
+    s.notice = null;
+    s.virtualRequestAt = 0;
+    s.addVirtualDisplay(virtAdded);
+    assert.equal(s.layoutRequested, true);
+    virtLayout(s, [virtMonitor()], state);
+    assert.equal(s.notice?.kind, "virtualLayoutFailed", state);
+    assert.equal(s.notice?.state, state, state);
+    assert.equal(timer.pending.size, 0, `${state} 回话后要看门狗停掉`);
+  }
+
+  // 晚到的成功：把之前那条提示撤掉
+  s.notice = { kind: "virtualLayoutFailed", state: "failed" };
+  s.virtualRequestAt = 0;
+  s.addVirtualDisplay(virtAdded);
+  virtLayout(s, [virtMonitor(), virtMonitor()], "ready");
+  assert.equal(s.notice, null);
+  assert.equal(timer.pending.size, 0);
+});
+
+test("关一块虚拟显示器：按对方随显示器报来的布局序号（layoutIndex）映射，摘掉那一块整体发回去；物理屏的序号发不出去", () => {
+  const h = sessionHarness();
+  // 看门狗挂的是真 setTimeout，这里换成假的且不触发，免得测试进程为它多等 20 秒
+  fakeLayoutTimers(h);
+  const s = h.session;
+  Object.assign(s, { sid: 7, state: "live" });
+  const sent = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "virtualLayout").map((c) => c[2]);
+  const mon = (width: number) => virtMonitor(width, 1080);
+  // 一块物理屏在左，两块虚拟屏往右接。la / lb 是对方报给这两块的布局序号，与桌面坐标无关：
+  // 布局是依次贴到桌面最外侧摆的，left / above 位置下坐标序与布局序正好相反
+  const desktop = (a: number, b: number, la?: number, lb?: number) => s.onEvent({ type: "displays", current: 0, shown: [0, 1, 2], displays: [
+    { index: 0, name: "P", x: 0, y: 0, width: 1920, height: 1080, primary: true },
+    { index: 1, name: "V0", x: a, y: 0, width: 1920, height: 1080, virtual: true, layoutIndex: la },
+    { index: 2, name: "V1", x: b, y: 0, width: 2560, height: 1080, virtual: true, layoutIndex: lb },
+  ] });
+  virtHello(s, 4);
+  virtLayout(s, [mon(1920), mon(2560)]);
+  desktop(1920, 4480, 0, 1);
+
+  // 物理屏没有布局序号：不发命令
+  assert.equal(s.removeVirtualDisplay(0), "session.virtualDisplayNotInLayout");
+  assert.deepEqual(sent(), []);
+
+  // 关序号 2 那块（layoutIndex 1）：摘掉列表里的第 2 项
+  s.removeVirtualDisplay(2);
+  assert.deepEqual(sent(), [[mon(1920)]]);
+
+  // 坐标序与布局序号对不上时认序号：序号 1 那块 x 小（按坐标排是第 1），但对方报的
+  // layoutIndex 是 1，摘掉的就是列表里的第 2 项、留下第 1 项。旧实现按坐标升序取序数，
+  // 在 left / above 位置下正好摘成对称的那一块
+  virtLayout(s, [mon(1920), mon(2560)]);
+  desktop(1920, 4480, 1, 0);
+  s.removeVirtualDisplay(1);
+  assert.deepEqual(sent()[1], [mon(1920)]);
+
+  // 布局序号落在对方报上来的列表之外（显示器列表比布局报告新）：不发命令，别摘错块
+  virtLayout(s, [mon(1920)]);
+  desktop(1920, 4480, 0, 1);
+  s.removeVirtualDisplay(2);
+  assert.equal(sent().length, 2);
+
+  // 对方没报布局序号（旧版被控端）：同样不发，别按坐标瞎猜
+  virtLayout(s, [mon(1920)]);
+  desktop(1920, 4480);
+  s.removeVirtualDisplay(1);
+  assert.equal(sent().length, 2);
+
+  // 摘到一块不剩：发空列表，对方回到自动模式
+  virtLayout(s, [mon(1920)]);
+  s.onEvent({ type: "displays", current: 0, shown: [0, 1], displays: [
+    { index: 0, name: "P", x: 0, y: 0, width: 1920, height: 1080, primary: true },
+    { index: 1, name: "V0", x: 1920, y: 0, width: 1920, height: 1080, virtual: true, layoutIndex: 0 },
+  ] });
+  s.removeVirtualDisplay(1);
+  assert.deepEqual(sent()[2], []);
+
+  // 一条布局报告都没有（对方自动补屏、从没报过布局）：说"还没报来布局"，别装作关掉了
+  virtLayout(s, []);
+  assert.equal(s.removeVirtualDisplay(1), "session.virtualDisplayNoLayout");
+  assert.equal(sent().length, 3);
+});
+
+test("加屏发不出去的四情形：没能力（0）、没收到布局报告、多人共用、正在应用——一律不发并给出理由（失败通知 n(9) 已删：置灰归加号按钮，理由归弹窗）", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  Object.assign(s, { sid: 7, state: "live" });
+  const sent = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "virtualLayout");
+
+  // 老驱动 / 手机 / macOS：能力 0，界面本来就不显示加号；就算被调用也不发
+  virtHello(s, 0);
+  virtLayout(s, []);
+  assert.equal(s.addVirtualDisplay(virtAdded), "session.virtualDisplayLimit");
+  assert.deepEqual(sent(), []);
+
+  // 新驱动但一条布局报告都没收到：不知道现在有几块，发不出去（收到过哪怕空列表才行）
+  virtHello(s, 4);
+  assert.equal(s.addVirtualDisplay(virtAdded), "session.virtualDisplayNoLayout");
+  assert.deepEqual(sent(), []);
+
+  // 收到布局报告了才能发
+  virtLayout(s, []);
+  assert.equal(s.addVirtualDisplay(virtAdded), null);
+  assert.equal(sent().length, 1);
+
+  // 刚发出去、3 秒内再点一次：给节流那句。标志位要先被对方的回话清掉，才轮得到节流
+  virtLayout(s, [virtMonitor()]);
+  assert.equal(s.addVirtualDisplay(virtAdded), "session.virtualDisplayThrottled");
+  assert.equal(sent().length, 1);
+
+  // 多人共用与正在应用：对方会静默拒绝（configure_layout 要求独占），控制端不发
+  for (const state of ["shared", "applying"] as const) {
+    virtLayout(s, [virtMonitor()], state);
+    s.virtualRequestAt = 0;
+    assert.equal(s.addVirtualDisplay(virtAdded), "session.virtualDisplayBusy", `${state} 时不该发`);
+    assert.equal(sent().length, 1, `${state} 时不该发`);
+  }
+});
+
+test("关成功一块也记进节流窗口（与加屏对称）：对方回话清掉忙标志之后，紧接着的加屏 3 秒内仍然不受理", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  Object.assign(s, { sid: 7, state: "live" });
+  const sent = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "virtualLayout");
+  virtHello(s, 4);
+  virtLayout(s, [virtMonitor()]);
+  s.onEvent({ type: "displays", current: 0, shown: [0, 1], displays: [
+    { index: 0, name: "P", x: 0, y: 0, width: 1920, height: 1080, primary: true },
+    { index: 1, name: "V0", x: 1920, y: 0, width: 1920, height: 1080, virtual: true, layoutIndex: 0 },
+  ] });
+  assert.equal(s.removeVirtualDisplay(1), null);
+  assert.equal(sent().length, 1);
+
+  // 对方回话了：忙标志清掉，但节流窗口还开着。旧实现只有 add 记时，这里会发出去
+  virtLayout(s, []);
+  assert.equal(s.addVirtualDisplay(virtAdded), "session.virtualDisplayThrottled");
+  assert.equal(sent().length, 1);
 });
 
 test("锁屏：连上后发现锁屏按设备设置自动试一次解锁，凭据随命令发来；失败不自动重试，解锁清掉后能再试", async () => {

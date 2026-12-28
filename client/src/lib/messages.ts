@@ -83,11 +83,8 @@ export function noticeText(n: SessionNotice, platform: Platform | null = null): 
   if (n.kind === "gamepadUnavailable") {
     return t("notice.gamepadUnavailable", { reason: gamepadHint(n.state, n.platform, n.detail) });
   }
-  if (n.kind === "virtualDisplayFailed") {
-    return t("notice.virtualDisplayFailed", {
-      what: t(n.action === "add" ? "notice.virtualDisplayAdd" : "notice.virtualDisplayRemove"),
-      detail: n.detail,
-    });
+  if (n.kind === "virtualLayoutFailed") {
+    return n.state === "deferred" ? t("virtual.layoutDeferred") : t("virtual.layoutFailed");
   }
   const { kind, ...params } = n;
   return t(`notice.${kind}` as const, params);

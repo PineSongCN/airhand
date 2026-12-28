@@ -47,6 +47,8 @@ import {
   type ExtensionPosition,
   type VirtualDisplaySettings,
   type VirtualDisplayStatus,
+  type VirtualLayoutStatus,
+  type VirtualMonitor,
   type GamepadSupport,
   type StreamView,
   type SystemAction,
@@ -60,7 +62,7 @@ import { AudioOutput } from "./audio";
 import { MicCapture, type MicError } from "./mic";
 import { CameraCapture, type CameraError } from "./camera";
 import { ConnectionAttempt } from "./connection-attempt";
-import { extensionResolution, oriented, type ExtensionChoice, type Orientation } from "./connection-form";
+import { extensionResolution, oriented, validVirtualLayout, type ExtensionChoice, type Orientation } from "./connection-form";
 import { watchLocalScreen } from "./local-screen";
 import { deviceModifierMap } from "./devices";
 import {
@@ -71,7 +73,7 @@ import {
   type ModifierMap,
 } from "./modifier-map";
 import { RemoteInput } from "./input";
-import { t } from "./i18n";
+import { type MsgKey, t } from "./i18n";
 import type { Cursor, CursorShape } from "./cursor";
 import type { ShortcutMode } from "./keyboard-lock";
 import { gamepads, MAX_PADS, type GamepadTarget } from "./gamepad";
@@ -162,8 +164,12 @@ const MAX_RETRIES = 30;
 const WAIT_CHECK_MS = 60_000;
 /** 没连上服务器（网页版还有控制端服务）时多久试一次；连上时马上会试（serverConnected） */
 const NO_SERVER_RETRY_MS = 5_000;
-/** 请对方加 / 关虚拟显示器后，等多久没收到新的显示器列表就认为超时 */
+/** 发出布局请求后，等多久没收到对方的 virtualLayout 报告就认为超时。必须大于被控端判定失败
+    用的 15 秒（host/virtual_display/manager.rs 的 APPEAR），否则会在对方正常处理途中误报 */
 const VIRTUAL_DISPLAY_WAIT_MS = 20_000;
+/** 对方报告里代表"这一轮布局没按请求生效"的整体状态：失败提示由状态派生（线上下发失败通知的 n(9) 已删） */
+const LAYOUT_FAILED: ReadonlySet<VirtualLayoutStatus["state"]> =
+  new Set(["failed", "deferred", "scaleFailed"]);
 /**
  * 服务器的明确回答：自动重试只会被当成在猜控制码。
  * kicked：重连凭证作废了（对方断开过所有控制端，或者换了控制码），连上过的会话不再自动重连（见 connect）。
@@ -229,17 +235,15 @@ export class RemoteSession implements GamepadTarget {
   shown: number[] = [0];
   /** 对方最多能同时发几路画面（hello 之前不知道，当作 1） */
   maxStreams = 1;
-  /** 对方最多能有几块虚拟显示器（0 = 不能加，旧版本没有这个字段） */
+  /** 对方最多能有几块虚拟显示器（0 = 不能加：旧版本没这个字段，或对方装的是不支持布局的老驱动） */
   maxVirtualDisplays = 0;
   /** 正在请对方加虚拟显示器（按钮上转圈、防止重复点） */
   addingVirtualDisplay = false;
   /** 正在请对方关虚拟显示器（标签上的关闭按钮暂时禁用） */
   removingVirtualDisplay = false;
-  /** 这次加/关之后期望看到的虚拟屏数量。不能只看"列表里有虚拟屏"：自动补屏本来就有一块 */
-  private virtualExpected = 0;
   private virtualRequestAt = 0;
-  private virtualTimer: number | undefined;
-  private virtualRemoveTimer: number | undefined;
+  /** 发出布局请求后等对方回话的定时器（超时见 VIRTUAL_DISPLAY_WAIT_MS） */
+  private layoutTimer: number | undefined;
   /** 同时看对方所有的显示器（用户开关，默认只看一个） */
   allDisplays = false;
   hostCodecs?: Codec[];
@@ -312,8 +316,13 @@ export class RemoteSession implements GamepadTarget {
       开着期间对方不管理虚拟显示器，"加显示器"命令不会被兑现 */
   privacySaver = false;
   virtualDisplay: VirtualDisplayStatus | null = null;
+  /** 对方报告的整轮虚拟显示器布局：monitors 是它收下的目标态，actual 是实际给出的每块屏 */
+  virtualLayout: VirtualLayoutStatus | null = null;
   /** 用户的选择和被控端的报告分开。每次连接只恢复一次，不用读回值覆盖偏好。 */
   private virtualDisplayChoice: VirtualDisplaySettings | null = null;
+  private virtualLayoutChoice: VirtualMonitor[] = [];
+  private restoreLayoutPending = false;
+  private layoutRequested = false;
   private restoreDisplayPending = false;
   private stopDisplayFollow?: () => void;
   /** 重连沿用被控端确认的宽高。是否跟随本机方向只在控制端保存。 */
@@ -349,7 +358,7 @@ export class RemoteSession implements GamepadTarget {
   /** 按设备记住的偏好：本机修饰键发成对方的哪个键（见 modifier-map.ts） */
   modifierMap: ModifierMap = {};
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
-  onDisplaySettingsChange: ((patch: Pick<SavedDevice, "viewStyle" | "virtualDisplay">) => void) | null = null;
+  onDisplaySettingsChange: ((patch: Pick<SavedDevice, "viewStyle" | "virtualDisplay" | "virtualLayout">) => void) | null = null;
   /** 系统快捷键只对本次连接生效（包括它的独立窗口），不影响其它电脑。 */
   shortcutMode: ShortcutMode = "fullscreen";
 
@@ -510,6 +519,7 @@ export class RemoteSession implements GamepadTarget {
         this.scaleMode = saved.viewStyle?.mode ?? "fit";
         this.zoom = saved.viewStyle?.mode === "native" ? saved.viewStyle.percent / 100 : 1;
         this.virtualDisplayChoice = saved.virtualDisplay ?? null;
+        if (saved.virtualLayout && validVirtualLayout(saved.virtualLayout)) this.virtualLayoutChoice = saved.virtualLayout;
       }
     }
     this.pairing = pairing ?? null;
@@ -686,6 +696,9 @@ export class RemoteSession implements GamepadTarget {
     this.privacyWarning = false;
     this.privacySaver = false;
     this.extensionState = null;
+    this.virtualLayout = null;
+    this.settleLayoutRequest();
+    this.restoreLayoutPending = !!this.virtualLayoutChoice.length;
     this.syncVirtualDisplay(null);
     this.restoreDisplayPending = !!this.virtualDisplayChoice;
     this.extensionRotatable = this.extensionShared = false;
@@ -971,30 +984,11 @@ export class RemoteSession implements GamepadTarget {
         if (this.application) return;
         // 对方补上了显示器（虚拟显示器）、插回了显示器：撤下"没有显示器"
         if (ev.displays.length > 0 && this.notice?.kind === "noDisplays") this.notice = null;
-        const virtualCount = ev.displays.filter((d) => d.virtual).length;
-        // 必须等到数量真的发生变化。MSI 那种机器上本来就有一块自动补屏，
-        // 改块数时还会先停掉驱动再启用：中途收到的列表里仍可能有虚拟屏，
-        // 只看"有没有"会把第一次点击提前当成成功，第二次点击就和它叠在一起。
-        if (this.addingVirtualDisplay && virtualCount >= this.virtualExpected) {
-          clearTimeout(this.virtualTimer);
-          this.addingVirtualDisplay = false;
-          // 晚到的成功也撤掉黄条（显示器其实加出来了，只是比 20 秒的提示慢）
-          if (this.notice?.kind === "virtualDisplayFailed" && this.notice.action === "add") {
-            this.notice = null;
-          }
-        }
-        if (this.removingVirtualDisplay && virtualCount <= this.virtualExpected) {
-          clearTimeout(this.virtualRemoveTimer);
-          this.removingVirtualDisplay = false;
-          if (this.notice?.kind === "virtualDisplayFailed" && this.notice.action === "remove") {
-            this.notice = null;
-          }
-        }
         this.setShown(ev.displays, ev.current, ev.shown);
-        // 运行中显示器全没了：能加的被控端（能力 > 0）没本机屏时会自己自动补一块，补不出来
-        // 会发 VirtualDisplayFailed。这里不再发加屏命令——它会给 extras +1，跟自动补屏
-        // 叠成两块；改块数中途的短暂空列表也会被反复累加到上限。能力为 0（补不了）才报
-        // "没有显示器"。放在 setShown 之后：按新的列表判断。
+        // 运行中显示器全没了：能加的被控端（能力 > 0）没本机屏时会自己自动补一块。
+        // 加减屏改成声明式布局之后，"这次加/关成没成"由对方的 virtualLayout 报告判定，
+        // 不再靠数列表里的虚拟屏猜（改块数中途驱动要停启，列表会短暂不对）。
+        // 能力为 0（补不了）才报"没有显示器"。放在 setShown 之后：按新的列表判断。
         if (ev.displays.length === 0 && this.maxVirtualDisplays === 0
           && this.notice?.kind !== "noDisplays") {
           this.notice = { kind: "noDisplays" };
@@ -1105,6 +1099,23 @@ export class RemoteSession implements GamepadTarget {
         if (this.viewOnly || this.application) return;
         this.syncVirtualDisplay(ev.status);
         break;
+      case "virtualLayout": {
+        if (this.mode !== "desktop") return;
+        const requested = this.layoutRequested;
+        // 对方回话了：结束这一次"等对方回话"，别让看门狗 20 秒后再弹一条已经过时的提示
+        this.settleLayoutRequest();
+        this.virtualLayout = ev.status;
+        if (requested) {
+          if (ev.status && LAYOUT_FAILED.has(ev.status.state)) {
+            this.notice = { kind: "virtualLayoutFailed", state: ev.status.state };
+          } else if (this.notice?.kind === "virtualLayoutFailed") {
+            // 晚到的成功：撤掉之前那条黄条
+            this.notice = null;
+          }
+        }
+        this.syncVirtualDisplay(ev.status ? this.virtualDisplay : null);
+        break;
+      }
       case "extension": {
         if (!this.extension) return;
         this.extensionState = ev.state;
@@ -1212,19 +1223,8 @@ export class RemoteSession implements GamepadTarget {
           // 关闭的是黄条，不是声音菜单里的实时状态。
           if (n.kind === "audioFailed") this.audioError = n.detail;
           if ((!this.notice || this.notice.kind === n.kind) && !this.dismissedTips.has(n.kind)) this.notice = n;
-        } else if (n.kind === "virtualDisplayFailed") {
-          // 对方明确说了没加成 / 没关成：放开按钮，把原因告诉用户（不要一直转圈）
-          clearTimeout(n.action === "add" ? this.virtualTimer : this.virtualRemoveTimer);
-          if (n.action === "add") this.addingVirtualDisplay = false;
-          else this.removingVirtualDisplay = false;
-          // 这次操作作废：下次加/关按现在的实际数量重新算目标，别拿旧目标误判晚到的列表
-          this.virtualExpected = this.virtualDisplayCount;
-          // 失败后清掉节流时间戳，用户点重试不必再等 3 秒（失败 notice 已是明确结果，无需防抖）
-          this.virtualRequestAt = 0;
-          this.notice = n;
         } else if (n.kind === "noDisplays" && this.maxVirtualDisplays > 0) {
-          // 对方能加：没本机屏时它自己会补一块，补不出来会发 VirtualDisplayFailed。
-          // 不先报"没有显示器"，也不发加屏命令（会给 extras +1，跟自动补屏叠成两块）
+          // 对方能加：没本机屏时它自己会补一块。不先报"没有显示器"
         } else {
           this.notice = n;
         }
@@ -2042,8 +2042,61 @@ export class RemoteSession implements GamepadTarget {
 
   private get virtualDisplayEditable() {
     const status = this.virtualDisplay;
-    return !!status && status.state !== "shared" && status.state !== "applying"
+    // 布局模式下（monitors 非空）单屏那条命令通道关掉：逐块设置走 configureVirtualLayout
+    return !!status && !this.layoutRequested && !this.virtualLayout?.monitors.length
+      && this.virtualLayout?.state !== "shared"
+      && status.state !== "shared" && status.state !== "applying"
       && !this.disposed && this.state === "live" && !this.viewOnly && !this.application;
+  }
+
+  /** 加减屏能不能发：拿到过对方的布局报告，而且不是多人共用 / 正在应用 */
+  private get layoutEditable() {
+    const status = this.virtualLayout;
+    return this.mode === "desktop" && !this.disposed && this.state === "live"
+      && !!status && status.state !== "shared" && status.state !== "applying";
+  }
+
+  /** 对方回话了 / 会话结束：结束这一次"等对方回话"，放开加减按钮并停掉看门狗 */
+  private settleLayoutRequest() {
+    clearTimeout(this.layoutTimer);
+    this.layoutTimer = undefined;
+    this.layoutRequested = false;
+    this.addingVirtualDisplay = false;
+    this.removingVirtualDisplay = false;
+  }
+
+  /**
+   * 看门狗：这么久没收到对方的 virtualLayout 报告就当这次布局没生效。
+   * `layoutRequested` 挂着会锁死 `virtualDisplayEditable`（单屏设置通道），所以超时必须复位它
+   */
+  private armLayoutWatchdog() {
+    clearTimeout(this.layoutTimer);
+    this.layoutTimer = setTimeout(() => {
+      this.layoutTimer = undefined;
+      if (!this.layoutRequested) return;
+      this.settleLayoutRequest();
+      // 超时也是明确结果：清掉节流时间戳，用户点重试不必再等 3 秒
+      this.virtualRequestAt = 0;
+      this.notice = { kind: "virtualLayoutFailed", state: null };
+      this.emit();
+    }, VIRTUAL_DISPLAY_WAIT_MS);
+  }
+
+  /**
+   * 整体替换本轮虚拟显示器布局，返回发出去了没有。声明式模型没有"加一块 / 关一块"的命令，
+   * 加减屏都是先算出目标态列表再走这里（见 addVirtualDisplay / removeVirtualDisplay）
+   */
+  configureVirtualLayout(monitors: VirtualMonitor[]): boolean {
+    if (this.sid === null || !this.layoutEditable || !validVirtualLayout(monitors)) return false;
+    this.restoreLayoutPending = false;
+    this.virtualLayoutChoice = monitors;
+    this.restoreDisplayPending = !monitors.length && !!this.virtualDisplayChoice;
+    this.layoutRequested = true;
+    this.syncVirtualDisplay();
+    this.command({ cmd: "virtualLayout", sid: this.sid, monitors });
+    this.onDisplaySettingsChange?.({ virtualLayout: monitors });
+    this.armLayoutWatchdog();
+    return true;
   }
 
   /** 只有用户点“应用”才记住。跟随本机时下次重新读屏幕，不直接重放上次的宽高。 */
@@ -2065,6 +2118,21 @@ export class RemoteSession implements GamepadTarget {
     this.virtualDisplay = status;
     const choice = this.virtualDisplayChoice;
     const sid = this.sid;
+    // 新被控端先报告布局能力。恢复时只比较请求，不因读回值、共享状态变化或 DPI 失败反复重建。
+    if (sid !== null && this.restoreLayoutPending && this.layoutEditable && this.virtualLayout) {
+      const current = this.virtualLayout.monitors;
+      const monitors = this.virtualLayoutChoice;
+      this.restoreLayoutPending = false;
+      if (monitors.length !== current.length || monitors.some(({ settings, position }, i) => {
+        const old = current[i];
+        return position !== old.position || settings.width !== old.settings.width
+          || settings.height !== old.settings.height || settings.scale !== old.settings.scale;
+      })) {
+        this.layoutRequested = true;
+        this.command({ cmd: "virtualLayout", sid, monitors });
+        this.armLayoutWatchdog();
+      }
+    }
     if (!choice || !status || sid === null || this.mode !== "desktop" || !this.virtualDisplayEditable) return;
     let last = status.settings;
     const apply = (settings: VirtualDisplaySettings) => {
@@ -2343,11 +2411,16 @@ export class RemoteSession implements GamepadTarget {
     return this.maxVirtualDisplays;
   }
 
-  /** 「隐私屏保」防窥开着期间加不了屏：被控端的屏保循环不管理虚拟显示器，加了也没人兑现。
-      旧版被控端不报 saver（未知），不禁用，维持原行为 */
+  /**
+   * 防窥期间加不了屏，界面据此置灰加号。两种情形：
+   * 「隐私屏保」开着——被控端的屏保循环不管理虚拟显示器，加了也没人兑现；
+   * 布局被推迟（`deferred`）——被控端正拿物理屏做隔离，不会为一次布局改动重启驱动。
+   * 旧版被控端不报 saver（未知），不禁用，维持原行为
+   */
   get privacySaverBlocksAdd(): boolean {
-    return this.privacySaver
-      && (this.privacyState === "starting" || this.privacyState === "on" || this.privacyState === "screenOnly");
+    return this.virtualLayout?.state === "deferred"
+      || (this.privacySaver
+        && (this.privacyState === "starting" || this.privacyState === "on" || this.privacyState === "screenOnly"));
   }
 
   /**
@@ -2355,78 +2428,76 @@ export class RemoteSession implements GamepadTarget {
    * 旧定时器会在 20 秒后弹出、覆盖新连接的提示；旧标志会让加屏/关屏按钮一直不响应
    */
   private resetVirtualDisplay() {
-    clearTimeout(this.virtualTimer);
-    clearTimeout(this.virtualRemoveTimer);
-    this.addingVirtualDisplay = false;
-    this.removingVirtualDisplay = false;
-    this.virtualExpected = 0;
+    this.settleLayoutRequest();
+    this.virtualLayout = null;
     this.virtualRequestAt = 0;
   }
 
   /**
-   * 请对方加一块虚拟显示器（只有用户点"+"才走这里：没有可采集的显示器时被控端
-   * 自己会补一块，控制端再发命令会给 extras +1，跟自动补屏叠成两块）。
-   * 已经到上限、或者正在加时不发。
+   * 请对方加一块虚拟显示器：用户在加号配置弹窗里选好了这一块的分辨率与缩放（逐屏独立，
+   * 见拍板 3），这里把目标布局抄一份、末尾追加一块、整体发回去（声明式模型没有"加一块"的命令）。
+   * 只有用户确认过才走这里——没有可采集的显示器时被控端自己会补一块，控制端再发一次
+   * 会跟自动补屏叠成两块。已经到上限、或者正在加 / 关时不发。
+   *
+   * 返回 `null` = 发出去了；否则是**为什么**没发出去的一句文案，给界面直接用。失败通知 n(9)
+   * 已经删了，没别的反馈通道：弹窗留着不关又不出声，用户会以为加上了
    */
-  addVirtualDisplay() {
-    if (this.state !== "live" || this.sid === null) return;
-    if (this.addingVirtualDisplay || this.removingVirtualDisplay) return;
-    const count = this.virtualDisplayCount;
-    const limit = this.virtualDisplayLimit;
-    if (count >= limit) return;
-    const now = Date.now();
-    if (now - this.virtualRequestAt < 3000) return;
-    this.virtualRequestAt = now;
-    // 目标按"实际数量 + 1"算：被控端改块数要停启驱动，中途列表仍可能带着旧的虚拟屏
-    this.virtualExpected = count + 1;
+  addVirtualDisplay(settings: VirtualDisplaySettings): MsgKey | null {
+    if (this.state !== "live" || this.sid === null) return "session.virtualDisplayBusy";
+    if (this.addingVirtualDisplay || this.removingVirtualDisplay) return "session.virtualDisplayBusy";
+    // 一条布局报告都没收到就不知道现在有几块，这与「正在处理上一次改动」是两回事，别混报
+    if (!this.virtualLayout) return "session.virtualDisplayNoLayout";
+    const monitors = this.virtualLayout.monitors;
+    if (monitors.length >= this.virtualDisplayLimit) return "session.virtualDisplayLimit";
+    if (Date.now() - this.virtualRequestAt < 3000) return "session.virtualDisplayThrottled";
+    // 位置不在弹窗里选：新的一块跟着最后一块排，同一条边上对方会依次往外接（见 host 的 ExtensionLayout::origin）
+    const last = monitors[monitors.length - 1];
+    if (!this.configureVirtualLayout([...monitors, { settings, position: last?.position ?? "right" }])) {
+      return "session.virtualDisplayBusy";
+    }
+    // 节流只在真发出去时才记时：发不出去不该把用户的下一次点击也挡掉
+    this.virtualRequestAt = Date.now();
     this.addingVirtualDisplay = true;
-    this.command({ cmd: "addVirtualDisplay", sid: this.sid });
     this.emit();
-    // 对方加了显示器会发 displays 事件；一直没回（旧版本 / 驱动没装上）就放开按钮并说明没加上
-    clearTimeout(this.virtualTimer);
-    this.virtualTimer = setTimeout(() => {
-      if (this.addingVirtualDisplay) {
-        this.notice = {
-          kind: "virtualDisplayFailed",
-          action: "add",
-          detail: "the remote computer didn't report a new display in time",
-        };
-        this.addingVirtualDisplay = false;
-        this.virtualExpected = this.virtualDisplayCount;
-        // 超时同样清掉节流，用户可立即重试
-        this.virtualRequestAt = 0;
-        this.emit();
-      }
-    }, VIRTUAL_DISPLAY_WAIT_MS);
+    return null;
   }
 
   /**
-   * 请对方关掉一块虚拟显示器。`displays` 事件里那块不见了就结束等待；
-   * 对方没回（旧版本）就超时放开按钮并说明没关掉。
+   * 请对方关掉一块虚拟显示器。`index` 是控制端看到的显示器序号，先映射成布局里的序号，
+   * 再把那一块从目标态列表里摘掉整体发回去。摘到一块不剩时对方会回到自动模式、自己补
+   * 一块回来（用户看着像关不掉），所以界面那边还有 canCloseVirtual 守卫拦着。
+   *
+   * 返回 `null` = 发出去了；否则是没发出去的一句文案，给界面 toast 用（同 addVirtualDisplay）
    */
-  removeVirtualDisplay(index: number) {
-    if (this.state !== "live" || this.sid === null) return;
-    if (this.removingVirtualDisplay || this.addingVirtualDisplay) return;
-    // 同样按数量判定完成：改块数时列表可能先原样不动，甚至一块都不剩
-    this.virtualExpected = Math.max(0, this.virtualDisplayCount - 1);
+  removeVirtualDisplay(index: number): MsgKey | null {
+    if (this.state !== "live" || this.sid === null) return "session.virtualDisplayBusy";
+    if (this.removingVirtualDisplay || this.addingVirtualDisplay) return "session.virtualDisplayBusy";
+    const monitors = this.virtualLayout?.monitors;
+    if (!monitors?.length) return "session.virtualDisplayNoLayout";
+    const target = this.virtualMonitorIndex(index);
+    if (target === null) return "session.virtualDisplayNotInLayout";
     this.removingVirtualDisplay = true;
-    this.command({ cmd: "removeVirtualDisplay", sid: this.sid, index });
+    if (!this.configureVirtualLayout(monitors.filter((_, i) => i !== target))) {
+      this.removingVirtualDisplay = false;
+      return "session.virtualDisplayBusy";
+    }
+    // 关一块也是一次布局请求，同样记进节流窗口，免得紧接着的加屏连发
+    this.virtualRequestAt = Date.now();
     this.emit();
-    clearTimeout(this.virtualRemoveTimer);
-    this.virtualRemoveTimer = setTimeout(() => {
-      if (this.removingVirtualDisplay) {
-        this.notice = {
-          kind: "virtualDisplayFailed",
-          action: "remove",
-          detail: "the remote computer didn't report the display change in time",
-        };
-        this.removingVirtualDisplay = false;
-        this.virtualExpected = this.virtualDisplayCount;
-        // 超时同样清掉节流，用户可立即重试
-        this.virtualRequestAt = 0;
-        this.emit();
-      }
-    }, VIRTUAL_DISPLAY_WAIT_MS);
+    return null;
+  }
+
+  /**
+   * 显示器序号 → 布局里的序号。直接用对方随显示器报上来的布局序号（`DisplayInfo.layoutIndex`）。
+   *
+   * 不能按桌面坐标排了再取序数：布局是依次贴到桌面最外侧摆的（host 的 `ExtensionLayout::origin`
+   * 每摆一块就把它的边界并回基准），所以坐标序只在 `right` / `below` 下恰好等于布局序，
+   * `left` / `above` 下正好相反，混合位置时两者都不成立——按坐标猜会摘掉对称的那一块
+   */
+  private virtualMonitorIndex(index: number): number | null {
+    const d = this.displays.find((x) => x.index === index);
+    const at = d?.virtual ? d.layoutIndex : undefined;
+    return at != null && at < (this.virtualLayout?.monitors.length ?? 0) ? at : null;
   }
 
   // ───────────────────────── 单窗口会话 ─────────────────────────
@@ -2755,6 +2826,7 @@ export class RemoteSession implements GamepadTarget {
     } else {
       this.clipboardSync = this.resumeClipboard;
       this.restoreDisplayPending = !!this.virtualDisplayChoice;
+      this.restoreLayoutPending = !!this.virtualLayoutChoice.length;
     }
     if (this.sid !== null) this.command({ cmd: "clipboardSync", sid: this.sid, enabled: this.clipboardSync });
     this.input.interactive = this.interactive && !on;

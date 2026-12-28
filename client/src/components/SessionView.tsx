@@ -74,6 +74,7 @@ import { canPickShortcutModes, ShortcutPicker, SystemShortcuts } from "./SystemS
 import { SessionToolbar, ToolbarControls } from "./SessionToolbar";
 import { QualityPanel, fmtKbps } from "./QualityPanel";
 import { VirtualDisplayPanel } from "./VirtualDisplayPanel";
+import { VirtualDisplayAddDialog } from "./VirtualDisplayAddDialog";
 import { ExtensionPositionPicker } from "./ExtensionPositionPicker";
 
 // 文件面板只有桌面版用得了（系统文件对话框是 Tauri 插件），网页控制台里没有入口
@@ -139,6 +140,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const [menu, setMenu] = useState<Menu>(null);
   // 锁屏横幅里的"解锁设置"对话框（凭据按设备存在控制端，见 DeviceUnlockDialog）
   const [unlockSettings, setUnlockSettings] = useState(false);
+  // 加号的配置弹窗：点加号先在这里配好「即将新加的这一块」，确认才发命令（见 VirtualDisplayAddDialog）
+  const [addDisplay, setAddDisplay] = useState(false);
   // 键盘面板分两页：快捷键（发送动作）和设置（接管模式、修饰键映射）
   const [keysTab, setKeysTab] = useState<"shortcuts" | "settings">("shortcuts");
   // 「快捷键」页那一列永远发往当前被控端：固定用主机平台那套预设（默认快捷键面板在主设置页里配置，见 PresetCombosPanel）
@@ -154,9 +157,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
     setKeysTab(next);
     document.getElementById(`keys-tab-${next}`)?.focus();
   };
+  // 布局生效时对方停发单屏那条状态（见 VirtualDisplayPanel 的头注释），两样都没有了才收起菜单
   useEffect(() => {
-    if (!s.virtualDisplay && menu === "virtualDisplay") setMenu(null);
-  }, [s.virtualDisplay, menu]);
+    if (!s.virtualDisplay && !s.virtualLayout && menu === "virtualDisplay") setMenu(null);
+  }, [s.virtualDisplay, s.virtualLayout, menu]);
   useEffect(() => {
     if (s.viewOnly) {
       setMenu(null);
@@ -244,6 +248,13 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const MouseIcon = MOUSE_ICONS[s.mouseMode];
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;
   const rttClass = rtt == null ? "" : rtt < 60 ? "good" : rtt < 150 ? "ok" : "bad";
+  // 加号点了会被对方静默拒绝的几种情况（失败通知 n(9) 已经删了，拒了是什么都收不到的）：
+  // 多人共用、防窥（屏保或布局被推迟）、到上限。没能力（0）的连按钮都不显示
+  const addBlocked = s.virtualLayout?.state === "shared" ? t("virtual.shared")
+    : s.virtualLayout?.state === "deferred" ? t("session.virtualDisplayDeferredBlocked")
+    : s.privacySaverBlocksAdd ? t("session.virtualDisplaySaverBlocked")
+    : s.virtualDisplayCount >= s.virtualDisplayLimit ? t("session.virtualDisplayLimit")
+    : null;
 
   return (
     <div className="session-view">
@@ -282,21 +293,18 @@ export function SessionView({ s }: { s: RemoteSession }) {
           {!fileMode && <>
             <DisplayTabs s={s} onToast={setToast} />
             {/* 新增虚拟显示器：显示器标签右边的加号按钮。对方能力为 0（补不了：手机 / macOS /
-                没装驱动的旧版本）就不显示，免得点了白等 20 秒或直接报错；到上限时给提示；
-                「隐私屏保」防窥期间对方兑现不了加屏，置灰按钮、点击说明原因 */}
+                没装驱动的旧版本，或装的是不支持布局的老驱动）就不显示，免得点了白等；
+                点下去先弹配置窗、确认才发命令（见 VirtualDisplayAddDialog）。
+                对方会静默拒绝的几种情况置灰按钮、点击说明原因（见上面的 addBlocked） */}
             {s.maxVirtualDisplays > 0 && (
             <button
-              className={`display-add ${s.addingVirtualDisplay ? "busy" : ""} ${s.privacySaverBlocksAdd ? "blocked" : ""}`}
+              className={`display-add ${s.addingVirtualDisplay ? "busy" : ""} ${addBlocked ? "blocked" : ""}`}
               type="button"
-              title={s.privacySaverBlocksAdd ? t("session.virtualDisplaySaverBlocked") : t("session.addVirtualDisplay")}
+              title={addBlocked ?? t("session.addVirtualDisplay")}
               aria-label={t("session.addVirtualDisplayShort")}
-              aria-disabled={s.privacySaverBlocksAdd || undefined}
+              aria-disabled={addBlocked ? true : undefined}
               disabled={s.addingVirtualDisplay}
-              onClick={() => {
-                if (s.privacySaverBlocksAdd) setToast(t("session.virtualDisplaySaverBlocked"));
-                else if (s.virtualDisplayCount >= s.virtualDisplayLimit) setToast(t("session.virtualDisplayLimit"));
-                else s.addVirtualDisplay();
-              }}
+              onClick={() => { if (addBlocked) setToast(addBlocked); else setAddDisplay(true); }}
             >
               <IconPlus size={16} />
             </button>
@@ -372,7 +380,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </>
           )}
-          {!fileMode && s.virtualDisplay && (
+          {/* 布局生效时对方停发单屏那条状态（见 VirtualDisplayPanel 的头注释），
+              所以两样有一个就得挂得住面板：只看 s.virtualDisplay 的话，加了屏面板就消失了 */}
+          {!fileMode && (s.virtualDisplay || s.virtualLayout) && (
             <div className="menu-anchor">
               <button className="tb-btn" title={t("virtual.title")} aria-label={t("virtual.title")} aria-expanded={menu === "virtualDisplay"}
                 disabled={!live} onClick={() => toggleMenu("virtualDisplay")}>
@@ -380,7 +390,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
               </button>
               {menu === "virtualDisplay" && (
                 <Dropdown onClose={closeMenu}>
-                  <VirtualDisplayPanel s={s} status={s.virtualDisplay} key={JSON.stringify(s.virtualDisplay.settings)} />
+                  {/* 目标态变了才重挂：重挂会把面板里的草稿恢复成对方报的样子 */}
+                  <VirtualDisplayPanel s={s} key={JSON.stringify(s.virtualLayout?.monitors.length
+                    ? s.virtualLayout.monitors : s.virtualDisplay?.settings)} />
                 </Dropdown>
               )}
             </div>
@@ -914,6 +926,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
           <DeviceUnlockDialog server={s.server} code={s.code} name={s.hostName || fmtCode(s.code)} os={s.hostOs}
             onClose={() => setUnlockSettings(false)} />
         )}
+        {addDisplay && (
+          <VirtualDisplayAddDialog s={s} onClose={() => setAddDisplay(false)} />
+        )}
         {live && s.gamePaused && <div className="lock-hint">{t("session.clickToLock")}</div>}
         {s.remoteFiles && (
           <div className="files-bar">
@@ -1220,8 +1235,8 @@ function Dropdown({ children, onClose, className = "" }: { children: ReactNode; 
  * 标签是虚线的，点标签切到那个窗口，按钮变成"放回主窗口"。
  */
 function DisplayTabs({ s, onToast }: { s: RemoteSession; onToast: (msg: string) => void }) {
-  // 被控端按"这个会话加了几块"记数、不按屏名记：本机没有物理屏、虚拟屏又只有这一块时，
-  // 它是被控端自动补的屏（不是本会话加的），关不掉，就不画关闭按钮（点了必报错）
+  // 本机没有物理屏、虚拟屏又只有这一块时不给关闭按钮：目标态摘到空列表，对方就回到自动模式、
+  // 立刻自己补一块回来（用户看着像关不掉），见 lib/session.ts 的 removeVirtualDisplay
   const virtualCount = s.displays.filter((d) => d.virtual).length;
   const canCloseVirtual = s.displays.some((d) => !d.virtual) || virtualCount > 1;
   return (
@@ -1264,7 +1279,12 @@ function DisplayTabs({ s, onToast }: { s: RemoteSession; onToast: (msg: string) 
                 title={t("session.removeVirtualDisplay")}
                 aria-label={t("session.removeVirtualDisplay")}
                 disabled={s.removingVirtualDisplay}
-                onClick={() => s.removeVirtualDisplay(d.index)}
+                // 发不出去时说一句理由（还没收到布局报告、序号对不上布局、对方正在忙）：
+                // 失败通知 n(9) 已经删了，不 toast 的话点了就是没反应
+                onClick={() => {
+                  const why = s.removeVirtualDisplay(d.index);
+                  if (why) onToast(t(why));
+                }}
               >
                 <IconClose size={14} />
               </button>

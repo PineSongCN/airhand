@@ -2010,6 +2010,21 @@ dialog::backdrop {
   gap: 10px;
   margin-top: 22px;
 }
+/* 加号配置弹窗：控件沿用虚拟屏面板那一套（.virtual-size、下拉、数字框），只是外壳换成对话框。
+   栅格与字号跟 .virtual-panel 对齐，但不带它的宽度与内边距（那两样归 .dialog） */
+.dialog.virtual-add form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  font-size: 13px;
+}
+.dialog.virtual-add .text-input {
+  min-width: 0;
+}
+/* 标题自带 8px 下边距，栅格又给 8px：归零，免得标题与控件之间的间距是别人的两倍 */
+.dialog.virtual-add .dialog-title {
+  margin-bottom: 0;
+}
 /* 解锁设置对话框（"我的设备"、会话锁屏横幅打开）：卡片式布局，头脚固定、内容区内部滚动 */
 .dialog.device-unlock {
   width: min(560px, calc(100% - 40px));

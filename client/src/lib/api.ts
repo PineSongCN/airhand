@@ -70,6 +70,11 @@ export interface DisplayInfo {
   primary: boolean;
   /** 这块是被控端加出来的虚拟显示器（旧版本没有这个字段） */
   virtual?: boolean;
+  /**
+   * 这块在对方布局列表（`VirtualLayoutStatus.monitors`）里的序号（旧版本 / 没有布局时没有这一项）。
+   * 加减屏要靠它把显示器对回布局里的那一条，不能按桌面坐标猜
+   */
+  layoutIndex?: number;
 }
 
 export interface AppWindow {
@@ -171,8 +176,8 @@ export type RemoteNotice =
   | { kind: "awdl"; active: boolean }
   /** 对方电脑（Windows）被标记成了 Windows To Go，系统不给用硬件编码器，画面只能软件编码 */
   | { kind: "windowsToGo" }
-  /** 加 / 关虚拟显示器没成功：action 是 add / remove，detail 是排查用的技术信息 */
-  | { kind: "virtualDisplayFailed"; action: "add" | "remove"; detail: string };
+  /** 虚拟显示器布局没按请求生效：state 是对方报的整体状态；对方一直没回话（看门狗超时）时为 null */
+  | { kind: "virtualLayoutFailed"; state: VirtualLayoutStatus["state"] | null };
 
 export interface AppInfo {
   version: string;
@@ -465,6 +470,8 @@ export interface SavedDevice {
   viewStyle?: { mode: "localFit" } | { mode: "native"; percent: number } | null;
   /** 用户在普通桌面应用的虚拟屏设置，不是 Windows 读回的实际值。 */
   virtualDisplay?: VirtualDisplaySettings | null;
+  /** 上次连上时对方那几块虚拟显示器的完整布局（逐块独立设置）：重连后比较、和上次不一样就重放 */
+  virtualLayout?: VirtualMonitor[];
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
   hostKey: string | null;
 }
@@ -540,6 +547,19 @@ export interface VirtualDisplayStatus extends ExtensionResolution {
   settings: VirtualDisplaySettings;
   state: "prepared" | "applying" | "ready" | "deferred" | "failed" | "scaleFailed" | "shared";
   scale: number;
+}
+
+/** 一块虚拟显示器的目标态：设置 + 在桌面布局里的位置 */
+export interface VirtualMonitor {
+  settings: VirtualDisplaySettings;
+  position: ExtensionPosition;
+}
+
+/** 被控端报告的布局整体状态：monitors 是刚收下的目标态，actual 是 Windows 实际给出的每块屏 */
+export interface VirtualLayoutStatus {
+  monitors: VirtualMonitor[];
+  state: VirtualDisplayStatus["state"];
+  actual: VirtualDisplayStatus[];
 }
 
 export type RoutePolicy = "auto" | "preferDirect" | "relayOnly";
@@ -720,7 +740,7 @@ export type SessionEvent =
       touch: boolean;
       /** 支持的系统操作 */
       actions: SystemAction[];
-      /** 对方最多能有几块虚拟显示器（0 = 不能加，旧版本没有这个字段） */
+      /** 对方最多能有几块虚拟显示器（0 = 不能加：旧版本没这个字段，或对方装的是不支持布局的老驱动） */
       maxVirtualDisplays?: number;
     }
   | { type: "displays"; displays: DisplayInfo[]; current: number; shown: number[] }
@@ -761,6 +781,8 @@ export type SessionEvent =
   /** 一次远程解锁的结果（自动的或界面请求的）：ok 为 false 时凭据不对或者被控端中途锁了回去 */
   | { type: "unlockResult"; ok: boolean; method: UnlockMethod }
   | { type: "virtualDisplay"; status: VirtualDisplayStatus | null }
+  /** 被控端整轮虚拟显示器布局：monitors 是目标态，actual 是实际给出的每块屏，state 是整体结果 */
+  | { type: "virtualLayout"; status: VirtualLayoutStatus | null }
   /** 被控端的防窥模式：会话开始时一次，之后有变化再来；对方不支持（Linux、手机、版本旧）时没有。detail：没能打开的原因；saver：这次方式是不是「隐私屏保」（旧版被控端没有 = 未知，屏保防窥期间加不了显示器） */
   | { type: "privacy"; state: PrivacyState; detail: string | null; saver?: boolean }
   | { type: "extension"; state: ExtensionState; landscape?: boolean; shared?: boolean; position?: ExtensionPosition }
@@ -867,15 +889,13 @@ export type Command =
   | { cmd: "orientExtension"; sid: number; landscape: boolean }
   | { cmd: "positionExtension"; sid: number; position: ExtensionPosition }
   | { cmd: "virtualDisplay"; sid: number; settings: VirtualDisplaySettings }
+  /** 整体替换本轮虚拟显示器布局：发目标态列表（空 = 回到自动模式），被控端据此增减屏 */
+  | { cmd: "virtualLayout"; sid: number; monitors: VirtualMonitor[] }
   /** 打开 / 关闭本机的麦克风（打开之后 Worker 把编好的声音包发给控制端服务，见 media.ts 的 micMessage） */
   | { cmd: "mic"; sid: number; enabled: boolean }
   | { cmd: "camera"; sid: number; generation: number }
   /** 打开 / 关闭被控端的防窥模式，实际保护范围由对方的 privacy 状态说明 */
   | { cmd: "privacy"; sid: number; on: boolean }
-  /** 请被控端加一块虚拟显示器（没接显示器 / 显示器关了时补屏，也可以手动多开一块） */
-  | { cmd: "addVirtualDisplay"; sid: number }
-  /** 请被控端关掉第 index 块虚拟显示器 */
-  | { cmd: "removeVirtualDisplay"; sid: number; index: number }
   | { cmd: "extend"; sid: number; on: boolean }
   /** 把这里复制的文本发给被控端（网页版：浏览器自己读剪贴板） */
   | { cmd: "clipboard"; sid: number; text: string }
