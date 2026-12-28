@@ -38,7 +38,9 @@ function Tile({ s }: { s: RemoteSession }) {
   return (
     <article className={`tile ${s.state}`}>
       <div className="tile-screen">
-        {s.application && (!s.appWindow || s.isPopped(0)) ? (
+        {s.hosted ? (
+          <div className="tile-overlay">{t("session.inWindow")}</div>
+        ) : s.application && (!s.appWindow || s.isPopped(0)) ? (
           <div className="tile-overlay">{t(s.appWindow ? "session.inWindow" : "apps.choose")}</div>
         ) : <CanvasHost s={s} interactive={false} />}
         {s.state !== "live" && (
@@ -63,8 +65,12 @@ function Tile({ s }: { s: RemoteSession }) {
         type="button"
         className="tile-open"
         aria-label={`${t("grid.open")} ${name} ${fmtCode(s.code)}${relay ? ` · ${s.server}` : ""}`}
-        title={relay ? `${t("grid.open")} · ${s.server}` : t("grid.open")}
-        onClick={() => store.setView(s.id)}
+        title={s.hosted ? t("apps.focus") : relay ? `${t("grid.open")} · ${s.server}` : t("grid.open")}
+        onClick={() => {
+          // 住在独立窗口里的会话：切到那个窗口（标签里只剩占位，见 App.tsx 的 ActiveSession）
+          if (s.hosted) s.focusHostWindow();
+          else store.setView(s.id);
+        }}
       />
       <button
         type="button"

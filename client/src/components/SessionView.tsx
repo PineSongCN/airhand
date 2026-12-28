@@ -102,6 +102,23 @@ export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: 
   return <div ref={ref} className={`canvas-host ${native ? "native" : ""} ${native && !s.annotating && s.zoom === 1 && scrollStyle !== "bar" ? "auto-scroll" : ""}`} />;
 }
 
+/** 会话住在独立窗口里时主窗口里的占位：界面和画面都在那边，这里只给一个切过去的入口（见 lib/session.ts 的 hosted） */
+export function HostedPlaceholder({ s }: { s: RemoteSession }) {
+  const t = useT();
+  return (
+    <div className="session-view">
+      <div className="stage-overlay">
+        <div className="overlay-card">
+          <h2 className="overlay-title">{t("session.hostedInWindow")}</h2>
+          <div className="overlay-actions">
+            <button type="button" className="primary-btn" onClick={() => s.focusHostWindow()}>{t("apps.focus")}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** 修饰键映射面板里的名字（本机的和对方的都用这一套：Ctrl / Alt / ⌘ / Shift） */
 const MODIFIER_LABEL: Record<ModifierKind, MsgKey> = {
   ctrl: "modifier.ctrl",
@@ -134,7 +151,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
   // 订阅语言切换（文案直接用导入的 t）
   useT();
   useSession(s);
-  const immersive = useStore((st) => st.immersive);
+  const consoleImmersive = useStore((st) => st.immersive);
+  // 住在独立窗口里时全屏的是那个窗口自己（见 lib/popout.ts 的 fullscreen）；主窗口的 immersive 只管主窗口
+  const immersive = s.hostWindow?.fullscreen ?? consoleImmersive;
   const multi = useStore((st) => st.sessions.length > 1);
   const title = useSessionTitle(s);
   const [menu, setMenu] = useState<Menu>(null);
@@ -155,7 +174,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
     if (!next) return;
     e.preventDefault();
     setKeysTab(next);
-    document.getElementById(`keys-tab-${next}`)?.focus();
+    // 界面可能 portal 在独立窗口里（见 components/PopoutView.tsx 的 HostView）：要用那一页的 document 找
+    e.currentTarget.ownerDocument.getElementById(`keys-tab-${next}`)?.focus();
   };
   // 布局生效时对方停发单屏那条状态（见 VirtualDisplayPanel 的头注释），两样都没有了才收起菜单
   useEffect(() => {
@@ -213,7 +233,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
 
   const fullscreen = async () => {
     setMenu(null);
-    await toggleFullscreen();
+    // 住在独立窗口里时全屏的是那个窗口（网页全屏、键盘锁定、窗口全屏都对着它），不是主窗口
+    const win = s.hostWindow;
+    if (win) await win.setFullscreen(!win.fullscreen);
+    else await toggleFullscreen();
     s.focus();
   };
 
@@ -245,6 +268,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
   useEffect(() => {
     if (s.appPopupBlocked) setToast(t("apps.blocked"));
   }, [s.appPopupBlocked]);
+  // 独立窗口没开成（被拦住、空白页没就绪）：会话留在标签里，说一声（见 lib/session.ts 的 hostOpenFailed）
+  useEffect(() => {
+    if (s.hostOpenFailed) setToast(t("session.popOutFailed"));
+  }, [s.hostOpenFailed]);
   const MouseIcon = MOUSE_ICONS[s.mouseMode];
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;
   const rttClass = rtt == null ? "" : rtt < 60 ? "good" : rtt < 150 ? "ok" : "bad";
@@ -347,6 +374,29 @@ export function SessionView({ s }: { s: RemoteSession }) {
 
         <div className="tb-right">
           {!fileMode && <SystemShortcuts s={s} screen={s.screen} fullscreen={immersive} />}
+          {/* 整台会话放进独立窗口（一台主机一个窗口，见 lib/session.ts 的 openHostWindow）。
+              已经住在窗口里时不显示：那个窗口里的界面就是这棵 SessionView。
+              正在开的时候置灰，免得连点开出两个窗口 */}
+          {live && s.mode === "desktop" && !s.application && !s.extension && !s.hosted && (
+            <button type="button" className="tb-btn icon" aria-label={t("session.hostWindow")}
+              title={t("session.hostWindow")}
+              disabled={!s.canHostWindow()}
+              onClick={() => { if (!s.openHostWindow()) setToast(t("session.popOutFailed")); }}>
+              <IconPopOut size={17} />
+            </button>
+          )}
+          {/* 已经在独立窗口里：放回标签（用系统按钮关掉窗口也是放回，见 lib/session.ts 的 closeHostWindow） */}
+          {s.hosted && (
+            <button type="button" className="tb-btn icon" aria-label={t("session.dockWindow")}
+              title={t("session.dockWindow")}
+              onClick={() => {
+                store.setView(s.id);
+                s.closeHostWindow();
+                window.focus();
+              }}>
+              <IconPopIn size={17} />
+            </button>
+          )}
           {live && s.viewOnlyLocked === false && !fileMode ? (
             <button type="button" className={`tb-btn ${s.viewOnly ? "" : "icon"}`}
               aria-pressed={s.viewOnly} aria-label={t("connect.viewOnly")} disabled={s.viewOnlyPending}

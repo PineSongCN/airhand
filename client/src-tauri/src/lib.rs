@@ -26,6 +26,7 @@ mod clipboard;
 mod clipfiles;
 mod config;
 mod console;
+mod console_prefs;
 mod devices;
 #[cfg(test)]
 mod e2e;
@@ -348,6 +349,7 @@ fn show_console_window(app: &AppHandle) {
         let handle = app.clone();
         let size = window_size::initial(&app);
         let toolbar = serde_json::json!(toolbar::initial(&app));
+        let console_json = serde_json::json!(console_prefs::initial(&app));
         let min = window_size::MIN.cast::<f64>();
         let builder =
             WebviewWindowBuilder::new(&app, CONSOLE, WebviewUrl::App("index.html".into()))
@@ -383,6 +385,7 @@ fn show_console_window(app: &AppHandle) {
                 "window.__AIRHAND_LANG__ = {:?}; window.__AIRHAND_THEME__ = {:?}; \
                  window.__AIRHAND_SOFTWARE_CURSOR__ = {software_cursor}; \
                  window.__AIRHAND_TOOLBAR__ = {toolbar}; \
+                 window.__AIRHAND_CONSOLE__ = {console_json}; \
                  window.__AIRHAND_PLAY_REMOTE_SOUND__ = {play_remote_sound};",
                 i18n::current().code(),
                 theme.code()
@@ -1482,6 +1485,7 @@ pub fn run() {
             wallpaper::wallpaper_load,
             wallpaper::wallpaper_save,
             toolbar::toolbar_save,
+            console_prefs::console_prefs_save,
             set_play_remote_sound,
             host_state,
             read_terminal,

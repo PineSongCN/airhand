@@ -239,6 +239,9 @@ export class RemoteInput {
     if (this.grab) this.watchGrab(this.grab);
   }
 
+  /** 元素和 document 级的监听现在挂在哪个 document 上。画面会被 adoptNode 搬到别的窗口里（见 session.ts 的 attach） */
+  get boundDocument(): Document | null { return this.doc; }
+
   get interactive() { return this._interactive; }
   set interactive(v: boolean) {
     this._interactive = v;

@@ -78,6 +78,9 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   let s: RemoteSession;
   try {
     s = new RemoteSession(target, code, settings, saved, opts.pairing, mode, extension);
+    // 设置里选了「新连接默认开独立窗口」：连上之后自动搬进那个窗口（见 session.ts 的 hello）。
+    // 要在 open() 之前置上——hello 就是在 open() 里面到的
+    s.autoHostWindow = store.get().hostWindowDefault;
     attempt.session = s;
     await s.open();
   } catch (e) {

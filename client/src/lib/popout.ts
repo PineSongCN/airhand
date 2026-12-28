@@ -39,25 +39,35 @@ if (typeof window !== "undefined") {
   });
 }
 
+/** label 里只能用小的字母、数字和 -，总长不能超过 64（见 src-tauri/src/popout.rs 的 label_of） */
+function labelSafe(s: string): string {
+  const cleaned = s.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
+  return cleaned || "x";
+}
+
 export class Popout {
   /** 窗口的名字（window.open 的 target）；桌面版也是 Tauri 窗口的 label */
   readonly label: string;
   readonly win: Window;
+  /** 会话窗口的会话 id；显示器和应用弹窗是 null。窗口里的界面按它区分（见 PopoutView.tsx） */
+  readonly hostId: string | null;
   /** 下面这些在准备好（onReady）之后才有 */
   doc!: Document;
   /** 铺满窗口：画面 + 工具栏。全屏时加上 immersive */
   root!: HTMLDivElement;
-  /** 画面的显示区域 */
+  /** 画面的显示区域。会话窗口里它就是铺满的那一层（界面 portal 进去，画面由界面自带的 canvas-host 摆） */
   host!: HTMLDivElement;
-  /** 包着画面的 canvas：键盘焦点、鼠标事件、锁定指针都在它上面 */
+  /** 包着画面的 canvas：键盘焦点、鼠标事件、锁定指针都在它上面。会话窗口里用不到，建了也不挂 */
   screen!: HTMLDivElement;
-  /** 工具栏、提示：React 用 portal 渲染到这里 */
+  /** 工具栏、提示：React 用 portal 渲染到这里。会话窗口里是整棵 SessionView */
   ui!: HTMLDivElement;
 
   ready = false;
   closed = false;
   fullscreen = false;
   hidden = false;
+  /** 焦点在不在这个窗口里（声音、麦克风、手柄跟它走，见 store.ts 的 syncVisibility） */
+  focused = false;
 
   /** 准备好了：可以往里面放 canvas 了 */
   onReady: (() => void) | null = null;
@@ -69,6 +79,8 @@ export class Popout {
   onVisibilityChange: (() => void) | null = null;
   /** 例如通过任务栏或 Alt+Tab 切回此窗口。 */
   onFocus: (() => void) | null = null;
+  /** 焦点离开了这个窗口（切到主窗口、切到别的窗口） */
+  onBlur: (() => void) | null = null;
   /** 全屏变了（界面刷新） */
   onChange: (() => void) | null = null;
 
@@ -80,9 +92,10 @@ export class Popout {
   /** 最近一次量到的显示区域（窗口最小化时量不到） */
   private lastViewport: { w: number; h: number } | null = null;
 
-  private constructor(label: string, win: Window, title: string) {
+  private constructor(label: string, win: Window, title: string, hostId: string | null) {
     this.label = label;
     this.win = win;
+    this.hostId = hostId;
     opened.add(this);
     this.closedTimer = setInterval(() => this.checkClosed(), CLOSED_CHECK_MS);
     this.waitReady(title);
@@ -90,11 +103,16 @@ export class Popout {
 
   /**
    * 打开一个弹出窗口（要在用户操作里调用：浏览器只在点击这类操作里让开新窗口）。打不开（被拦住了）时为 null。
-   * 返回时还没准备好，准备好了调用 onReady
+   * 返回时还没准备好，准备好了调用 onReady。
+   * `hostId`：会话的 id。给了就开成「一台主机一个窗口」的形态：里面放整棵会话界面，
+   * 而不是某一路显示器的画面（见文件头的说明）
    */
-  static open(title: string, app?: { width: number; height: number }): Popout | null {
+  static open(title: string, app?: { width: number; height: number }, hostId?: string): Popout | null {
     // WebView2 不一定保留 features.size；给桌面端的 label 带原始像素，不用主窗口的 DPI 猜。
-    const prefix = app ? `popout-app-${app.width}x${app.height}-` : "popout-";
+    // 会话窗口留在 `popout-` 里面、只多一层 `host-` 子前缀：Rust 侧靠它认形态，而全屏 / 聚焦 / 关闭
+    // 那几个命令都按 `popout-` 前缀找窗口（见 src-tauri/src/popout.rs 的 window）
+    const prefix = hostId !== undefined ? `popout-host-${labelSafe(hostId)}-`
+      : app ? `popout-app-${app.width}x${app.height}-` : "popout-";
     const label = `${prefix}${Date.now().toString(36)}-${(seq++).toString(36)}`;
     let features =
       api.kind === "desktop"
@@ -112,7 +130,7 @@ export class Popout {
     } catch (e) {
       console.warn("can't open a popout window", e);
     }
-    return win ? new Popout(label, win, title) : null;
+    return win ? new Popout(label, win, title, hostId ?? null) : null;
   }
 
   /** 等新窗口的空白页加载完（WebView 新建的窗口可能还要再导航一次到 about:blank#label，在那之前放进去的东西会被冲掉） */
@@ -162,18 +180,29 @@ export class Popout {
       return d;
     };
     this.root = div("popout");
-    const stage = div("stage popout-stage");
-    this.host = div("canvas-host");
     this.screen = div("remote-screen");
-    this.screen.tabIndex = 0;
-    this.ui = div("popout-ui");
-    this.host.appendChild(this.screen);
-    stage.appendChild(this.host);
-    this.root.append(stage, this.ui);
+    if (this.hostId !== null) {
+      // 会话窗口：整棵会话界面 portal 进 ui、铺满窗口，画面由界面自带的 canvas-host 摆
+      // （见 PopoutView.tsx）。显示器 / 应用弹窗那套 stage > host > screen 用不上；
+      // host 指着同一层，下面的 ResizeObserver 和 viewport 都量它
+      this.host = this.ui = div("popout-ui popout-host");
+      this.root.appendChild(this.host);
+    } else {
+      const stage = div("stage popout-stage");
+      this.host = div("canvas-host");
+      this.screen.tabIndex = 0;
+      this.ui = div("popout-ui");
+      this.host.appendChild(this.screen);
+      stage.appendChild(this.host);
+      this.root.append(stage, this.ui);
+    }
     doc.body.appendChild(this.root);
 
     const signal = this.abort.signal;
-    win.addEventListener("focus", () => this.onFocus?.(), { signal });
+    // 建好之前窗口可能就已经被拿到前面了（Rust 那边 build 之后马上 set_focus）：先按实际状态记一次
+    this.focused = doc.hasFocus();
+    win.addEventListener("focus", () => { this.focused = true; this.onFocus?.(); }, { signal });
+    win.addEventListener("blur", () => { this.focused = false; this.onBlur?.(); }, { signal });
     const unVisibility = watchVisibility(doc, (hidden) => {
       this.hidden = hidden;
       this.onVisibilityChange?.();

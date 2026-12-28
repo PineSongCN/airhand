@@ -1,10 +1,10 @@
 // 全局状态：标签（主页 / 多屏总览 / 会话）、设置页、我的设备、本机（被控端）、服务器状态等。
-// 桌面版的"我的设备"、软件光标和播放声音偏好保存在 config.toml 里，悬浮条偏好按登录用户保存；画面增强、本地光标、滚屏方式
-// 和对方无关，存在 WebView / 浏览器的 localStorage 里；其余只在控制台打开期间有效。
+// 桌面版的"我的设备"、软件光标和播放声音偏好保存在 config.toml 里，悬浮条和「新连接默认开独立窗口」按登录用户保存；
+// 画面增强、本地光标、滚屏方式和对方无关，存在 WebView / 浏览器的 localStorage 里；其余只在控制台打开期间有效。
 import { useCallback, useSyncExternalStore } from "react";
 import { api } from "./api";
 import { decoderSupport } from "./codec";
-import type { AppInfo, Codec, HostState, Problem, QualitySettings, Relay, RoutePolicy, SavedDevice, ServerConfig, ServerState, SessionLink, UpdateStatus } from "./api";
+import type { AppInfo, Codec, ConsolePrefs, HostState, Problem, QualitySettings, Relay, RoutePolicy, SavedDevice, ServerConfig, ServerState, SessionLink, UpdateStatus } from "./api";
 import type { ExtensionChoice, ResolutionDraft } from "./connection-form";
 import { loadCustomCombos, saveCustomCombos, type CustomCombo } from "./custom-combos";
 import { fmtCode, sameDevice } from "./devices";
@@ -120,6 +120,9 @@ interface State {
   /** 只在新建会话时读取，断线重连沿用会话内的选择。 */
   playRemoteSound: boolean;
   soundSaveFailed: boolean;
+  /** 只在新建会话时读取：连上之后自动搬进独立窗口（见 session.ts 的 autoHostWindow）。 */
+  hostWindowDefault: boolean;
+  hostWindowSaveFailed: boolean;
   /** 画面增强（所有会话通用，见 enhance.ts） */
   enhance: EnhanceLevel;
   /**
@@ -142,6 +145,7 @@ const ENHANCE_KEY = "airhand.enhance";
 const LOCAL_CURSOR_KEY = "airhand.localCursor";
 const SOFTWARE_CURSOR_KEY = "airhand.softwareCursor";
 const PLAY_REMOTE_SOUND_KEY = "airhand.playRemoteSound";
+const HOST_WINDOW_DEFAULT_KEY = "airhand.hostWindowDefault";
 const SCROLL_STYLE_KEY = "airhand.scrollStyle";
 const TOOLBAR_EDGE_KEY = "airhand.toolbarEdge";
 const TOOLBAR_PINNED_KEY = "airhand.toolbarPinned";
@@ -180,6 +184,7 @@ const injected = globalThis as {
   __AIRHAND_SOFTWARE_CURSOR__?: boolean | null;
   __AIRHAND_PLAY_REMOTE_SOUND__?: boolean;
   __AIRHAND_TOOLBAR__?: ToolbarPreferences;
+  __AIRHAND_CONSOLE__?: ConsolePrefs;
   __AIRHAND_METAL_CODECS__?: unknown;
 };
 function loadToggle(key: string, saved: boolean | undefined, fallback: boolean): boolean {
@@ -264,6 +269,9 @@ let state: State = {
   route: loadRoute(),
   playRemoteSound: loadToggle(PLAY_REMOTE_SOUND_KEY, injected.__AIRHAND_PLAY_REMOTE_SOUND__, true),
   soundSaveFailed: false,
+  hostWindowDefault: loadToggle(HOST_WINDOW_DEFAULT_KEY,
+    api.kind === "desktop" ? injected.__AIRHAND_CONSOLE__?.hostWindowDefault : undefined, false),
+  hostWindowSaveFailed: false,
   enhance: loadEnhance(),
   localCursor: loadLocalCursor(),
   softwareCursor: api.kind === "desktop"
@@ -282,11 +290,27 @@ function set(patch: Partial<State>) {
   for (const l of listeners) l();
 }
 
-/** 视频还要看窗口是否隐藏；声音、麦克风和手柄归属只跟随标签。 */
+/**
+ * 视频还要看窗口是否隐藏；声音、麦克风和手柄归属只跟随标签。
+ * 会话住在独立窗口里时（见 session.ts 的 hosted）两者都跟那个窗口，不跟标签：
+ * 窗口最小化就限码率，焦点不在窗口里就不出声、不收麦克风、不接手柄。
+ */
 function syncVisibility() {
   for (const s of state.sessions) {
-    if (isDesktop(s)) s.setVisible(state.view === "grid" || state.view === s.id, state.consoleHidden);
-    s.setForeground(state.view === s.id);
+    if (!isDesktop(s)) {
+      s.setForeground(state.view === s.id);
+      continue;
+    }
+    // 住在独立窗口里的会话跟那个窗口，不跟标签
+    const win = s.hostWindow;
+    if (win) {
+      const shown = !win.hidden;
+      s.setVisible(shown, state.consoleHidden && !shown);
+      s.setForeground(win.focused);
+    } else {
+      s.setVisible(state.view === "grid" || state.view === s.id, state.consoleHidden);
+      s.setForeground(state.view === s.id);
+    }
   }
 }
 
@@ -409,6 +433,8 @@ export const store = {
   setConsoleHidden: (consoleHidden: boolean) => {
     if (consoleHidden !== state.consoleHidden) set({ consoleHidden });
   },
+  /** 独立窗口的可见 / 聚焦变了：画面和声音要按窗口重判一遍（见 syncVisibility） */
+  refreshVisibility: () => set({}),
   setView: (view: View) => {
     if (view === "settings") return store.openSettings();
     const isSession = state.sessions.some((s) => s.id === view);
@@ -431,6 +457,15 @@ export const store = {
       ? await api.savePlayRemoteSound(playRemoteSound).then(() => false, () => true)
       : !saveLocal(PLAY_REMOTE_SOUND_KEY, playRemoteSound ? "1" : "0");
     if (state.playRemoteSound === playRemoteSound && state.soundSaveFailed !== soundSaveFailed) set({ soundSaveFailed });
+  },
+  /** 新连接默认开独立窗口：只影响之后新建的会话（见 actions.ts 的 openSession） */
+  setHostWindowDefault: async (hostWindowDefault: boolean) => {
+    if (hostWindowDefault === state.hostWindowDefault) return;
+    set({ hostWindowDefault, hostWindowSaveFailed: false });
+    const failed = api.saveConsolePrefs
+      ? await api.saveConsolePrefs({ hostWindowDefault }).then(() => false, () => true)
+      : !saveLocal(HOST_WINDOW_DEFAULT_KEY, hostWindowDefault ? "1" : "0");
+    if (state.hostWindowDefault === hostWindowDefault && state.hostWindowSaveFailed !== failed) set({ hostWindowSaveFailed: failed });
   },
   setToolbar: async (change: Partial<ToolbarPreferences>) => {
     const toolbar = { ...state.toolbar, ...change };

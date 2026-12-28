@@ -38,13 +38,41 @@ function fakeCanvas() {
   };
 }
 
+/**
+ * 假的 document：session.ts 按画面元素所在的 document 建 canvas（newCanvas、attach 的 adoptNode），
+ * 量它所在窗口的设备像素比例（layoutMain），RemoteInput 的 document 级监听也挂在这上面
+ */
+function fakeDocument() {
+  const doc: any = {
+    addEventListener() {}, removeEventListener() {}, hidden: false, fullscreenElement: null,
+    defaultView: { devicePixelRatio: 1, addEventListener() {} },
+    // 和真的一样：节点从此属于这一个 document
+    adoptNode(node: any) { node.ownerDocument = doc; return node; },
+  };
+  doc.createElement = () => Object.assign(new EventTarget(), fakeCanvas(), {
+    ownerDocument: doc, appendChild() {}, focus() {}, setAttribute() {},
+    classList: { add() {}, remove() {}, toggle() {} },
+  });
+  return doc;
+}
+
+/** 主窗口那一份：画面元素默认都在它里面，会话搬进独立窗口时才换成弹窗自己的 */
+const fakeDoc = fakeDocument();
+
 /** 假的弹出窗口（见 popout.ts）：显示区域固定，关掉时和真的一样调用 onClosed */
 function fakePopout(w: number, h: number) {
+  const doc = fakeDocument();
   const p: any = {
     root: { classList: { add() {} } },
-    screen: { style: {}, addEventListener() {}, focus() {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) },
-    viewport: { w, h }, dpr: 1, closed: false, hidden: false, onClosed: null, onResize: null, onChange: null,
+    doc,
+    label: "popout-host-x",
+    ready: true,
+    screen: { style: {}, addEventListener() {}, focus() {}, appendChild() {}, ownerDocument: doc, getBoundingClientRect: () => ({ left: 0, top: 0 }) },
+    viewport: { w, h }, dpr: 1, closed: false, hidden: false, focused: false,
+    onClosed: null, onResize: null, onChange: null, onVisibilityChange: null, onFocus: null, onBlur: null,
     hide(hidden: boolean) { this.hidden = hidden; this.onVisibilityChange?.(); },
+    /** 焦点进 / 出这个窗口（和真的一样：先记状态，再通知） */
+    setFocus(focused: boolean) { this.focused = focused; (focused ? this.onFocus : this.onBlur)?.(); },
     focus() {},
     close() {
       if (p.closed) return;
@@ -79,7 +107,9 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
     codecUsable: () => true, bestCodec: () => "h264", rivVideoMask,
     RECOVERS: { captureRecovered: "captureFailed", audioRecovered: "audioFailed" },
     store: { get: () => storeState, setWebDecoders: (web: any) =>
-      Object.assign(storeState, decoderSupport(web, storeState.nativeDecoders)) },
+      Object.assign(storeState, decoderSupport(web, storeState.nativeDecoders)),
+      // 独立窗口的可见 / 聚焦变了会叫它重判一遍（见 store.ts 的 syncVisibility）
+      refreshVisibility: () => calls.push(["refreshVisibility"]) },
     // 手柄：记下交给了哪个会话、震动、要重发
     MAX_PADS: 4,
     gamepads: {
@@ -141,7 +171,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
   session.input.cursor = new LocalCursor(session.screen);
   // 也可以走真正的构造函数和输入队列。
   const create = (mode: string, target = { server: "a:4433", link: sandbox.api }, saved: any = { mouse: "game" }, extension?: any) => {
-    sandbox.document = { createElement: () => Object.assign(new EventTarget(), fakeCanvas(), { appendChild() {}, focus() {} }) };
+    sandbox.document = fakeDoc;
     sandbox.ViewScroll = class { detach() {} };
     sandbox.AudioOutput = class { enable() {} disable() {} };
     sandbox.MicCapture = class {};
@@ -168,7 +198,7 @@ function metalHarness() {
   Object.assign(s, {
     sid: 1, state: "live", interactive: true, nativeGeneration: 0, nativeFailures: 0,
     settings: { codec: "h264" }, hostCodecs: ["av1", "h265", "h264"],
-    hostEl: { getBoundingClientRect: () => ({ width: 1920, height: 1080 }) },
+    hostEl: { ownerDocument: fakeDoc, getBoundingClientRect: () => ({ width: 1920, height: 1080 }) },
   });
   const classes = new Set<string>();
   s.canvases[0].classList = { add: (v: string) => classes.add(v), remove: (v: string) => classes.delete(v) };
@@ -478,7 +508,7 @@ test("本地适应窗口：解除窗口对串流的限制，缩放和指针定�
   const h = sessionHarness();
   const s = h.create("desktop");
   const area = { width: 1920, height: 946 };
-  const host = { getBoundingClientRect: () => area, classList: { toggle() {} }, scrollLeft: 0, scrollTop: 0 };
+  const host = { ownerDocument: fakeDoc, getBoundingClientRect: () => area, classList: { toggle() {} }, scrollLeft: 0, scrollTop: 0 };
   Object.assign(s, {
     sid: 7, hostEl: host, settings: { maxShort: 0 },
     displays: [{ index: 0, name: "A", width: 2560, height: 1440 }],
@@ -519,7 +549,7 @@ test("本地缩小：50% 和 75% 以收到的画面为准，保留画质上限�
   const s = h.create("desktop");
   Object.assign(s, {
     sid: 7, settings: { maxShort: 1440 },
-    hostEl: { getBoundingClientRect: () => ({ width: 1600, height: 900 }), classList: { toggle() {} } },
+    hostEl: { ownerDocument: fakeDoc, getBoundingClientRect: () => ({ width: 1600, height: 900 }), classList: { toggle() {} } },
     displays: [{ index: 0, name: "A", width: 3840, height: 2160 }],
     frames: [{ w: 2560, h: 1440 }],
   });
@@ -563,7 +593,7 @@ test("多屏：同时看所有显示器时每一路按它在拼好的画面里�
   // 对方按这个开始发两路：画面按位置摆好，鼠标在哪一块上就是哪一路
   s.onEvent({ type: "displays", displays, current: 1, shown: [1, 0] });
   assert.equal(s.canvases.length, 2);
-  s.hostEl = { getBoundingClientRect: () => ({ width: 2880, height: 1080 }) };
+  s.hostEl = { ownerDocument: fakeDoc, getBoundingClientRect: () => ({ width: 2880, height: 1080 }) };
   s.frames = [{ w: 960, h: 540 }, { w: 1920, h: 1080 }];
   s.applyCursor = () => {};
   s.layout();
@@ -597,7 +627,7 @@ test("弹出窗口：一个显示器放到单独的窗口里，主窗口拼剩�
   const added: any[] = [];
   Object.assign(s, {
     sid: 7, scaleMode: "fit", interactive: true, viewport: { w: 2880, h: 1080 }, emit() {},
-    hostEl: { getBoundingClientRect: () => ({ width: 2880, height: 1080 }), classList: { toggle() {} } },
+    hostEl: { ownerDocument: fakeDoc, getBoundingClientRect: () => ({ width: 2880, height: 1080 }), classList: { toggle() {} } },
     input: { mode: "auto", releaseAll() {}, reset() {}, setRemoteCursorHidden() {} },
     applyCursor() {}, cursorVisible: true,
   });
@@ -658,6 +688,281 @@ test("弹出窗口：一个显示器放到单独的窗口里，主窗口拼剩�
   assert.equal(s.popoutWindows.length, 0);
 });
 
+test("独立窗口：整台会话搬进另一个 document，画面和输入跟着过去，分辨率按那个窗口要", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const displays = [{ index: 0, name: "A", x: 0, y: 0, width: 1920, height: 1080, primary: true }];
+  const added: number[] = [];
+  // 另一个窗口的 document：搬过去时画面元素要 adoptNode 进来，canvas 在里面重新建（控制权已经交给 Worker）
+  const winDoc = fakeDocument();
+  // 主窗口里的宿主元素（detach 会把 hostEl 清掉，所以自己留一份）
+  const main = {
+    ownerDocument: fakeDoc, appendChild() {}, classList: { toggle() {} }, closest: () => null,
+    getBoundingClientRect: () => ({ width: 1920, height: 1080 }),
+  };
+  Object.assign(s, {
+    sid: 7, scaleMode: "fit", interactive: true, viewport: { w: 1920, h: 1080 }, emit() {},
+    hostName: "pc", code: "123456", canvases: [], hostEl: main,
+    // 用类里的 newCanvas（按画面元素所在的 document 建 canvas），所以不继承沙箱里那个记 home 的替身
+    screen: {
+      style: {}, ownerDocument: fakeDoc, appendChild() {}, addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+    },
+    input: { mode: "auto", releaseAll() {}, reset() {}, setRemoteCursorHidden() {}, dispose() {}, cursor: { detach() {} } },
+    scroller: { attach() {}, detach() {} },
+    applyCursor() {}, cursorVisible: true,
+  });
+  delete s.newCanvas;
+  s.view = { ...s.view, addCanvas: (i: number) => added.push(i) };
+  s.onEvent({ type: "hello", hostname: "pc", os: "Windows", version: "1", displays, current: 0, shown: [0],
+    maxStreams: 1, codecs: ["h264"], platform: "windows", touch: false, actions: [] });
+  s.state = "live";
+
+  // 主窗口里：canvas 建在主窗口的 document 里，输入挂在主窗口的 document 上
+  s.attach(main);
+  assert.equal(s.canvases[0].ownerDocument, fakeDoc);
+  assert.equal(added.length, 1);
+  assert.equal(s.input.boundDocument, fakeDoc);
+
+  // 搬进独立窗口：画面元素 adoptNode 过去，canvas 和输入都在那个窗口里重建，显示区域按它量
+  const host = {
+    ownerDocument: winDoc, appendChild() {}, closest: () => null, classList: { toggle() {} },
+    getBoundingClientRect: () => ({ width: 1600, height: 900 }),
+  };
+  s.detach();
+  s.attach(host);
+  assert.equal(s.screen.ownerDocument, winDoc);
+  assert.equal(s.canvases[0].ownerDocument, winDoc, "canvas 在新 document 里重建");
+  assert.equal(added.length, 2);
+  assert.equal(s.input.boundDocument, winDoc, "document 级的监听跟着画面搬过去了");
+  assert.deepEqual(plain(s.viewport), { w: 1600, h: 900 }, "按搬过去的那个窗口量显示区域");
+  assert.ok(h.calls.some((c) => c[0] === "view"), "搬过去之后马上告诉对方看哪一路、要多大");
+
+  // 搬回标签：又换一次 canvas 和输入
+  s.detach();
+  s.attach(main);
+  assert.equal(s.screen.ownerDocument, fakeDoc);
+  assert.equal(s.canvases[0].ownerDocument, fakeDoc);
+  assert.equal(added.length, 3);
+  assert.equal(s.input.boundDocument, fakeDoc);
+});
+
+test("独立窗口：好几路画面也能整台搬进去，在窗口里按对方显示器的位置拼块", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const displays = [
+    { index: 0, name: "A", x: 0, y: 0, width: 1920, height: 1080, primary: true },
+    { index: 1, name: "B", x: 1920, y: 0, width: 1920, height: 1080, primary: false },
+  ];
+  const winDoc = fakeDocument();
+  const main = {
+    ownerDocument: fakeDoc, appendChild() {}, classList: { toggle() {} }, closest: () => null,
+    getBoundingClientRect: () => ({ width: 3840, height: 1080 }),
+  };
+  Object.assign(s, {
+    sid: 7, scaleMode: "fit", interactive: true, viewport: { w: 3840, h: 1080 }, emit() {},
+    hostName: "pc", code: "123456", canvases: [], hostEl: main,
+    screen: {
+      style: {}, ownerDocument: fakeDoc, appendChild() {}, addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 3840, height: 1080 }),
+    },
+    input: { mode: "auto", releaseAll() {}, reset() {}, setRemoteCursorHidden() {}, dispose() {}, cursor: { detach() {} } },
+    scroller: { attach() {}, detach() {} },
+    applyCursor() {}, cursorVisible: true,
+  });
+  delete s.newCanvas;
+  const added: any[] = [];
+  s.view = { ...s.view, addCanvas: (i: number, c: any) => { added.push([i, c.home ?? null]); } };
+  s.onEvent({ type: "hello", hostname: "pc", os: "Windows", version: "1", displays, current: 0, shown: [0],
+    maxStreams: 4, codecs: ["h264"], platform: "windows", touch: false, actions: [] });
+  s.state = "live";
+  // 同时看两块：两路画面，按它们在对方桌面上的位置（左右并排）拼
+  s.setAllDisplays(true);
+  s.onEvent({ type: "displays", displays, current: 0, shown: [0, 1] });
+  s.frames = [{ w: 1920, h: 1080 }, { w: 1920, h: 1080 }];
+
+  // 多路不再是「不能放进独立窗口」的理由（阶段 1 的闸门已拆）
+  assert.equal(s.canHostWindow(), true);
+
+  // 主窗口里：并排的两块各占一半宽
+  s.attach(main);
+  assert.equal(s.screen.style.width, "3840px");
+  const wide = s.canvases.map((c: any) => c.getBoundingClientRect().width);
+  assert.deepEqual(wide, [1920, 1920]);
+
+  // 搬进 1600×900 的窗口：整体等比缩到放得下（3840×1080 → 1600×450），两块照旧左右并排
+  const host = {
+    ownerDocument: winDoc, appendChild() {}, closest: () => null, classList: { toggle() {} },
+    getBoundingClientRect: () => ({ width: 1600, height: 900 }),
+  };
+  s.detach();
+  s.attach(host);
+  assert.deepEqual(plain(s.viewport), { w: 1600, h: 900 }, "显示区域按窗口量");
+  assert.deepEqual(s.canvases.map((c: any) => c.ownerDocument), [winDoc, winDoc], "两路都在窗口的 document 里");
+  assert.deepEqual(added.slice(-2), [[0, null], [1, null]], "搬过去时两路都换了新 canvas");
+  assert.equal(s.screen.style.width, "1600px");
+  assert.equal(s.screen.style.height, "450px");
+  const boxes = s.canvases.map((c: any) => plain(c.getBoundingClientRect()));
+  assert.deepEqual(boxes, [
+    { left: 0, top: 0, width: 800, height: 450 },
+    { left: 800, top: 0, width: 800, height: 450 },
+  ], "按对方显示器的位置拼，整体缩放进窗口");
+});
+
+test("独立窗口：设置里开了「新连接默认开独立窗口」，连上就自动搬进去；开不成留在标签里提示", () => {
+  const h = sessionHarness();
+  const s = h.create("desktop");
+  Object.assign(s, { sid: 7 });
+  const displays = [{ index: 0, name: "A", x: 0, y: 0, width: 1920, height: 1080, primary: true }];
+  const hello = (who = s) => who.onEvent({ type: "hello", hostname: "pc", os: "Windows", version: "1", displays,
+    current: 0, shown: [0], maxStreams: 1, codecs: ["h264"], platform: "windows", touch: false, actions: [] });
+  let opened = 0;
+  let next: any = null;
+  h.sandbox.Popout = { open: () => { opened++; return next; } };
+
+  // 没置标志：连上不弹窗口
+  hello();
+  assert.equal(s.state, "live");
+  assert.equal(opened, 0);
+
+  // 被拦住（网页版常见）：会话留在标签里，提示一句
+  s.autoHostWindow = true;
+  hello();
+  assert.equal(opened, 1);
+  assert.equal(s.hosted, false);
+  assert.equal(s.hostOpenFailed, true);
+
+  // 再连一次开成了：提示清掉，等窗口准备好才搬过去
+  next = fakePopout(1600, 900);
+  s.autoHostWindow = true;
+  hello();
+  assert.equal(s.hostOpenFailed, false);
+  assert.equal(s.hosted, false, "还没准备好：界面仍在标签里");
+  // 重连时 hello 又来一次：已经在开了，不开第二个、也不算失败
+  hello();
+  assert.equal(opened, 2);
+
+  // 远程应用有自己的通路：置了标志也不动它，更不提示失败
+  const app = h.create("application");
+  Object.assign(app, { sid: 8 });
+  app.autoHostWindow = true;
+  hello(app as any);
+  assert.equal(opened, 2);
+  assert.equal(app.hostOpenFailed, false);
+  assert.equal(app.autoHostWindow, false, "标志用掉了就不再自动开");
+});
+
+test("独立窗口：开成、开不成、被用户关掉都回到标签，画面和声音跟着窗口重判", () => {
+  const h = sessionHarness();
+  const s = h.create("desktop");
+  Object.assign(s, { state: "live", sid: 7 });
+  s.hostName = "pc";
+  const titles: any[] = [];
+  let next: any = null;
+  h.sandbox.Popout = { open: (title: string, _app: unknown, hostId?: string) => { titles.push([title, hostId]); return next; } };
+  const refreshed = () => h.calls.filter((c) => c[0] === "refreshVisibility").length;
+
+  assert.equal(s.hosted, false);
+  assert.equal(s.canHostWindow(), true);
+  next = null;
+  assert.equal(s.openHostWindow(), false, "被拦住时开不成，会话留在标签里");
+  assert.equal(s.hosted, false);
+  assert.equal(s.hostOpeningWindow, false);
+
+  const win = fakePopout(1600, 900);
+  next = win;
+  assert.equal(s.openHostWindow(), true);
+  assert.deepEqual(titles.at(-1), ["pc", s.id], "窗口按会话开，label 里带着会话 id");
+  assert.equal(s.hosted, false, "还没准备好：界面仍在标签里");
+  assert.equal(s.hostOpeningWindow, true);
+  assert.equal(s.canHostWindow(), false, "正在开这一个，不能再开一个");
+
+  // 窗口准备好了：搬过去，并且马上按它现在的状态判一次
+  win.onReady?.();
+  assert.equal(s.hosted, true);
+  assert.equal(s.hostWindow, win);
+  assert.equal(refreshed(), 1);
+
+  // 窗口的最小化、焦点变了：叫 store 按窗口重判（画面、声音、麦克风、手柄都跟着窗口）
+  win.hide(true);
+  win.setFocus(false);
+  win.hide(false);
+  win.setFocus(true);
+  assert.equal(refreshed(), 5);
+
+  // 全屏变了：界面要重画（窗口里的按钮显示的是窗口自己的全屏状态），光标也跟着看它
+  win.fullscreen = true;
+  win.onChange?.();
+
+  // 用户用系统按钮关掉窗口：放回标签，也要重判一次（不然声音还留在那个窗口上）
+  win.close();
+  assert.equal(s.hosted, false);
+  assert.equal(refreshed(), 6);
+
+  // 空白页没就绪就自己关掉了：当作没开成，提示一句
+  const late = fakePopout(800, 600);
+  next = late;
+  assert.equal(s.openHostWindow(), true);
+  late.close();
+  assert.equal(s.hostOpenFailed, true);
+  assert.equal(s.hosted, false);
+  // 下一次开窗口时把提示清掉；放回标签也要能关
+  next = fakePopout(800, 600);
+  assert.equal(s.openHostWindow(), true);
+  assert.equal(s.hostOpenFailed, false);
+  s.closeHostWindow();
+  assert.equal(s.hosted, false);
+  s.dispose();
+});
+
+test("独立窗口：画面和声音跟窗口走，不跟标签（最小化限码率、不聚焦不出声）", () => {
+  const h = sessionHarness();
+  const { store } = storeHarness();
+  const s = h.create("desktop");
+  store.add(s);
+  assert.equal(store.get().view, s.id);
+  assert.equal(s.mainVideo, "active", "标签里看得见");
+  assert.equal(s.foreground, true);
+
+  // 搬进独立窗口：标签不再是判据
+  const win: any = { hidden: false, focused: true };
+  Object.assign(s, { hostPopout: win });
+  store.refreshVisibility();
+  assert.equal(s.mainVideo, "active");
+  assert.equal(s.foreground, true);
+
+  // 窗口最小化：限码率，不是停流
+  win.hidden = true;
+  store.refreshVisibility();
+  assert.equal(s.mainVideo, "background", "窗口最小化就限码率");
+
+  // 主窗口隐藏、会话窗口还开着：照常看（consoleHidden 不再一律判 paused）
+  win.hidden = false;
+  store.setConsoleHidden(true);
+  assert.equal(s.mainVideo, "active", "正在窗口里看，主窗口隐藏不算");
+  // 两边都隐藏了才停流
+  win.hidden = true;
+  store.refreshVisibility();
+  assert.equal(s.mainVideo, "paused");
+
+  // 焦点不在窗口里：不出声、不收麦克风、不接手柄
+  store.setConsoleHidden(false);
+  win.hidden = false;
+  win.focused = false;
+  store.refreshVisibility();
+  assert.equal(s.mainVideo, "active");
+  assert.equal(s.foreground, false);
+  win.focused = true;
+  store.refreshVisibility();
+  assert.equal(s.foreground, true);
+
+  // 窗口关了：回到按标签判
+  Object.assign(s, { hostPopout: null });
+  store.refreshVisibility();
+  assert.equal(s.foreground, true, "标签还是当前标签");
+  s.dispose();
+});
+
 test("应用会话：不选屏，弹窗被拦截时在标签内接收，关闭目标和重连不会恢复旧窗口", async () => {
   const attempts: any[] = [];
   const h = sessionHarness(async (_code, _resume, opts) => {
@@ -670,7 +975,7 @@ test("应用会话：不选屏，弹窗被拦截时在标签内接收，关闭�
     mode: "application", audioEnabled: false, clipboardSync: false, foreground: true,
     scaleMode: "fit", input: { mode: "desktop", reset() {}, releaseAll() {} },
     applyCursor() {}, popOut: () => false, viewport: { w: 800, h: 600 },
-    hostEl: { getBoundingClientRect: () => ({ width: 800, height: 600 }) },
+    hostEl: { ownerDocument: fakeDoc, getBoundingClientRect: () => ({ width: 800, height: 600 }) },
   });
   s.view.addCanvas = (_i: number, c: any, seq: number) => canvases.push([c.home, seq]);
   await s.start();
@@ -805,7 +1110,7 @@ test("画面增强：只给正在操作的会话，关着时放大不发显示�
   const s = h.session;
   const layouts: any[] = [];
   const style: any = {};
-  const area = (width: number, height: number) => ({ getBoundingClientRect: () => ({ width, height }) });
+  const area = (width: number, height: number) => ({ ownerDocument: fakeDoc, getBoundingClientRect: () => ({ width, height }) });
   Object.assign(s, {
     view: { setLayout: (_stream: number, a: any, l: string) => layouts.push([a, l]) },
     hostEl: area(1920, 1080),
@@ -855,7 +1160,7 @@ test("1440p 本地缩小：按显示像素重采样，固定倍率不重复取�
   Object.assign(s, {
     sid: 7, interactive: true, scaleMode: "localFit", frames: [{ w: 2560, h: 1440 }],
     displays: [{ index: 0, name: "A", width: 2560, height: 1440 }],
-    hostEl: { getBoundingClientRect: () => ({ width: 2560, height: 1420 }), classList: { toggle() {} } },
+    hostEl: { ownerDocument: fakeDoc, getBoundingClientRect: () => ({ width: 2560, height: 1420 }), classList: { toggle() {} } },
     view: { setLayout: (_i: number, a: any, level: string) => layouts.push([a, level]) },
   });
   s.layout();
@@ -889,7 +1194,7 @@ test("720p 本地放大保留可见区域中心，不要求被控端改传 4K", 
   const s = h.session;
   const style: any = {};
   const host: any = {
-    scrollLeft: 0, scrollTop: 0, classList: { toggle() {} },
+    ownerDocument: fakeDoc, scrollLeft: 0, scrollTop: 0, classList: { toggle() {} },
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 1200, height: 800 }),
   };
   const size = (v: string | undefined) => parseFloat(v ?? "0") || 0;
@@ -939,7 +1244,7 @@ test("多屏本地缩放：按缩放后的位置摆放和定位指针，不按�
     codecs: ["h264"], platform: "windows", touch: false, actions: [] });
   s.setAllDisplays(true);
   s.onEvent({ type: "displays", displays, current: 0, shown: [0, 1] });
-  s.hostEl = { getBoundingClientRect: () => ({ width: 2880, height: 1080 }), classList: { toggle() {} } };
+  s.hostEl = { ownerDocument: fakeDoc, getBoundingClientRect: () => ({ width: 2880, height: 1080 }), classList: { toggle() {} } };
   s.frames = [{ w: 1920, h: 1080 }, { w: 1280, h: 1024 }];
   s.applyCursor = () => {};
 
@@ -1127,6 +1432,40 @@ test("声音偏好保存失败时提示用户，本次仍能静音，下次保�
   assert.equal(desktop.get().soundSaveFailed, true);
   await desktop.setPlayRemoteSound(true);
   assert.equal(desktop.get().soundSaveFailed, false);
+});
+
+test("新连接默认开独立窗口默认关闭：桌面版按登录用户存，网页版按浏览器存", async () => {
+  const prefs = new Map<string, string>();
+  const web = loadStore(prefs);
+  assert.equal(web.get().hostWindowDefault, false);
+  await web.setHostWindowDefault(true);
+  assert.equal(loadStore(prefs).get().hostWindowDefault, true);
+
+  const saved: boolean[] = [];
+  const desktop = loadStore(prefs, {
+    __AIRHAND_CONSOLE__: { hostWindowDefault: true },
+    api: { kind: "desktop", async saveConsolePrefs({ hostWindowDefault }: { hostWindowDefault: boolean }) { saved.push(hostWindowDefault); } },
+  });
+  assert.equal(desktop.get().hostWindowDefault, true, "以注入的为准");
+  await desktop.setHostWindowDefault(false);
+  await desktop.setHostWindowDefault(false);
+  await desktop.setHostWindowDefault(true);
+  assert.deepEqual(saved, [false, true], "没变的不重发");
+  // 桌面版不写浏览器存储，下次启动仍看注入的那份
+  assert.equal(prefs.get("airhand.hostWindowDefault"), "1", "网页版那一份留着，但桌面版不读它");
+  assert.equal(loadStore(prefs, { __AIRHAND_CONSOLE__: { hostWindowDefault: false }, api: { kind: "desktop" } }).get().hostWindowDefault, false);
+
+  const noStorage = loadStore(new Map(), { localStorage: undefined });
+  await noStorage.setHostWindowDefault(true);
+  assert.equal(noStorage.get().hostWindowSaveFailed, true);
+  assert.equal(noStorage.get().hostWindowDefault, true, "存不下也本次有效");
+  const readOnly = loadStore(new Map(), {
+    api: { kind: "desktop", async saveConsolePrefs({ hostWindowDefault }: { hostWindowDefault: boolean }) { if (hostWindowDefault) throw new Error("read-only"); } },
+  });
+  await readOnly.setHostWindowDefault(true);
+  assert.equal(readOnly.get().hostWindowSaveFailed, true);
+  await readOnly.setHostWindowDefault(false);
+  assert.equal(readOnly.get().hostWindowSaveFailed, false, "存成功了就把提示清掉");
 });
 
 test("关闭默认播放：握手和切到前台均不订阅，临时打开只在本会话重连时保留", async () => {

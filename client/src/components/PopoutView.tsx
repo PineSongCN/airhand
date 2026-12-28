@@ -1,6 +1,7 @@
 // 弹出窗口里的界面（对方的一个显示器放在单独的窗口里，见 lib/popout.ts）：主窗口的 React 用 portal 渲染进那个窗口，
 // 事件、状态都和主窗口共用。桌面版应用只显示应用本身，管理操作留在主窗口。
 // 画质、声音、键盘这些还在主窗口的工具栏里。
+// 另一种窗口（`popout-host-`）里装的是整台会话：完整 SessionView portal 进去，见下面的 HostView。
 import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../lib/api";
@@ -10,6 +11,7 @@ import type { Popout } from "../lib/popout";
 import type { RemoteSession } from "../lib/session";
 import { isDesktop, useSession, useSessionTitle, useStore } from "../lib/store";
 import { IconPopIn, IconWarn } from "./Icons";
+import { SessionView } from "./SessionView";
 import { SessionToolbar, ToolbarControls } from "./SessionToolbar";
 import { SystemShortcuts } from "./SystemShortcuts";
 import { ApplicationStatus } from "./ApplicationPanel";
@@ -30,8 +32,10 @@ export function Popouts() {
 
 function SessionPopouts({ s }: { s: RemoteSession }) {
   useSession(s);
+  const host = s.hostWindow;
   return (
     <>
+      {host && createPortal(<HostView s={s} p={host} />, host.ui, host.label)}
       {s.popoutWindows.map(({ display, popout, gamePaused }) =>
         createPortal(
           <PopoutView s={s} p={popout} display={display} gamePaused={gamePaused} />,
@@ -99,4 +103,18 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
       {live && !s.annotating && gamePaused && <div className="lock-hint">{t("session.clickToLock")}</div>}
     </>
   );
+}
+
+/**
+ * 整台会话住在独立窗口里：完整会话界面（工具栏、显示器标签、文件面板、快捷键……）portal 进那个窗口。
+ * 画面元素还是 session.ts 那一个 `screen`，由界面自带的 CanvasHost 摆位，attach 时 adoptNode 过去
+ * （见 lib/popout.ts 的文件头和 session.ts 的 attach）
+ */
+function HostView({ s, p }: { s: RemoteSession; p: Popout }) {
+  // 订阅语言切换（文案直接用导入的 t）
+  useT();
+  const title = `${useSessionTitle(s)}${api.kind === "desktop" ? " — Airhand" : ""}`;
+  // 窗口标题（桌面版由 Rust 同步到系统标题栏）
+  useEffect(() => p.setTitle(title), [p, title]);
+  return <SessionView key={s.id} s={s} />;
 }

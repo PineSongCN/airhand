@@ -392,6 +392,13 @@ export class RemoteSession implements GamepadTarget {
   /** 放到单独窗口里的显示器（按名字：对方插拔显示器时序号可能变）。正在打开、还没准备好的在 opening 里 */
   private readonly popouts = new Map<string, Detached>();
   private readonly opening = new Map<string, Popout>();
+  /** 整台会话所在的独立窗口（一台主机一个窗口，见 openHostWindow）。还没准备好的在 hostOpening 里 */
+  private hostPopout: Popout | null = null;
+  private hostOpening: Popout | null = null;
+  /** 窗口没开成（被拦住、空白页没就绪）：提示一句，会话留在标签里（照 appPopupBlocked 的范式） */
+  hostOpenFailed = false;
+  /** 设置里选了「新连接默认开独立窗口」：连上（hello）之后自动搬进那个窗口，只自动开一次（见 actions.ts） */
+  autoHostWindow = false;
   /** 每一路画面的大小（像素） */
   private frames: { w: number; h: number }[] = [{ w: 16, h: 9 }];
   /**
@@ -461,7 +468,7 @@ export class RemoteSession implements GamepadTarget {
   /** 新会话握手时还没加入标签列表，默认它会被选中。 */
   private mainVideo: VideoMode = store.get().consoleHidden ? "paused" : "active";
   private videoMode = this.mainVideo;
-  private readonly input: RemoteInput;
+  private input: RemoteInput;
   /** 原始大小显示时画面跟着指针移动（只在主窗口：弹出窗口总是按窗口大小显示） */
   private readonly scroller = new ViewScroll(
     () => (this.nativeScale && this.zoom === 1 && !this.annotating && !this.input.relative && !this.input.gamePaused ? store.get().scrollStyle : "bar"),
@@ -942,6 +949,11 @@ export class RemoteSession implements GamepadTarget {
     for (const name of [...this.popouts.keys()]) this.dropPopout(name);
     for (const p of this.opening.values()) p.close();
     this.opening.clear();
+    // 独立窗口跟着关（上面 disposed 已经置上，onClosed 里不会再动状态）
+    this.hostPopout?.close();
+    this.hostOpening?.close();
+    this.hostPopout = null;
+    this.hostOpening = null;
     this.emit();
   }
 
@@ -979,6 +991,16 @@ export class RemoteSession implements GamepadTarget {
         this.layout();
         this.updateView();
         this.syncVirtualDisplay();
+        // 新建会话时按设置置上了（见 actions.ts 的 openSession）：连上就自动搬进独立窗口，只自动开这一次，
+        // 之后断线重连不再弹。远程应用、虚拟扩展屏各有自己的通路（canHostWindow 不收它们），不搬也不提示失败
+        if (this.autoHostWindow) {
+          this.autoHostWindow = false;
+          // 已经在开、或者已经住在窗口里（重连时 hello 又来一次）：不用再开，也不算失败
+          if (!this.extension && !this.application && !this.hostPopout && !this.hostOpening && !this.openHostWindow()) {
+            this.hostOpenFailed = true;
+            this.emit();
+          }
+        }
         break;
       case "displays": {
         if (this.application) return;
@@ -1372,7 +1394,8 @@ export class RemoteSession implements GamepadTarget {
       const software = desktop && input.mode !== "game" && (softwareCursor === "fullscreen" ? fullscreen : softwareCursor);
       input.cursor.set(this.cursorFor(input, scaleOf), software);
     };
-    apply(this.input, immersive, () => this.streamScale(this.mainStreams[0] ?? 0));
+    // 画面在独立窗口里时，这一路的全屏看的是那个窗口（主窗口的 immersive 只管主窗口，见 components/SessionView.tsx）
+    apply(this.input, this.hostPopout?.fullscreen ?? immersive, () => this.streamScale(this.mainStreams[0] ?? 0));
     for (const d of this.popouts.values()) {
       const i = this.canvasHome.indexOf(d.popout);
       apply(d.input, d.popout.fullscreen, () => this.streamScale(Math.max(0, i)));
@@ -1430,13 +1453,46 @@ export class RemoteSession implements GamepadTarget {
   attach(host: HTMLElement) {
     this.detach();
     this.hostEl = host;
+    const doc = host.ownerDocument;
+    // 画面元素是在原来那个 document 里建的（见下面的 this.screen）；会话搬进 / 搬出独立窗口时要先
+    // adoptNode，否则 appendChild 一个属于别的 document 的节点会抛 WrongDocumentError
+    const moved = doc !== this.screen.ownerDocument;
+    if (moved) doc.adoptNode(this.screen);
     host.appendChild(this.screen);
+    this.rebindInput(doc);
     const root = host.closest<HTMLElement>(".session-view");
     if (root && store.get().softwareCursor) this.input.cursor.attach(root);
     this.scroller.attach(host);
-    this.resizeObs = new ResizeObserver(() => this.layout());
-    this.resizeObs.observe(host);
+    // 观察器要用目标窗口自己的：原来那个观察不到别的 document（popout.ts 里同样的坑）
+    const Observer = (doc.defaultView as unknown as typeof globalThis | null)?.ResizeObserver;
+    if (Observer) {
+      this.resizeObs = new Observer(() => this.layout());
+      this.resizeObs.observe(host);
+    }
+    // canvas 的控制权早就交给 Worker 了（console.ts 的 transferControlToOffscreen）：连着占位的元素
+    // 一起搬到另一个窗口里不一定还画得出来。照显示器弹窗的做法（popoutsChanged）在新 document 里重新建
+    // canvas、让 Worker 换一个新解码器，再马上告诉对方看哪一路、每一路多大（会有一次黑帧 / 卡顿）
+    if (moved) this.placeCanvases(this.wanted(), true);
     this.layout();
+    if (moved) {
+      this.updateView(true);
+      this.syncVideo();
+    }
+  }
+
+  /**
+   * 画面搬到了别的 document（会话搬进 / 搬出独立窗口）：鼠标键盘要重新绑过去。
+   * RemoteInput 构造时就把 document 级的监听（失焦、隐藏、全屏、指针锁）挂死在了那一个 document 上
+   * （见 input.ts 的 bind）；画面换了地方而监听还留在原处，主窗口一失焦就会把对方按着的键放开
+   */
+  private rebindInput(doc: Document) {
+    if (this.input.boundDocument === doc) return;
+    const mode = this.input.mode;
+    this.input.dispose();
+    const input = this.newInput(this.screen, (x, y) => this.locate(x, y));
+    input.setMode(mode, false);
+    input.setRemoteCursorHidden(!this.cursorVisible);
+    this.input = input;
   }
 
   detach() {
@@ -1506,13 +1562,17 @@ export class RemoteSession implements GamepadTarget {
     this.updateView(now);
   }
 
-  /** 只有 macOS 桌面版注入此能力。总览、弹窗、滚动画面和需要 Worker 处理的功能保留 Canvas。 */
+  /**
+   * 只有 macOS 桌面版注入此能力。总览、弹窗、滚动画面和需要 Worker 处理的功能保留 Canvas。
+   * 独立窗口里也不用：Metal 画面只能画在主窗口那一个矩形上（下面用全局 innerWidth / innerHeight）
+   */
   private updateNative() {
     const { nativeDecoders, enhance } = store.get();
     if (!nativeDecoders.length) return;
     this.nativeAvailable = false;
     if (this.disposed || this.nativeFailures > NATIVE_RETRY_MS.length || this.state !== "live" || this.sid === null ||
         this.mainVideo !== "active" || !this.interactive || !this.hostEl || this.application ||
+        this.hostPopout ||
         this.syncOn || this.screenEnabled || this.popouts.size || this.streamCount !== 1 ||
         this.canvasHome[0] || enhance !== "off") return this.stopNative();
     const r = this.canvases[0].getBoundingClientRect();
@@ -1607,7 +1667,8 @@ export class RemoteSession implements GamepadTarget {
   private layoutMain(): boolean {
     const host = this.hostEl;
     if (!host) return false;
-    const dpr = devicePixelRatio || 1;
+    // 画面可能在独立窗口里，那块显示器的缩放和主窗口的不一定一样
+    const dpr = host.ownerDocument.defaultView?.devicePixelRatio || 1;
     const r = host.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) this.viewport = { w: Math.floor(r.width * dpr), h: Math.floor(r.height * dpr) };
     // 两种适应窗口的布局相同；固定倍率不受窗口大小限制。
@@ -1763,11 +1824,14 @@ export class RemoteSession implements GamepadTarget {
 
   /** 一路画面的新 canvas，放进 `home`（null = 主窗口）的画面里，还没交给 Worker */
   private newCanvas(home: Popout | null): HTMLCanvasElement {
-    const c = (home?.doc ?? document).createElement("canvas");
+    // 画面元素可能已经在独立窗口的 document 里了（会话搬进窗口时 attach 会 adoptNode 过去）：
+    // canvas 要建在它所在的那个 document 里，不然 appendChild 会抛
+    const into = home?.screen ?? this.screen;
+    const c = into.ownerDocument.createElement("canvas");
     c.className = "remote-canvas";
     c.width = 16;
     c.height = 9;
-    (home?.screen ?? this.screen).appendChild(c);
+    into.appendChild(c);
     return c;
   }
 
@@ -2724,6 +2788,84 @@ export class RemoteSession implements GamepadTarget {
     this.updateView(true);
     this.syncVideo();
     this.emit();
+  }
+
+  // ───────────────────────── 独立窗口（一台主机一个） ─────────────────────────
+
+  /** 会话正放在独立窗口里（界面和画面都搬过去了）。正在打开时是 false：那期间界面仍在主窗口 */
+  get hosted(): boolean { return this.hostPopout !== null; }
+
+  /** 独立窗口本身（界面 portal 的目标）；还没准备好或者是 null */
+  get hostWindow(): Popout | null { return this.hostPopout; }
+
+  /** 正在打开独立窗口，还没准备好 */
+  get hostOpeningWindow(): boolean { return this.hostOpening !== null; }
+
+  /**
+   * 能不能把整台会话放进独立窗口。几路画面都行：搬过去的是整棵界面，画面按对方显示器拼块的那套
+   * （layoutMain）在窗口里照算，dpr 和显示区域都从窗口自己量。虚拟扩展屏和远程应用各有自己的通路，不放进来
+   */
+  canHostWindow(): boolean {
+    return this.state === "live" && !this.extension && !this.application && !this.hostPopout && !this.hostOpening;
+  }
+
+  /**
+   * 把整台会话放进独立窗口（要在点击里调用：浏览器只在用户操作里让开新窗口）。
+   * 和显示器弹窗不一样：canvas 不换、解码器不重建，只是整棵界面连同画面元素搬进那个窗口的 document
+   * （见 attach）。打不开（例如被浏览器拦住）时返回 false，会话留在标签里，由调用方提示
+   */
+  openHostWindow(): boolean {
+    if (!this.canHostWindow()) return false;
+    const popout = Popout.open(this.hostName || this.code, undefined, this.id);
+    if (!popout) return false;
+    this.hostOpening = popout;
+    this.hostOpenFailed = false;
+    // 画面和声音跟窗口走、不跟标签：窗口最小化就限码率，焦点不在窗口里就不出声（见 store.ts 的 syncVisibility）
+    const refresh = () => { if (!this.disposed) store.refreshVisibility(); };
+    popout.onVisibilityChange = refresh;
+    popout.onFocus = refresh;
+    popout.onBlur = refresh;
+    // 全屏是这个窗口自己的事（网页全屏 + 键盘锁定 + 窗口全屏都对着它，见 popout.ts 的 setFullscreen）：
+    // 变了要让界面重画一遍（窗口里的按钮显示的是 p.fullscreen，见 components/SessionView.tsx）
+    popout.onChange = () => { this.applyCursor(); this.emit(); };
+    // 用户用系统按钮关掉窗口也走这里：还没准备好就当作没开成（提示一句），已经搬过去了就放回标签
+    popout.onClosed = () => {
+      if (this.disposed) return;
+      if (this.hostOpening === popout) {
+        this.hostOpening = null;
+        this.hostOpenFailed = true;
+      } else if (this.hostPopout === popout) this.hostPopout = null;
+      // 窗口没了就要按标签重判画面和声音（见 store.ts 的 syncVisibility）
+      refresh();
+      this.emit();
+    };
+    popout.onReady = () => {
+      this.hostOpening = null;
+      if (this.disposed) {
+        popout.close();
+        return;
+      }
+      this.hostPopout = popout;
+      // 窗口可能建好之前就已经被拿到前面了，按它现在的状态判一次
+      refresh();
+      this.emit();
+    };
+    this.emit();
+    return true;
+  }
+
+  /** 把会话放回标签：关掉独立窗口。界面和画面由主窗口的 CanvasHost 重新 attach 回去（attach 会 adoptNode 回来） */
+  closeHostWindow() {
+    const popout = this.hostPopout ?? this.hostOpening;
+    this.hostPopout = null;
+    this.hostOpening = null;
+    popout?.close();
+    this.emit();
+  }
+
+  /** 切到会话所在的那个独立窗口（主窗口的占位、总览的磁贴都用它） */
+  focusHostWindow() {
+    (this.hostPopout ?? this.hostOpening)?.focus();
   }
 
   /** 把第 index 个显示器放回主窗口（关掉它的窗口） */

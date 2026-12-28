@@ -11,6 +11,7 @@ import type {
   CacheClearReport,
   CacheLogDir,
   CacheLogs,
+  ConsolePrefs,
   DeviceUnlockItem,
   DeviceUnlockView,
   HostState,
@@ -188,7 +189,7 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   // 快速连续切换时，不能让前一次的异步写入覆盖最后的选择。
   private preferenceSave = Promise.resolve();
-  private savePreference(command: string, args: { on: boolean } | { theme: ThemePref } | { toolbar: ToolbarPreferences }) {
+  private savePreference(command: string, args: { on: boolean } | { theme: ThemePref } | { toolbar: ToolbarPreferences } | { prefs: ConsolePrefs }) {
     const save = this.preferenceSave.then(() => invoke<void>(command, args));
     this.preferenceSave = save.catch(() => {});
     return save;
@@ -200,6 +201,10 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   saveToolbar(toolbar: ToolbarPreferences) {
     return this.savePreference("toolbar_save", { toolbar });
+  }
+
+  saveConsolePrefs(prefs: ConsolePrefs) {
+    return this.savePreference("console_prefs_save", { prefs });
   }
 
   onLangChanged(cb: (lang: Lang) => void) {

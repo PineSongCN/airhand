@@ -3,7 +3,7 @@ import { ConfirmDialog } from "./components/ConfirmDialog";
 import { GridView } from "./components/GridView";
 import { HomeView } from "./components/HomeView";
 import { Popouts } from "./components/PopoutView";
-import { SessionView } from "./components/SessionView";
+import { HostedPlaceholder, SessionView } from "./components/SessionView";
 import { SettingsView } from "./components/SettingsView";
 import { TitleBar } from "./components/TitleBar";
 import { WallpaperProvider } from "./components/Wallpaper";
@@ -13,7 +13,8 @@ import { api } from "./lib/api";
 import { supportedWebDecoders } from "./lib/codec";
 import { setLang, useLang } from "./lib/i18n";
 import { markPlatform } from "./lib/platform";
-import { isDesktop, observeServer, store, useStore } from "./lib/store";
+import type { RemoteSession } from "./lib/session";
+import { isDesktop, observeServer, store, useSession, useStore } from "./lib/store";
 import { watchVisibility } from "./lib/visibility";
 
 markPlatform();
@@ -159,7 +160,7 @@ function Main() {
               <TerminalView key={active.id} s={active} />
             </Suspense>
           ) : active ? (
-            <SessionView key={active.id} s={active} />
+            <ActiveSession key={active.id} s={active} />
           ) : (
             <HomeView />
           )}
@@ -170,4 +171,13 @@ function Main() {
       <Popouts />
     </div>
   );
+}
+
+/**
+ * 当前标签的会话界面。会话住在独立窗口里时（见 lib/session.ts 的 hosted）这里只放占位，
+ * 再渲染一个 SessionView 会把画面从那个窗口里抢走。要订阅会话的变化，hosted 一翻转才跟着换。
+ */
+function ActiveSession({ s }: { s: RemoteSession }) {
+  useSession(s);
+  return s.hosted ? <HostedPlaceholder s={s} /> : <SessionView s={s} />;
 }

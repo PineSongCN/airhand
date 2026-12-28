@@ -521,6 +521,12 @@ export type ResumeToken = number[];
 /** 一条服务器连接上已确认的设备状态。没有条目表示未知，不是离线。 */
 export type DevicePresence = ReadonlyMap<string, boolean>;
 
+/** 控制台的窗口偏好：与对方无关，桌面版按登录用户存（见 src-tauri/src/console_prefs.rs） */
+export interface ConsolePrefs {
+  /** 新会话连上之后自动搬进独立窗口（见 session.ts 的 autoHostWindow） */
+  hostWindowDefault: boolean;
+}
+
 export interface SessionInfo {
   sid: number;
   code: string;
@@ -1014,6 +1020,8 @@ export interface Backend {
   saveWallpaper(value: Wallpaper): Promise<void>;
   savePlayRemoteSound?(on: boolean): Promise<void>;
   saveToolbar?(toolbar: ToolbarPreferences): Promise<void>;
+  /** 控制台的窗口偏好（桌面版按登录用户存，见 src-tauri/src/console_prefs.rs；网页版只记在浏览器里） */
+  saveConsolePrefs?(prefs: ConsolePrefs): Promise<void>;
   /** 语言被切换（包括在托盘菜单里切换） */
   onLangChanged(cb: (lang: Lang) => void): () => void;
   /** 让窗口全屏（桌面版；网页版只有网页全屏，什么也不做） */

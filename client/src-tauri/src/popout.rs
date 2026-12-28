@@ -10,7 +10,10 @@
 //! （Windows 的网页全屏和窗口全屏分开处理，见 [`crate::fullscreen`]；`window.close()` 在 macOS 上没有反应，
 //! 在 Linux 上只关掉网页、留下空窗口）。
 //!
-//! 显示器弹窗带系统标题栏。远程应用的画面本身已有标题栏，直接作为无边框的本地顶层窗口。
+//! 三种形态都按 label 的前缀认：显示器弹窗 `popout-…`、远程应用 `popout-app-…`、整台会话 `popout-host-…`
+//! （会话的界面和画面都搬进那个窗口，见界面的 `components/PopoutView.tsx` 的 HostView）。
+//!
+//! 显示器弹窗和会话窗口带系统标题栏。远程应用的画面本身已有标题栏，直接作为无边框的本地顶层窗口。
 
 use tauri::webview::{Color, NewWindowFeatures, NewWindowResponse};
 use tauri::{
@@ -22,8 +25,12 @@ use tracing::warn;
 /// 弹出窗口的 label 都以它开头（界面在网址的 # 后面给出完整的 label）
 pub(crate) const PREFIX: &str = "popout-";
 const APP_PREFIX: &str = "popout-app-";
+/// 整台会话所在的窗口（一台主机一个）
+const HOST_PREFIX: &str = "popout-host-";
 /// 新窗口占它所在显示器可用区域的多少
 const SHARE: f64 = 0.8;
+/// 会话窗口之间错开这么多物理像素（好几个叠在正中会分不出哪个是哪个）
+const CASCADE: i32 = 28;
 
 /// 只为 `about:blank#popout-…` 创建窗口。“关于”里的项目链接交给系统浏览器，其他地址一律拒绝。
 pub fn on_new_window(
@@ -44,8 +51,11 @@ pub fn on_new_window(
         return NewWindowResponse::Deny;
     }
     let application = label.starts_with(APP_PREFIX);
+    // 会话窗口里是整棵会话界面（工具栏 + 画面，或者文件面板），最小尺寸要放得下它们
     let (min_w, min_h) = if application {
         (64., 40.)
+    } else if label.starts_with(HOST_PREFIX) {
+        (720., 460.)
     } else {
         (480., 300.)
     };
@@ -136,8 +146,11 @@ fn fit([width, height]: [u32; 2], area: PhysicalSize<u32>, max_scale: f64) -> Ph
     )
 }
 
-/// 应用在控制台所在的显示器上打开；多屏桌面优先使用空闲的其他显示器。
+/// 应用在控制台所在的显示器上打开；显示器弹窗在多屏桌面优先使用空闲的其他显示器；
+/// 会话窗口摆在控制台所在的那块上，几个之间按开的先后错开一点（都在正中会精确叠在一起）
 fn place(app: &AppHandle, window: &WebviewWindow) {
+    let label = window.label();
+    let host = label.starts_with(HOST_PREFIX);
     let monitors = window.available_monitors().unwrap_or_default();
     let console = app
         .get_webview_window(crate::CONSOLE)
@@ -145,20 +158,24 @@ fn place(app: &AppHandle, window: &WebviewWindow) {
     let taken: Vec<Monitor> = app
         .webview_windows()
         .into_iter()
-        .filter(|(label, _)| label.starts_with(PREFIX) && label != window.label())
+        .filter(|(l, _)| l.starts_with(PREFIX) && l != label)
         .filter_map(|(_, w)| w.current_monitor().ok().flatten())
         .collect();
     let same = |a: &Monitor, b: &Monitor| a.position() == b.position() && a.size() == b.size();
     let not_console = |m: &&Monitor| console.as_ref().is_none_or(|c| !same(m, c));
-    let size = app_size(window.label());
-    let target = size.and(console.as_ref()).or_else(|| {
-        monitors
-            .iter()
-            .filter(not_console)
-            .find(|m| !taken.iter().any(|t| same(m, t)))
-            .or_else(|| monitors.iter().find(not_console))
-            .or(console.as_ref())
-    });
+    let size = app_size(label);
+    let target = if host {
+        console.as_ref()
+    } else {
+        size.and(console.as_ref()).or_else(|| {
+            monitors
+                .iter()
+                .filter(not_console)
+                .find(|m| !taken.iter().any(|t| same(m, t)))
+                .or_else(|| monitors.iter().find(not_console))
+                .or(console.as_ref())
+        })
+    };
     let Some(target) = target else {
         return;
     };
@@ -174,8 +191,18 @@ fn place(app: &AppHandle, window: &WebviewWindow) {
             (f64::from(area.size.height) * SHARE).round() as u32,
         ),
     };
-    let x = area.position.x + (area.size.width.saturating_sub(w) / 2) as i32;
-    let y = area.position.y + (area.size.height.saturating_sub(h) / 2) as i32;
+    // 错开多少：数一下已经开着的会话窗口（含刚建的这个，place 是在 build 之后调的），
+    // 挪出去的距离不超过工作区里空出来的那点，免得挪到屏幕外
+    let step = if host {
+        let n = app.webview_windows().into_iter().filter(|(l, _)| l.starts_with(HOST_PREFIX)).count();
+        n.saturating_sub(1) as i32 * CASCADE
+    } else {
+        0
+    };
+    let free_x = area.size.width.saturating_sub(w) as i32;
+    let free_y = area.size.height.saturating_sub(h) as i32;
+    let x = area.position.x + free_x / 2 + step.min(free_x.max(0));
+    let y = area.position.y + free_y / 2 + step.min(free_y.max(0));
     // 先挪过去再改大小：两个显示器的缩放不一样时，挪过去之后系统会按新的缩放改一次大小
     let _ = window.set_position(PhysicalPosition::new(x, y));
     let _ = window.set_size(PhysicalSize::new(w, h));
@@ -254,6 +281,12 @@ mod tests {
         assert_eq!(
             label("about:blank#popout-k2x9-3").as_deref(),
             Some("popout-k2x9-3")
+        );
+        // 整台会话的窗口：label 里多一层 host- 和会话 id（见界面的 lib/popout.ts 的 labelSafe）
+        let host_label = format!("{HOST_PREFIX}{}-m1n2-3", "a".repeat(24));
+        assert_eq!(
+            label(&format!("about:blank#{host_label}")).as_deref(),
+            Some(host_label.as_str())
         );
         assert_eq!(label("about:blank"), None);
         assert_eq!(label("about:blank#popout-"), None);

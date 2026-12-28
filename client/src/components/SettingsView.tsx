@@ -248,6 +248,8 @@ function GeneralPage() {
   const app = useStore((s) => s.app);
   const playRemoteSound = useStore((s) => s.playRemoteSound);
   const soundSaveFailed = useStore((s) => s.soundSaveFailed);
+  const hostWindowDefault = useStore((s) => s.hostWindowDefault);
+  const hostWindowSaveFailed = useStore((s) => s.hostWindowSaveFailed);
   const toolbarSaveFailed = useStore((s) => s.toolbarSaveFailed);
   const web = api.kind === "web";
   return (
@@ -268,6 +270,12 @@ function GeneralPage() {
           desc={soundSaveFailed ? <span role="alert">{t("settings.soundSaveFailed")}</span> : t("settings.playRemoteSoundHint")}
           checked={playRemoteSound}
           onChange={store.setPlayRemoteSound}
+        />
+        <ToggleRow
+          title={t("settings.hostWindowDefault")}
+          desc={hostWindowSaveFailed ? <span role="alert">{t("settings.hostWindowSaveFailed")}</span> : t("settings.hostWindowDefaultHint")}
+          checked={hostWindowDefault}
+          onChange={store.setHostWindowDefault}
         />
         <Row title="Language / 语言">
           <LangSwitch />

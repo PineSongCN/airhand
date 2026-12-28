@@ -3880,6 +3880,12 @@ body > .software-cursor {
 .popout-ui > :not(.lock-hint) {
   pointer-events: auto;
 }
+/* 会话窗口：这一层装的是整棵会话界面（不是盖在画面上的工具栏），所以要能点，也要像 .main 那样把它撑满窗口 */
+.popout-host {
+  display: flex;
+  flex-direction: column;
+  pointer-events: auto;
+}
 .popout-title {
   flex: 0 1 auto;
   font-weight: 600;
