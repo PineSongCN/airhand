@@ -290,6 +290,7 @@ impl Platform for Phone {
             | Request::OrientExtension(_)
             | Request::PositionExtension(_)
             | Request::VirtualDisplay(_)
+            | Request::VirtualLayout(_)
             | Request::AddVirtualDisplay
             | Request::RemoveVirtualDisplay(_)
             | Request::HostMute(_)

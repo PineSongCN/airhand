@@ -188,6 +188,7 @@ pub enum Request {
     OrientExtension(bool),
     PositionExtension(airhand_proto::handshake::ExtensionPosition),
     VirtualDisplay(airhand_proto::session::VirtualDisplaySettings),
+    VirtualLayout(Vec<airhand_proto::session::VirtualMonitor>),
     /// 请被控端加一块虚拟显示器（见 [`airhand_proto::session::ControllerMsg::AddVirtualDisplay`]）。
     /// 被控端不支持、或者已经到上限时什么也不做
     AddVirtualDisplay,
@@ -1000,6 +1001,7 @@ mod tests {
             ControllerMsg::OrientExtension { landscape: false },
             ControllerMsg::PositionExtension(airhand_proto::handshake::ExtensionPosition::Left),
             ControllerMsg::VirtualDisplay(Default::default()),
+            ControllerMsg::VirtualLayout(vec![]),
             ControllerMsg::Mic { enabled: true },
             ControllerMsg::Camera { generation: 1 },
             ControllerMsg::Annotate {

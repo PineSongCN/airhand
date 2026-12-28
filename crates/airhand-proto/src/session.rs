@@ -367,6 +367,9 @@ pub enum HostMsg {
         #[n(0)]
         generation: u32,
     },
+    /// 普通桌面可主动创建一组虚拟屏。旧控制端跳过此消息，仍可使用原来的单屏设置。
+    #[n(28)]
+    VirtualLayout(#[n(0)] Option<VirtualLayoutStatus>),
     /// 文件面板（见 [`crate::files`]）：开好了还是开不了。不认识的（对方版本新增的）是 `None`：跳过
     #[n(-1)]
     FilePanel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FilePanelEvent>),
@@ -460,6 +463,39 @@ pub struct VirtualDisplayStatus {
     pub height: u32,
     #[n(4)]
     pub scale: u16,
+}
+
+/// 显式创建的屏幕按列表顺序向外排列。没有本机屏时，第一块为主屏。
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualMonitor {
+    #[n(0)]
+    pub settings: VirtualDisplaySettings,
+    #[n(1)]
+    pub position: crate::handshake::ExtensionPosition,
+}
+
+/// 空列表恢复自动补屏。限制整组的像素数，不能把单块 8K 的预算乘以屏幕数量。
+pub fn valid_virtual_layout(monitors: &[VirtualMonitor]) -> bool {
+    monitors.len() <= crate::MAX_STREAMS as usize
+        && monitors
+            .iter()
+            .all(|m| m.settings.valid() && m.settings.width != 0 && !m.settings.follow)
+        && monitors
+            .iter()
+            .map(|m| m.settings.width * m.settings.height)
+            .sum::<u32>()
+            <= 8192 * 4320
+}
+
+#[derive(Encode, Decode, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct VirtualLayoutStatus {
+    #[n(0)]
+    pub monitors: Vec<VirtualMonitor>,
+    #[n(1)]
+    pub state: VirtualDisplayState,
+    /// 与请求同序。尚未应用、无法确认独立输出时留空。
+    #[n(2)]
+    pub actual: Vec<VirtualDisplayStatus>,
 }
 
 open_enum! {
@@ -695,6 +731,7 @@ impl HostMsg {
             | HostMsg::HostMute { .. }
             | HostMsg::ViewOnly { .. }
             | HostMsg::VirtualDisplay(_)
+            | HostMsg::VirtualLayout(_)
             | HostMsg::Extension { .. }
             | HostMsg::Gamepad { .. }
             | HostMsg::Rumble { .. }
@@ -1219,6 +1256,9 @@ pub enum ControllerMsg {
     /// 只在独占的独立扩展屏报告了位置后发送。不会移动物理屏。
     #[n(23)]
     PositionExtension(#[n(0)] crate::handshake::ExtensionPosition),
+    /// 只在收到 VirtualLayout 能力后发。整体替换本轮布局，不改变防窥开关。
+    #[n(24)]
+    VirtualLayout(#[n(0)] Vec<VirtualMonitor>),
     /// 请被控端加一块虚拟显示器：没接显示器（或显示器关了电源）时补屏，也可以手动多开一块。
     /// 被控端不支持、或者已经到上限时不会加，并以 `VirtualDisplayFailed` 回原因
     /// （能加几块在握手的 `max_virtual_displays` 里说了）
@@ -1280,6 +1320,7 @@ impl ControllerMsg {
             | Self::OrientExtension { .. }
             | Self::PositionExtension(_)
             | Self::VirtualDisplay(_)
+            | Self::VirtualLayout(_)
             | Self::AddVirtualDisplay
             | Self::RemoveVirtualDisplay { .. }
             | Self::Terminal(_)

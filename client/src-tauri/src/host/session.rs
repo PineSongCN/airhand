@@ -1407,6 +1407,8 @@ impl Platform for Desktop {
                         .configure_virtual_display(self.extension.is_some(), _settings);
                 }
             }
+            // 显式布局（`ControllerMsg::VirtualLayout` n(24)）：本机还没有声明式引擎，收到就忽略
+            Request::VirtualLayout(_) => {}
             Request::AddVirtualDisplay => {
                 // 控制端在 tab 上点“+”时才会发这个（无屏时由被控端自动补屏，不再靠控制端发命令）：
                 // 同步加不上就把原因回给发起的会话，别让它白等超时

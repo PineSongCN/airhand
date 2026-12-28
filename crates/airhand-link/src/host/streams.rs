@@ -313,6 +313,12 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             }
             Request::VirtualDisplay(settings)
         }
+        ControllerMsg::VirtualLayout(monitors) => {
+            if !airhand_proto::session::valid_virtual_layout(&monitors) {
+                return None;
+            }
+            Request::VirtualLayout(monitors)
+        }
         ControllerMsg::AddVirtualDisplay => Request::AddVirtualDisplay,
         ControllerMsg::RemoveVirtualDisplay { index } => Request::RemoveVirtualDisplay(index),
         ControllerMsg::Terminal(Some(t)) => Request::Terminal(t),
@@ -926,6 +932,19 @@ mod tests {
         assert_eq!(
             request(ControllerMsg::VirtualDisplay(settings)),
             Some(Request::VirtualDisplay(settings))
+        );
+        assert_eq!(
+            request(ControllerMsg::VirtualLayout(vec![])),
+            Some(Request::VirtualLayout(vec![]))
+        );
+        assert!(
+            request(ControllerMsg::VirtualLayout(vec![
+                airhand_proto::session::VirtualMonitor {
+                    settings,
+                    position: ExtensionPosition::Right,
+                }
+            ]))
+            .is_none()
         );
         assert_eq!(
             request(ControllerMsg::VirtualDisplay(

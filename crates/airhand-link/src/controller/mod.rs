@@ -101,6 +101,7 @@ use airhand_proto::media;
 use airhand_proto::session::{
     Annotation, ControllerMsg, DeviceActionStatus, HostMsg, InputEvent, MAX_CLIPBOARD_TEXT,
     MAX_UNLOCK_CRED, QualitySettings, StreamView, UnlockMethod, VirtualDisplaySettings,
+    VirtualMonitor,
 };
 use airhand_proto::signal::{
     ClientMsg, DevicePresence, MAX_WATCHED_DEVICES, ResumeToken, ServerMsg, SessionGrant,
@@ -299,6 +300,10 @@ pub enum Command {
         sid: u32,
         settings: VirtualDisplaySettings,
     },
+    VirtualLayout {
+        sid: u32,
+        monitors: Vec<VirtualMonitor>,
+    },
     /// 请被控端加一块虚拟显示器（没有可采集的显示器时补屏，也可以手动多开一块）。不支持时什么也不做
     AddVirtualDisplay {
         sid: u32,
@@ -425,6 +430,7 @@ impl Command {
             | Command::OrientExtension { sid, .. }
             | Command::PositionExtension { sid, .. }
             | Command::VirtualDisplay { sid, .. }
+            | Command::VirtualLayout { sid, .. }
             | Command::AddVirtualDisplay { sid }
             | Command::RemoveVirtualDisplay { sid, .. }
             | Command::Clipboard { sid, .. }
@@ -967,6 +973,12 @@ impl ControllerService {
             }
             Command::VirtualDisplay { sid, settings } => {
                 (sid, ControllerMsg::VirtualDisplay(settings))
+            }
+            Command::VirtualLayout { sid, monitors } => {
+                if !airhand_proto::session::valid_virtual_layout(&monitors) {
+                    return Ok(());
+                }
+                (sid, ControllerMsg::VirtualLayout(monitors))
             }
             Command::AddVirtualDisplay { sid } => (sid, ControllerMsg::AddVirtualDisplay),
             Command::RemoveVirtualDisplay { sid, index } => {
