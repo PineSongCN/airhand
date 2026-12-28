@@ -94,6 +94,7 @@ impl Output {
             height,
             primary: index == 0,
             virtual_display: false,
+            layout_index: None,
         })
     }
 }

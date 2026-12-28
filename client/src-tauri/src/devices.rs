@@ -13,6 +13,7 @@
 //! auto_host_mute = true
 //! view_style = { mode = "native", percent = 150 }
 //! virtual_display = { width = 2560, height = 1440, follow = false, scale = 125 }
+//! virtual_layout = [{ width = 2560, height = 1440, follow = false, scale = 125, position = "right" }]
 //! resume = "q83vEjRWeJCrze8SNFZ4kA=="
 //! host_key = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 //! ```
@@ -38,8 +39,10 @@
 //! 密码和 PIN 同样用当前用户的 DPAPI 加密（见 [`crate::config::secret`]），解不开的（别的账户保存的）
 //! 原样保留、不显示（见 [`merge_unlock`]）。
 
+use airhand_proto::handshake::ExtensionPosition;
 use airhand_proto::session::{
-    Codec, QualitySettings, UnlockMethod, VirtualDisplaySettings, MAX_UNLOCK_CRED,
+    Codec, QualitySettings, UnlockMethod, VirtualDisplaySettings, VirtualMonitor,
+    valid_virtual_layout, MAX_UNLOCK_CRED,
 };
 use airhand_proto::signal::ResumeToken;
 use anyhow::Result;
@@ -107,6 +110,10 @@ pub struct Device {
     /// 普通桌面的虚拟屏请求。Windows 读回的实际值、扩展屏的握手尺寸都不保存在这里。
     #[serde(default)]
     pub virtual_display: Option<VirtualDisplaySettings>,
+    /// 已经摆到桌面上的那几块虚拟屏，一块一份设置。与上面那条是两回事：上面是「想要一块什么样的」，
+    /// 这里是「实际摆成什么样了」，重连时照着重放（见 `client/src/lib/session.ts`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_layout: Vec<VirtualMonitor>,
 }
 
 /// 本地显示方式，默认的适应窗口不写。固定倍率只接受显示方式菜单中的档位。
@@ -185,6 +192,9 @@ pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
         d.modifier_map = clean_modifier_map(std::mem::take(&mut d.modifier_map));
         d.view_style = d.view_style.filter(ViewStyle::valid);
         d.virtual_display = d.virtual_display.filter(custom_display);
+        if !valid_virtual_layout(&d.virtual_layout) {
+            d.virtual_layout.clear();
+        }
     }
     list
 }
@@ -281,6 +291,10 @@ fn from_table(t: &Table) -> Option<Device> {
         auto_host_mute: t.get("auto_host_mute").and_then(Item::as_bool) == Some(true),
         view_style: t.get("view_style").and_then(view_style_from),
         virtual_display: t.get("virtual_display").and_then(virtual_display_from),
+        virtual_layout: t
+            .get("virtual_layout")
+            .and_then(layout_from)
+            .unwrap_or_default(),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
     })
 }
@@ -311,6 +325,31 @@ fn view_style_from(item: &Item) -> Option<ViewStyle> {
         .filter(ViewStyle::valid),
         _ => None,
     }
+}
+
+fn layout_from(item: &Item) -> Option<Vec<VirtualMonitor>> {
+    let list = item.as_array()?;
+    if list.len() > airhand_proto::MAX_STREAMS as usize {
+        return None;
+    }
+    let monitors = list
+        .iter()
+        .map(|v| {
+            let t = v.as_inline_table()?;
+            let position = match t.get("position")?.as_str()? {
+                "right" => ExtensionPosition::Right,
+                "left" => ExtensionPosition::Left,
+                "above" => ExtensionPosition::Above,
+                "below" => ExtensionPosition::Below,
+                _ => return None,
+            };
+            Some(VirtualMonitor {
+                settings: display_settings(t)?,
+                position,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    valid_virtual_layout(&monitors).then_some(monitors)
 }
 
 fn virtual_display_from(item: &Item) -> Option<VirtualDisplaySettings> {
@@ -474,6 +513,21 @@ pub fn to_table(d: &Device) -> Option<Table> {
     };
     if let Some(s) = d.virtual_display.filter(custom_display) {
         t["virtual_display"] = toml_edit::value(display_table(s));
+    }
+    if !d.virtual_layout.is_empty() && valid_virtual_layout(&d.virtual_layout) {
+        let mut list = toml_edit::Array::new();
+        for monitor in &d.virtual_layout {
+            let mut it = display_table(monitor.settings);
+            let side = match monitor.position {
+                ExtensionPosition::Right => "right",
+                ExtensionPosition::Left => "left",
+                ExtensionPosition::Above => "above",
+                ExtensionPosition::Below => "below",
+            };
+            it.insert("position", side.into());
+            list.push(it);
+        }
+        t["virtual_layout"] = toml_edit::value(list);
     }
     if let Some(r) = &d.resume {
         t["resume"] = toml_edit::value(STANDARD.encode(r));
@@ -981,6 +1035,7 @@ mod tests {
             auto_privacy: true,
             auto_host_mute: true,
             view_style: Some(ViewStyle::Native { percent: 150 }),
+            virtual_layout: vec![],
             virtual_display: Some(VirtualDisplaySettings {
                 width: 2560,
                 height: 1440,
@@ -989,6 +1044,43 @@ mod tests {
             }),
             host_key: Some("ab".repeat(32)),
         }
+    }
+
+    #[test]
+    fn virtual_layout_is_persisted_or_rejected_as_a_whole() {
+        let mut d = device("482913", 1_762_597_230_000);
+        let a = VirtualMonitor {
+            settings: d.virtual_display.unwrap(),
+            position: ExtensionPosition::Left,
+        };
+        let b = VirtualMonitor {
+            settings: VirtualDisplaySettings {
+                width: 1080,
+                height: 1920,
+                ..a.settings
+            },
+            position: ExtensionPosition::Above,
+        };
+        d.virtual_layout = vec![a, b];
+        let text = to_table(&d).unwrap().to_string();
+        let parse =
+            |s: &str| from_table(s.parse::<toml_edit::DocumentMut>().unwrap().as_table()).unwrap();
+        assert_eq!(parse(&text), d);
+        assert_eq!(
+            serde_json::to_value(&d).unwrap()["virtualLayout"][1]["position"],
+            "above"
+        );
+        assert!(
+            parse(&text.replace("above", "bad"))
+                .virtual_layout
+                .is_empty()
+        );
+        d.virtual_layout.push(VirtualMonitor {
+            settings: Default::default(),
+            ..b
+        });
+        assert!(!to_table(&d).unwrap().contains_key("virtual_layout"));
+        assert!(normalize(vec![d])[0].virtual_layout.is_empty());
     }
 
     #[test]

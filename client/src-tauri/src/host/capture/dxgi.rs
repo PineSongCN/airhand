@@ -493,6 +493,12 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
         .enumerate()
         .map(|(i, t)| {
             let r = t.output.desc.DesktopCoordinates;
+            let virtual_display = t.virtual_order.is_some();
+            // 虚拟屏还要对回布局里的那一条（见 DisplayInfo::layout_index）。布局是依次贴到桌面
+            // 最外侧摆的，桌面坐标序在 left / above 下与布局序正好相反，不能拿坐标猜
+            let layout_index = virtual_display
+                .then(|| virtual_display::layout_index_of(&t.name))
+                .flatten();
             DisplayInfo {
                 index: i as u8,
                 name: t.name,
@@ -501,7 +507,8 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
                 width: (r.right - r.left) as u32,
                 height: (r.bottom - r.top) as u32,
                 primary: is_primary(&t.output.desc),
-                virtual_display: t.virtual_order.is_some(),
+                virtual_display,
+                layout_index,
             }
         })
         .collect())

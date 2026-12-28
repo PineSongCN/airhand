@@ -459,6 +459,7 @@ mod tests {
             height: 1024,
             primary: false,
             virtual_display: false,
+            layout_index: None,
         };
         assert_eq!(to_root(&d, 0.0, 0.0), (1920, 0));
         assert_eq!(to_root(&d, 1.0, 1.0), (3199, 1023));

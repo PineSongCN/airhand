@@ -217,6 +217,7 @@ impl Session {
                     height,
                     primary: i == 0,
                     virtual_display: false,
+                    layout_index: None,
                 }
             })
             .collect()

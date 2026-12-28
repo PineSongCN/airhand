@@ -8,6 +8,11 @@
 //! 虚拟显示器补上（"补屏"）；显示器回来了就停用它。会话开始时没有显示器的话，会话等它出来再开始
 //! （见 `host::session`）。
 //!
+//! # 显式虚拟屏布局
+//!
+//! 独占控制的普通桌面可以主动要求 1–4 块虚拟屏，不要求防窥或拔掉本机屏。
+//! 不接管会话的视图，和本机的多块屏一样由控制端选看。正常结束或放弃控制时撤销。
+//!
 //! # 无线扩展屏
 //!
 //! 保留本机显示器和键鼠。申请的会话共用一块独立的虚拟显示器，只有这些会话自动切过去。最后一个使用者
@@ -73,12 +78,12 @@ pub(crate) mod settings;
 #[cfg(windows)]
 mod topology;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use airhand_proto::handshake::{ExtensionPosition, ExtensionResolution};
-use airhand_proto::session::{ExtensionState, PrivacyState, VirtualDisplayAction};
+use airhand_proto::session::{ExtensionState, PrivacyState};
 use tokio::sync::watch;
 
 use crate::config::PrivacyPolicy;
@@ -97,8 +102,6 @@ const PRIVACY_HOLD_MAX: Duration = Duration::from_secs(90);
 const SESSION_LINGER: Duration = Duration::from_secs(30);
 /// 会话开始时没有显示器：最多等虚拟显示器这么久
 pub const APPEAR_WAIT: Duration = Duration::from_secs(15);
-/// 一台被控端最多能同时有几块虚拟显示器：驱动 settings 里 `<count>` 的上限，也是控制端能手动多开的上限
-pub const MAX_VIRTUAL: u8 = 4;
 /// 会话启动时每 300ms、之后每 2s 列一次屏。一次空列表可能只是切换显示模式；
 /// 会话不再报告时也不能一直拿旧的空列表重启设备。
 #[cfg(windows)]
@@ -130,7 +133,7 @@ pub struct Privacy {
     pub state: PrivacyState,
     pub detail: Option<String>,
     /// 这次防窥用的是不是「隐私屏保」（非 Windows 恒 false）：屏保盖着桌面期间管理线程
-    /// 不跑 VDD 计划，控制端的加屏命令不会被兑现，控制端据此禁用加屏按钮
+    /// 不跑 VDD 计划，控制端的布局请求不会被兑现，控制端据此禁用加屏按钮
     pub saver: bool,
 }
 
@@ -141,11 +144,6 @@ struct Hub {
     privacy: watch::Sender<Privacy>,
     /// 改过显示设置、启用停用过虚拟显示器就加一：会话据此马上重新列出显示器
     displays: watch::Sender<u64>,
-    /// 异步加 / 关虚拟显示器失败的原因：同步校验失败由会话直接回传，异步的走这里告诉控制端。
-    /// 带发起会话的 id（能定位到具体那次加 / 关屏请求时），只转给那个会话；拓扑维护失败或
-    /// 队列里没有对应请求时为 None，广播给所有可交互会话。
-    /// 只留最近一条：两次失败挨得太近时前一条会被覆盖掉送不到（前端有本地超时兜底）
-    failure: watch::Sender<Option<(Option<u64>, VirtualDisplayAction, String)>>,
 }
 
 /// 各会话枚举的是同一个桌面，只保留最近的报告。报告者退出、停止报告或看到本机屏就不再干预补屏。
@@ -167,16 +165,6 @@ struct Wanted {
     report: Option<CaptureReport>,
     /// 要用扩展屏的会话。失败的只记着状态，不再占着屏
     extensions: HashMap<u64, Extension>,
-    /// 控制端手动要的虚拟显示器（每个会话几块；会话结束就还回去）。与 extend 真叠加：独立桌面里也能有这几块
-    extras: HashMap<u64, u8>,
-    /// 还没得到结果的加屏请求（按发出顺序）：补屏失败时把最近一次还回去（见 [`Wanted::rollback_add`]），
-    /// 接够块数就整队作废（见 [`Wanted::reconcile_pending`]）。
-    /// 用队列而不是一个槽：控制端可能连着点两次，失败时两次都得还，不能只还一次。
-    pending_add: VecDeque<u64>,
-    /// 还没得到结果的关屏请求（按发出顺序）：关屏失败的通知只转给最近发起的那次会话
-    /// （见 [`report_failure`]），接够块数就整队作废（见 [`Wanted::reconcile_pending`]）。
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pending_remove: VecDeque<u64>,
     /// 第一个使用者决定布局，后来者只需尺寸相同。旧桌面开关不指定布局。
     extension_layout: Option<ExtensionLayout>,
     /// 只在建屏、转向、主动移动时排一次，不覆盖用户随后在系统设置中的微调。
@@ -414,6 +402,11 @@ impl Wanted {
         {
             return;
         }
+        #[cfg(windows)]
+        if self.controls.layout.is_some() {
+            self.extensions.insert(id, Extension::Failed);
+            return;
+        }
         // 重复的打开请求不能推迟超时
         if matches!(self.extensions.get(&id), None | Some(Extension::Failed)) {
             // 已经在用的屏不能改大小，否则会打断别的会话。旧控制端仍可加入任意尺寸。
@@ -558,49 +551,6 @@ impl Wanted {
         self.poked = true;
         HUB.wake.notify_all();
     }
-
-    /// 一次加屏失败：把最近那次没着落的请求还回去，别让 `extras` 空涨到上限。
-    /// 返回还掉的会话 id（队列空为 None）：失败通知只转给那个会话。
-    ///
-    /// 只回滚一次：manager 每 500ms 都会重试、每次都报失败，不能每次都减，
-    /// 否则会把控制端后来成功加的也减掉。还最近一次而不是最早一次：正在重试的
-    /// 就是最新那个请求。多个还没出结果的请求各占队列一项，各回滚一次；
-    /// 控制端若继续自动补，会再走一次 add、重新入队。
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn rollback_add(&mut self) -> Option<u64> {
-        let sid = self.pending_add.pop_back()?;
-        if let Some(n) = self.extras.get_mut(&sid) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                self.extras.remove(&sid);
-            }
-        }
-        Some(sid)
-    }
-
-    /// 桌面上的虚拟显示器已接够目标块数：还没着落的加 / 关屏请求其实都兑现了，整队作废。
-    /// 不清的话，陈旧的请求会在之后一次毫不相干的失败时被退还——把已经接上的
-    /// `extras` 误减掉，还会把失败通知转给早已不需要它的会话。
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn reconcile_pending(&mut self) {
-        self.pending_add.clear();
-        self.pending_remove.clear();
-    }
-
-    /// 这次关屏失败该转给哪个会话：最近发起的那次（队列空为 None，维持广播）
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn take_pending_remove(&mut self) -> Option<u64> {
-        self.pending_remove.pop_back()
-    }
-
-    /// 这个会话取消了一次还没出结果的加屏（例如控制端又点了关闭）：
-    /// 把它从待回滚队列里去掉，免得稍后补屏失败时又减掉一次 `extras`。
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn forget_pending_add(&mut self, sid: u64) {
-        if let Some(i) = self.pending_add.iter().position(|&s| s == sid) {
-            self.pending_add.remove(i);
-        }
-    }
 }
 
 static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
@@ -619,7 +569,6 @@ static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
         saver: false,
     }),
     displays: watch::Sender::new(0),
-    failure: watch::Sender::new(None),
 });
 
 /// 虚拟显示器第一次出现在桌面上的顺序（控制端标签按这个顺序排在最后）。
@@ -629,10 +578,10 @@ static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
 #[cfg(windows)]
 static VIRTUAL_ORDER: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-/// 历史名字里最多留几个"已经不在桌面上"的：桌面上同时最多 [`MAX_VIRTUAL`] 块，
+/// 历史名字里最多留几个"已经不在桌面上"的：桌面上同时最多 [`airhand_proto::MAX_STREAMS`] 块，
 /// 给短暂消失的名字留出等量的余量就够排序用了
 #[cfg(windows)]
-const ORDER_KEEP: usize = MAX_VIRTUAL as usize * 2;
+const ORDER_KEEP: usize = airhand_proto::MAX_STREAMS as usize * 2;
 
 /// 把当前桌面上的虚拟显示器名字合进历史顺序：新名字追加，消失的名字留着（重配时会短暂消失，
 /// 攒得太多就丢最早的），返回值只含现在还在的，按第一次出现的先后排。
@@ -740,41 +689,6 @@ fn failed(w: &mut Wanted, detail: String) {
     publish(w);
 }
 
-/// 异步补屏 / 改块数失败：把原因告诉控制端（同步校验失败由 `host::session` 直接回传）。
-///
-/// `rollback` 只在“这次失败确实对应一次加屏请求”时为 true。自动补屏里的撤下旧显示器、
-/// 接上虚拟显示器等维护动作也会失败，那些失败不该把控制端刚发的加屏请求还回去——
-/// MSI 那台机器上就是这类连带失败把第一次点击的计数抹掉了。
-///
-/// 通知只转给发起那次请求的会话（加屏：被回滚的请求；关屏：[`Wanted::pending_remove`]
-/// 里最近的一次）；定位不到具体请求（拓扑维护失败、队列已空）才广播给所有可交互会话。
-#[cfg(windows)]
-pub(super) fn report_failure(action: VirtualDisplayAction, detail: String, rollback: bool) {
-    tracing::warn!("virtual display {action:?} failed: {detail}");
-    // 调用方没持有 wants 锁（manager 在循环开头就释放了），这里可以安全加锁。
-    // 失败的那次请求属于哪个会话：失败通知只转给它，别打扰其它会话
-    let mut sid = None;
-    let mut w = HUB.wants.lock().unwrap();
-    if rollback && action == VirtualDisplayAction::Add {
-        let before = w.extras.values().copied().fold(0u8, |n, x| n.saturating_add(x));
-        sid = w.rollback_add();
-        let after = w.extras.values().copied().fold(0u8, |n, x| n.saturating_add(x));
-        if before != after {
-            tracing::warn!(
-                before,
-                after,
-                "rolled back a failed virtual display request"
-            );
-            publish(&w);
-            w.poke();
-        }
-    } else if action == VirtualDisplayAction::Remove {
-        sid = w.take_pending_remove();
-    }
-    // send_modify 每次都通知（send 遇到相同值会静默）；重复失败也要让控制端知道
-    let _ = HUB.failure.send_modify(|v| *v = Some((sid, action, detail)));
-}
-
 /// 一个会话对虚拟显示器的需要（见模块说明）。丢掉时离开
 pub struct Lease {
     session_id: u64,
@@ -789,13 +703,16 @@ pub fn available() -> bool {
     false
 }
 
-/// 这台被控端最多能同时有几块**用户新增**的虚拟显示器（见 [`ControllerMsg::AddVirtualDisplay`]）：
-/// 0 = 不能加。只有 Windows 装了驱动支持多块，macOS 的补屏是系统自带的一块。
+/// 这台被控端最多能同时有几块**用户新增**的虚拟显示器（见 [`ControllerMsg::VirtualLayout`]）：
+/// 0 = 不能加。只有 Windows 装了驱动、而且驱动版本够新（[`device::supports_layout`]）才能加；
+/// 老驱动机器上 [`Lease::configure_layout`] 会静默拒绝，所以这里必须一起报 0，
+/// 否则控制端会显示加号、点下去被 host 静默拒绝（没有失败通知，只能靠这里提前报 0）。
+/// macOS 的补屏是系统自带的一块，不能由控制端增减。
 pub fn max_virtual_displays() -> u8 {
     #[cfg(windows)]
     {
-        if device::usable() {
-            MAX_VIRTUAL
+        if device::usable() && device::supports_layout() {
+            airhand_proto::MAX_STREAMS
         } else {
             0
         }
@@ -832,15 +749,59 @@ pub fn ordered_virtual_names() -> Vec<String> {
     }
 }
 
+/// 当前布局里每一块的设备名，**下标就是布局序号**（[`airhand_proto::session::VirtualMonitor`]
+/// 在 `monitors` 里的位置）。与 [`VIRTUAL_ORDER`] 的"第一次出现顺序"是两回事：布局是依次贴到
+/// 桌面最外侧摆的，`left` / `above` 下坐标序与布局序正好相反，控制端不能自己按坐标猜
+/// （见 `DisplayInfo::layout_index`）。取不到设备名的那一位留空串占位，下标才不会错位
+/// ——真实设备名不会为空。
+#[cfg(windows)]
+static LAYOUT_NAMES: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// 记下这一轮布局的名字顺序（与 `VirtualLayoutStatus::actual` 同序）。这一轮没真摆出去时
+/// （`Deferred` / `Failed` / 摘到一块不剩）由 `finish_layout` 清成空表：旧表配上控制端那边的
+/// 新请求会给出过期序号，摘掉错的那一块
+#[cfg(windows)]
+pub(super) fn set_layout_names(names: &[String]) {
+    *LAYOUT_NAMES.lock().unwrap() = names.to_vec();
+}
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub(super) fn set_layout_names(_names: &[String]) {}
+
+/// 这一块设备名（与 `DisplayInfo::name` 同形，没有 `\\.\` 前缀）在布局里的序号
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn layout_index_of(name: &str) -> Option<u8> {
+    #[cfg(windows)]
+    {
+        LAYOUT_NAMES
+            .lock()
+            .unwrap()
+            .iter()
+            .position(|n| n == name)
+            .and_then(|i| u8::try_from(i).ok())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        None
+    }
+}
+
 /// 会话开始：有会话就要有显示器可看（补屏）
 pub fn join(session_id: u64) -> Lease {
     let usable = available();
+    #[cfg(windows)]
+    let supports_layout = usable && device::supports_layout();
     #[cfg(target_os = "macos")]
     let privacy = curtain::usable();
     let mut w = HUB.wants.lock().unwrap();
     w.sessions.insert(session_id);
     w.idle_since = None;
     w.set_usable(usable);
+    #[cfg(windows)]
+    {
+        w.controls.supports_layout = supports_layout;
+    }
     #[cfg(target_os = "macos")]
     {
         w.curtain = privacy;
@@ -880,7 +841,7 @@ impl Lease {
         {
             w.controls.desktops.insert(self.session_id);
             if first {
-                w.controls.desktop = Default::default();
+                w.controls.reset_desktop();
             }
             displays_changed();
         }
@@ -897,7 +858,9 @@ impl Lease {
         w.holders.remove(&self.session_id);
         w.extensions.remove(&self.session_id);
         #[cfg(windows)]
-        w.controls.desktops.remove(&self.session_id);
+        if w.controls.desktops.remove(&self.session_id) && w.controls.desktops.is_empty() {
+            w.controls.reset_desktop();
+        }
         publish(&w);
         w.poke();
         displays_changed();
@@ -974,105 +937,6 @@ impl Lease {
         HUB.displays.subscribe()
     }
 
-    /// 异步加 / 关虚拟显示器失败的原因变了（失败时给控制端发 `VirtualDisplayFailed`）。
-    /// 值里的会话 id：能定位到具体那次加屏请求时带上，只转给那个会话；None 为广播
-    pub fn failures(&self) -> watch::Receiver<Option<(Option<u64>, VirtualDisplayAction, String)>> {
-        HUB.failure.subscribe()
-    }
-
-    /// 控制端点“新增虚拟显示器”（或者没有可采集的显示器时自动补）：驱动只在启用时读设置文件，
-    /// 管理线程会先停再启用，按新的块数重来（见 [`super::plan::Step::Reconfigure`]）。到上限就不加。
-    /// 加不了时返回原因（让控制端告诉用户，而不是点了没反应）
-    pub fn add_virtual_display(&self) -> Result<(), String> {
-        // 驱动能力判定要读注册表、查 CM 设备节点（device::usable），插拔 churn 期间可能阻塞数秒：
-        // 放在 wants 锁里做，线程就会持锁卡死，manager 的 condvar 重拿锁跟着冻住，防窥/加屏全部停摆
-        // （2026-12-23 排查）。能力结论在锁外算好，锁内只做纯字段变更。
-        let max = max_virtual_displays();
-        let unavailable = if max == 0 {
-            #[cfg(windows)]
-            let detail = if !device::usable() {
-                tracing::warn!(
-                    session_id = self.session_id,
-                    "can't add a virtual display: the driver isn't usable by this process"
-                );
-                "the virtual display driver isn't installed or can't be used by this process"
-            } else {
-                "virtual displays aren't available"
-            };
-            #[cfg(not(windows))]
-            let detail = "this platform can't add virtual displays";
-            Some(detail)
-        } else {
-            None
-        };
-        let mut w = HUB.wants.lock().unwrap();
-        if !w.sessions.contains(&self.session_id) {
-            return Err("the session has ended".into());
-        }
-        if let Some(detail) = unavailable {
-            return Err(detail.into());
-        }
-        // 在一个 block 里改完 extras 并取出新计数，结束对 w.extras 的可变借用，
-        // 后面才能记 pending_add（它也在 w 上）。
-        let count = {
-            let n = w.extras.entry(self.session_id).or_default();
-            if *n >= MAX_VIRTUAL {
-                // 到上限却还收到请求：多半是控制端看到的虚拟屏一直是 0（驱动没真正加出来）在反复自动补。
-                tracing::warn!(
-                    session_id = self.session_id,
-                    extras = *n,
-                    max = MAX_VIRTUAL,
-                    "can't add a virtual display: at the limit",
-                );
-                return Err("the maximum number of virtual displays has been reached".into());
-            }
-            *n += 1;
-            *n
-        };
-        // 记下这次请求：补屏失败时（report_failure）把它还回去，避免失败累积到上限
-        w.pending_add.push_back(self.session_id);
-        tracing::info!(
-            session_id = self.session_id,
-            count,
-            "the controller added a virtual display"
-        );
-        publish(&w);
-        w.poke();
-        Ok(())
-    }
-
-    /// 控制端关掉一块虚拟显示器：这个会话加的先还回去（管理线程按新的块数重来）。
-    /// `index` 是控制端看到的显示器序号：不是虚拟显示器、或者这块不是这个会话加的就没得关
-    pub fn remove_virtual_display(&self, index: u8) -> Result<(), String> {
-        let mut w = HUB.wants.lock().unwrap();
-        if !w.sessions.contains(&self.session_id) {
-            return Err("the session has ended".into());
-        }
-        // 每个会话只记加了几块，不记具体是哪几块（名字会重排）：关一块就还回去一块。
-        // 界面只在虚拟显示器的标签上画关闭按钮，所以这里不再按 index 核对是不是虚拟的
-        let _ = index;
-        let count = match w.extras.get_mut(&self.session_id) {
-            Some(n) if *n > 0 => {
-                *n -= 1;
-                *n
-            }
-            _ => return Err("that virtual display wasn't added by this session".into()),
-        };
-        // 这次加屏如果还没出结果，用户已经改主意关掉了：失败时不能再把它当加屏请求回滚
-        w.forget_pending_add(self.session_id);
-        // 记下这次关屏：管理线程停启失败时，通知只转给发起的会话（见 `report_failure`）
-        w.pending_remove.push_back(self.session_id);
-        tracing::info!(
-            session_id = self.session_id,
-            index,
-            count,
-            "the controller removed a virtual display"
-        );
-        publish(&w);
-        w.poke();
-        Ok(())
-    }
-
     /// 能补一块虚拟显示器（会话开始时没有显示器的话值得等它，见 [`APPEAR_WAIT`]）
     pub fn can_fill_in(&self) -> bool {
         HUB.wants.lock().unwrap().usable
@@ -1104,10 +968,6 @@ impl Drop for Lease {
         let mut w = HUB.wants.lock().unwrap();
         let extended = w.extensions.contains_key(&self.session_id);
         w.leave(self.session_id, Instant::now());
-        // 这个会话加的多屏还回去（管理线程按新的块数重来），待回滚队列里也去掉它
-        w.extras.remove(&self.session_id);
-        w.pending_add.retain(|&s| s != self.session_id);
-        w.pending_remove.retain(|&s| s != self.session_id);
         if extended && w.extending() {
             displays_changed();
         }
@@ -1122,7 +982,8 @@ pub fn release_privacy() {
     let mut w = HUB.wants.lock().unwrap();
     #[cfg(windows)]
     if w.controls.desktops.is_empty() {
-        w.controls.desktop = Default::default();
+        w.controls.reset_desktop();
+        w.poke();
     }
     if !w.holders.is_empty() || w.linger.is_none() {
         return;
@@ -1196,6 +1057,11 @@ pub fn virtual_screen() -> VirtualScreen {
     #[cfg(any(windows, target_os = "macos"))]
     let extending = {
         let w = HUB.wants.lock().unwrap();
+        // 多块主动添加的屏都不是临时补屏。否则 follow_view 会把另一块虚拟屏误判为本机屏回来。
+        #[cfg(windows)]
+        if w.controls.layout.is_some() {
+            return VirtualScreen::default();
+        }
         if w.privacy(Instant::now()) || w.on {
             return VirtualScreen::default();
         }
@@ -1342,76 +1208,6 @@ mod tests {
         assert!(!w.sessions(t + SESSION_LINGER));
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn failed_add_refunds_the_latest_request_until_reconciled() {
-        let mut w = Wanted::default();
-        // 会话 1、2 各要了一块，都还没出结果
-        w.pending_add.push_back(1);
-        w.pending_add.push_back(2);
-        w.extras.insert(1, 1);
-        w.extras.insert(2, 1);
-        // 失败退还最近一次（正在重试的就是它），不是最早一次
-        assert_eq!(w.rollback_add(), Some(2));
-        assert_eq!(w.extras.get(&2), None);
-        assert_eq!(w.extras.get(&1), Some(&1));
-        // 驱动一直失败：第二次退还另一次，不能碰已经接上的
-        assert_eq!(w.rollback_add(), Some(1));
-        assert_eq!(w.extras.get(&1), None);
-        assert_eq!(w.rollback_add(), None, "队列空了就不再退");
-
-        // 接够块数后整队作废：之后一次不相干的失败不能减掉已接上的 extras
-        let mut w = Wanted::default();
-        w.pending_add.push_back(1);
-        w.extras.insert(1, 2);
-        w.reconcile_pending();
-        assert!(w.pending_add.is_empty());
-        assert_eq!(w.rollback_add(), None);
-        assert_eq!(w.extras.get(&1), Some(&2));
-
-        // 关屏失败的通知定向到最近发起的那次请求，接够块数后两个队列一起作废
-        let mut w = Wanted::default();
-        w.pending_remove.push_back(1);
-        w.pending_remove.push_back(2);
-        w.pending_remove.push_back(3);
-        assert_eq!(w.take_pending_remove(), Some(3));
-        assert_eq!(w.take_pending_remove(), Some(2));
-        w.pending_remove.push_back(4);
-        w.pending_add.push_back(5);
-        w.reconcile_pending();
-        assert!(w.pending_remove.is_empty());
-        assert!(w.pending_add.is_empty());
-        assert_eq!(w.take_pending_remove(), None);
-    }
-
-    /// 历史顺序里消失的名字攒太多就丢最早的，还在桌面上的一个都不动
-    #[cfg(windows)]
-    #[test]
-    fn stale_names_in_the_virtual_order_are_dropped_oldest_first() {
-        let cur = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-
-        // 桌面上 2 块，历史里堆了 ORDER_KEEP + 3 个消失的名字：丢最早的 3 个
-        let mut order = (0..ORDER_KEEP + 3).map(|i| format!("gone{i}")).collect::<Vec<_>>();
-        order.push("on".into());
-        order.push("mid".into());
-        let kept = merge_virtual_order(&mut order, &cur(&["on", "mid"]));
-        assert_eq!(kept, vec!["on".to_string(), "mid".to_string()]);
-        // 消失的名字最多留 ORDER_KEEP 个，还是按第一次出现的顺序
-        let stale: Vec<String> = order
-            .iter()
-            .filter(|n| n.starts_with("gone"))
-            .cloned()
-            .collect();
-        assert_eq!(stale.len(), ORDER_KEEP);
-        assert_eq!(stale.first().unwrap(), "gone3");
-        assert_eq!(order.last().unwrap(), "mid", "还在桌面上的名字永远保留");
-
-        // 新出现的名字追加到末尾，不影响排序
-        let kept = merge_virtual_order(&mut order, &cur(&["on", "mid", "new"]));
-        assert_eq!(kept, vec!["on".to_string(), "mid".to_string(), "new".to_string()]);
-        assert_eq!(order.last().unwrap(), "new");
-    }
-
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn manual_policy_accepts_an_initial_request_without_displacing_an_extension() {
@@ -1538,28 +1334,6 @@ mod tests {
         assert_eq!(privacy_status(&w, now).state, PrivacyState::On);
         w.set_privacy(1, false, now);
         assert_eq!(privacy_status(&w, now).state, PrivacyState::Off);
-    }
-
-    /// 报给控制端的 saver 标志就是「加屏按钮禁不禁用」的依据：隔离模式 false、屏保 true
-    #[cfg(windows)]
-    #[test]
-    fn privacy_reports_the_method_so_the_controller_can_guard_add_display() {
-        let now = Instant::now();
-        let mut w = desktop(PrivacyPolicy::Manual);
-        w.set_privacy(1, true, now);
-        w.on = true;
-        assert_eq!(privacy_status(&w, now).state, PrivacyState::On);
-        assert!(!privacy_status(&w, now).saver, "隔离模式：加屏照常可用");
-        w.set_privacy(1, false, now);
-
-        let mut w = desktop(PrivacyPolicy::Manual);
-        w.saver = true;
-        w.set_privacy(1, true, now);
-        w.on = true;
-        assert_eq!(privacy_status(&w, now).state, PrivacyState::On);
-        assert!(privacy_status(&w, now).saver, "屏保防窥期间：控制端禁用加屏");
-        w.set_privacy(1, false, now);
-        assert!(privacy_status(&w, now).saver, "关掉后报配置所选方式");
     }
 
     #[cfg(windows)]
@@ -1775,5 +1549,55 @@ mod tests {
         assert!(!sessions().contains_key(&9001));
         assert!(sessions().contains_key(&9002));
         drop(b);
+    }
+
+    /// 报给控制端的 saver 标志就是「加屏按钮禁不禁用」的依据：隔离模式 false、屏保 true
+    #[cfg(windows)]
+    #[test]
+    fn privacy_reports_the_method_so_the_controller_can_guard_add_display() {
+        let now = Instant::now();
+        let mut w = desktop(PrivacyPolicy::Manual);
+        w.set_privacy(1, true, now);
+        w.on = true;
+        assert_eq!(privacy_status(&w, now).state, PrivacyState::On);
+        assert!(!privacy_status(&w, now).saver, "隔离模式：加屏照常可用");
+        w.set_privacy(1, false, now);
+
+        let mut w = desktop(PrivacyPolicy::Manual);
+        w.saver = true;
+        w.set_privacy(1, true, now);
+        w.on = true;
+        assert_eq!(privacy_status(&w, now).state, PrivacyState::On);
+        assert!(privacy_status(&w, now).saver, "屏保防窥期间：控制端禁用加屏");
+        w.set_privacy(1, false, now);
+        assert!(privacy_status(&w, now).saver, "关掉后报配置所选方式");
+    }
+
+    /// 历史顺序里消失的名字攒太多就丢最早的，还在桌面上的一个都不动
+    #[cfg(windows)]
+    #[test]
+    fn stale_names_in_the_virtual_order_are_dropped_oldest_first() {
+        let cur = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // 桌面上 2 块，历史里堆了 ORDER_KEEP + 3 个消失的名字：丢最早的 3 个
+        let mut order = (0..ORDER_KEEP + 3).map(|i| format!("gone{i}")).collect::<Vec<_>>();
+        order.push("on".into());
+        order.push("mid".into());
+        let kept = merge_virtual_order(&mut order, &cur(&["on", "mid"]));
+        assert_eq!(kept, vec!["on".to_string(), "mid".to_string()]);
+        // 消失的名字最多留 ORDER_KEEP 个，还是按第一次出现的顺序
+        let stale: Vec<String> = order
+            .iter()
+            .filter(|n| n.starts_with("gone"))
+            .cloned()
+            .collect();
+        assert_eq!(stale.len(), ORDER_KEEP);
+        assert_eq!(stale.first().unwrap(), "gone3");
+        assert_eq!(order.last().unwrap(), "mid", "还在桌面上的名字永远保留");
+
+        // 新出现的名字追加到末尾，不影响排序
+        let kept = merge_virtual_order(&mut order, &cur(&["on", "mid", "new"]));
+        assert_eq!(kept, vec!["on".to_string(), "mid".to_string(), "new".to_string()]);
+        assert_eq!(order.last().unwrap(), "new");
     }
 }

@@ -2826,6 +2826,7 @@ mod tests {
             auto_privacy: true,
             auto_host_mute: true,
             view_style: Some(crate::devices::ViewStyle::Native { percent: 75 }),
+            virtual_layout: Vec::new(),
             virtual_display: Some(airhand_proto::session::VirtualDisplaySettings {
                 scale: 125,
                 ..Default::default()

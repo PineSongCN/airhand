@@ -361,6 +361,7 @@ mod tests {
             height: 1080,
             primary: true,
             virtual_display: false,
+            layout_index: None,
         }
     }
 

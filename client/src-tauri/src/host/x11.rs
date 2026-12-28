@@ -121,6 +121,7 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
             height: m.height as u32,
             primary: m.primary,
             virtual_display: false,
+            layout_index: None,
         })
         .collect())
 }

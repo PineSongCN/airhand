@@ -28,7 +28,7 @@ use airhand_proto::files::{FileError, FilePanelEvent, FilePanelRequest};
 use airhand_proto::handshake::{ExtensionPosition, ExtensionResolution, SessionMode};
 use airhand_proto::session::{
     ByeReason, CameraState, DisplayInfo, ExtensionState, HostHello, HostMsg, InputEvent, MicState,
-    Notice, PrivacyState, QualitySettings, StreamView, VirtualDisplayAction, stricter_short,
+    Notice, PrivacyState, QualitySettings, StreamView, stricter_short,
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -211,6 +211,7 @@ pub(super) fn fallback_display() -> DisplayInfo {
         height: 1,
         primary: true,
         virtual_display: false,
+        layout_index: None,
     }
 }
 
@@ -370,8 +371,6 @@ struct Desktop {
     /// 防窥模式的状态变了、改过显示设置
     privacy_changes: watch::Receiver<Privacy>,
     display_changes: watch::Receiver<u64>,
-    /// 异步补屏失败的原因（管理线程报上来的，同步校验失败在请求处理处直接回）
-    virtual_failures: watch::Receiver<Option<(Option<u64>, VirtualDisplayAction, String)>>,
     /// 告诉过控制端的防窥状态（一样的不再发）
     privacy_sent: Option<Privacy>,
     extension_sent: Option<(
@@ -382,6 +381,10 @@ struct Desktop {
     )>,
     #[cfg(windows)]
     virtual_sent: Option<airhand_proto::session::VirtualDisplayStatus>,
+    /// 告诉过控制端的显式布局（一样的不再发）。也是「控制端已经收到 VirtualLayout 能力」的凭据：
+    /// 没发过之前控制端不会发 `ControllerMsg::VirtualLayout`
+    #[cfg(windows)]
+    layout_sent: Option<airhand_proto::session::VirtualLayoutStatus>,
     extended_view: ExtendedView,
     /// 控制端在握手里带的重连状态。它和本机的自动防窥策略都要等到确认握手才执行。
     privacy_at_start: bool,
@@ -461,8 +464,6 @@ enum Tick {
     MicCheck,
     /// 防窥模式的状态变了
     Privacy,
-    /// 异步补屏失败了：把具体原因告诉控制端
-    VirtualDisplayFailed,
     /// 该看看是不是走 Wi-Fi、AWDL 开着了（macOS）
     Awdl,
     /// 这台电脑能不能接手柄变了（插不上、又插上了）
@@ -534,12 +535,13 @@ impl Desktop {
             },
             privacy_changes: screens.privacy_changes(),
             display_changes: screens.display_changes(),
-            virtual_failures: screens.failures(),
             screens,
             privacy_sent: None,
             extension_sent: None,
             #[cfg(windows)]
             virtual_sent: None,
+            #[cfg(windows)]
+            layout_sent: None,
             extended_view: ExtendedView::default(),
             privacy_at_start: false,
             wake_deferred: false,
@@ -592,7 +594,11 @@ impl Desktop {
     fn send_display_status(&mut self, state: Option<ExtensionState>) -> Result<()> {
         #[cfg(windows)]
         if self.identity.is_none() && !self.view_only {
-            let status = self.screens.virtual_display(self.extension.is_some());
+            let (layout, status) = self.screens.display_status(self.extension.is_some());
+            if layout != self.layout_sent {
+                self.out.send(&HostMsg::VirtualLayout(layout.clone()))?;
+                self.layout_sent = layout;
+            }
             if status != self.virtual_sent {
                 self.out.send(&HostMsg::VirtualDisplay(status))?;
                 self.virtual_sent = status;
@@ -974,6 +980,7 @@ impl Desktop {
             #[cfg(windows)]
             {
                 self.virtual_sent = None;
+                self.layout_sent = None;
             }
             self.screens.release_control();
         }
@@ -1407,24 +1414,14 @@ impl Platform for Desktop {
                         .configure_virtual_display(self.extension.is_some(), _settings);
                 }
             }
-            // 显式布局（`ControllerMsg::VirtualLayout` n(24)）：本机还没有声明式引擎，收到就忽略
-            Request::VirtualLayout(_) => {}
-            Request::AddVirtualDisplay => {
-                // 控制端在 tab 上点“+”时才会发这个（无屏时由被控端自动补屏，不再靠控制端发命令）：
-                // 同步加不上就把原因回给发起的会话，别让它白等超时
-                if let Err(detail) = self.screens.add_virtual_display() {
-                    self.out.send(&notice(Notice::VirtualDisplayFailed {
-                        detail,
-                        action: VirtualDisplayAction::Add,
-                    }))?;
-                }
-            }
-            Request::RemoveVirtualDisplay(index) => {
-                if let Err(detail) = self.screens.remove_virtual_display(index) {
-                    self.out.send(&notice(Notice::VirtualDisplayFailed {
-                        detail,
-                        action: VirtualDisplayAction::Remove,
-                    }))?;
+            Request::VirtualLayout(_monitors) => {
+                #[cfg(windows)]
+                if self.layout_sent.is_some()
+                    && self.identity.is_none()
+                    && !self.view_only
+                    && self.extension.is_none()
+                {
+                    self.screens.configure_layout(_monitors);
                 }
             }
             // 终端会话的请求由会话自己处理（见 airhand_link::host::terminal），到不了这里
@@ -1566,9 +1563,6 @@ impl Platform for Desktop {
             _ = self.file_tray.changed(), if self.files.is_some() => Tick::FilePanel,
             _ = self.mic.tick.tick(), if self.mic.missing() => Tick::MicCheck,
             _ = self.privacy_changes.changed(), if self.identity.is_none() && !self.view_only && self.extension.is_none() => Tick::Privacy,
-            // 异步补屏失败：把被控端的具体原因回给控制端，别让它只等超时。
-            // 只看不给操作的会话（view_only）不加屏也不需要知道补屏失败
-            _ = self.virtual_failures.changed(), if !self.view_only => Tick::VirtualDisplayFailed,
             // 虚拟显示器改了显示设置：马上重新列出显示器，不等定时检查
             _ = self.display_changes.changed() => Tick::Displays,
             () = awdl_due(&mut self.awdl_tick) => Tick::Awdl,
@@ -1708,16 +1702,6 @@ impl Platform for Desktop {
                 self.send_privacy()?;
                 self.sync_annotations(false)?;
             }
-            Tick::VirtualDisplayFailed => {
-                // 失败可能属于别的会话的加屏请求：只转给发起的那个会话；
-                // 拓扑维护失败没有具体请求（sid 为 None），广播
-                if let Some((sid, action, detail)) = self.virtual_failures.borrow_and_update().clone()
-                    && sid.is_none_or(|s| s == self.session_id)
-                {
-                    self.out
-                        .send(&notice(Notice::VirtualDisplayFailed { detail, action }))?;
-                }
-            }
             Tick::Gamepad => {
                 let status = self.gamepad_changes.borrow_and_update().clone();
                 self.send_gamepad(status)?;
@@ -1804,6 +1788,7 @@ mod tests {
             height: h,
             primary: index == 0,
             virtual_display: false,
+            layout_index: None,
         }
     }
 
