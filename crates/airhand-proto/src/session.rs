@@ -829,24 +829,6 @@ pub enum Notice {
     /// 会话开始时是这样就发一次（重启之前不会变）
     #[n(8)]
     WindowsToGo,
-    /// 加 / 关虚拟显示器没成功（被控端没装驱动、权限不够、到上限了、或者不是虚拟显示器）。
-    /// `detail` 是排查用的技术信息：英文。`action` 说明这次是加还是关，控制端据此放开按钮
-    #[n(9)]
-    VirtualDisplayFailed {
-        #[n(0)]
-        detail: String,
-        #[n(1)]
-        action: VirtualDisplayAction,
-    },
-}
-
-/// [`Notice::VirtualDisplayFailed`] 的 `action`：这次是加还是关虚拟显示器
-#[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VirtualDisplayAction {
-    #[n(0)]
-    Add,
-    #[n(1)]
-    Remove,
 }
 
 open_enum! {
@@ -957,8 +939,8 @@ pub struct HostHello {
     /// 只能看一个
     #[cbor(n(10), default)]
     pub streams: u8,
-    /// 这台被控端最多能同时有几块虚拟显示器（0 = 不能加，见 [`ControllerMsg::AddVirtualDisplay`]）。
-    /// 旧版本没有这个字段（默认 0），界面也就不显示新增按钮
+    /// 这台被控端最多能同时有几块虚拟显示器（0 = 不能加，布局见 [`ControllerMsg::VirtualLayout`]）。
+    /// 旧版本没有这个字段（默认 0），界面也就不显示新增按钮。被控端装的是不支持布局的老驱动时也是 0
     #[cbor(n(11), default)]
     pub max_virtual_displays: u8,
 }
@@ -1061,6 +1043,15 @@ pub struct DisplayInfo {
     #[cbor(n(7), default)]
     #[serde(rename = "virtual", default)]
     pub virtual_display: bool,
+    /// 这一块在对方布局列表（[`VirtualLayoutStatus::monitors`]）里的序号。只有被控端支持声明式
+    /// 布局、且这一轮的每一块都能确认独占输出时才有；旧版本没有这个字段，`None`。
+    ///
+    /// 控制端加减屏都要把「显示器」对回「布局里的那一条」，只能靠这个序号：布局是依次贴到桌面
+    /// 最外侧摆的（见 host 的 `ExtensionLayout::origin`），所以桌面坐标序只在 `right` / `below`
+    /// 下恰好等于布局序，`left` / `above` 下正好相反，混合位置时两者都不成立
+    #[cbor(n(8), skip_if = "Option::is_none")]
+    #[serde(rename = "layoutIndex", default, skip_serializing_if = "Option::is_none")]
+    pub layout_index: Option<u8>,
 }
 
 open_enum! {
@@ -1259,20 +1250,6 @@ pub enum ControllerMsg {
     /// 只在收到 VirtualLayout 能力后发。整体替换本轮布局，不改变防窥开关。
     #[n(24)]
     VirtualLayout(#[n(0)] Vec<VirtualMonitor>),
-    /// 请被控端加一块虚拟显示器：没接显示器（或显示器关了电源）时补屏，也可以手动多开一块。
-    /// 被控端不支持、或者已经到上限时不会加，并以 `VirtualDisplayFailed` 回原因
-    /// （能加几块在握手的 `max_virtual_displays` 里说了）
-    #[n(-1)]
-    AddVirtualDisplay,
-    /// 请被控端把这个会话加的虚拟显示器还回去一块。`index` 是控制端看到的显示器序号，
-    /// 只用于日志对账：被控端只记“这个会话加了几块”、不记具体是哪几块（虚拟显示器的
-    /// 名字会被 Windows 重排），实际还的是该会话自己的一次加屏。会话已结束、或这个
-    /// 会话没有可还的加屏时，以 `VirtualDisplayFailed` 回原因
-    #[n(-2)]
-    RemoveVirtualDisplay {
-        #[n(0)]
-        index: u8,
-    },
     /// 文件面板的开和关（见 [`crate::files`]）。不认识的（对方版本新增的）是 `None`：跳过
     #[n(-3)]
     FilePanel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FilePanelRequest>),
@@ -1321,8 +1298,6 @@ impl ControllerMsg {
             | Self::PositionExtension(_)
             | Self::VirtualDisplay(_)
             | Self::VirtualLayout(_)
-            | Self::AddVirtualDisplay
-            | Self::RemoveVirtualDisplay { .. }
             | Self::Terminal(_)
             | Self::FilePanel(_)
             | Self::Unlock { .. } => SessionLane::Control,
@@ -2176,5 +2151,43 @@ mod tests {
             serde_json::from_value::<StreamView>(json!({ "display": 2 })).unwrap(),
             StreamView::display(2)
         );
+    }
+
+    /// 布局序号：没布局时字节里不能多出空位（否则和旧版被控端对不上），报了要原样回来，
+    /// JSON 名跟控制端约定的是 `layoutIndex`
+    #[test]
+    fn display_layout_index_is_absent_until_the_host_reports_one() {
+        use serde_json::json;
+        let d = DisplayInfo {
+            index: 2,
+            name: "V1".into(),
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1080,
+            primary: false,
+            virtual_display: true,
+            layout_index: None,
+        };
+        // 旧版被控端的字节就长这样：n(8) 整位不写
+        let plain = minicbor::to_vec(&d).unwrap();
+        assert_eq!(minicbor::decode::<DisplayInfo>(&plain).unwrap(), d);
+
+        let mut reported = d.clone();
+        reported.layout_index = Some(1);
+        let with = minicbor::to_vec(&reported).unwrap();
+        assert!(with.len() > plain.len(), "报了序号就该多占字节");
+        assert_eq!(minicbor::decode::<DisplayInfo>(&with).unwrap(), reported);
+
+        assert_eq!(
+            serde_json::to_value(&reported).unwrap(),
+            json!({
+                "index": 2, "name": "V1", "x": 1920, "y": 0,
+                "width": 2560, "height": 1080, "primary": false,
+                "virtual": true, "layoutIndex": 1,
+            })
+        );
+        // 没报序号时 JSON 里整项缺席（与 `AppWindow::frame`、`caps_lock` 同一个口径）
+        assert!(serde_json::to_value(&d).unwrap().get("layoutIndex").is_none());
     }
 }

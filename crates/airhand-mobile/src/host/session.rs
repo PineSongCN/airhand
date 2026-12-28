@@ -291,8 +291,6 @@ impl Platform for Phone {
             | Request::PositionExtension(_)
             | Request::VirtualDisplay(_)
             | Request::VirtualLayout(_)
-            | Request::AddVirtualDisplay
-            | Request::RemoveVirtualDisplay(_)
             | Request::HostMute(_)
             | Request::Annotate { .. } => {}
             // 手机被控端不能远程解锁锁屏：解锁是 Windows 工作站的功能，手机没有锁屏可解，什么也不做

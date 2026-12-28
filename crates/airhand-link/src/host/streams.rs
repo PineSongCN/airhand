@@ -319,8 +319,6 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             }
             Request::VirtualLayout(monitors)
         }
-        ControllerMsg::AddVirtualDisplay => Request::AddVirtualDisplay,
-        ControllerMsg::RemoveVirtualDisplay { index } => Request::RemoveVirtualDisplay(index),
         ControllerMsg::Terminal(Some(t)) => Request::Terminal(t),
         ControllerMsg::FilePanel(Some(p)) => Request::FilePanel(p),
         ControllerMsg::Unlock {
