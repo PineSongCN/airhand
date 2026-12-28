@@ -235,6 +235,7 @@ RemoteDesktop v2 授予鼠标权限、每路流都有唯一 `mapping_id` 时，A
 
 ### 虚拟显示器、防窥模式、不熄屏
 
+- **多块虚拟屏**（#115，Windows）：已确认的普通桌面收到了 `HostMsg::VirtualLayout` 能力后才可请求整组 `ControllerMsg::VirtualLayout`，空列表恢复自动模式。仅支持有独立交换链线程的 MttVDD 26.12.3 及以上。所有输出共用一个驱动设备和模式表，`topology.rs` 按 CCD 目标排序、保留本机屏和镜像关系、为每块虚拟屏分配独立源，一次提交位置和尺寸，逐屏验证后设置 DPI。管理线程在隔离时不重启驱动。显式布局不接管会话的视图，仍由普通多屏逻辑选流，不与无线扩展屏共用
 - **防窥策略**（Windows、macOS）：被控端读取 `privacy_mode`（禁止优先）和 `privacy_on_start`（默认关）。`host/ending.rs` 区分普通桌面和其他会话，断线等重连期间仍算同一轮。握手确认后，`host/virtual_display` 在同一把锁内登记桌面会话、应用策略：手动模式沿用握手的 `privacy`，自动模式只在首个桌面尝试开启，后续桌面仅接着持有已开启的防窥，不覆盖手动关闭或失败。连接时不抢占扩展屏。控制端收到的仍是实际状态 `HostMsg::Privacy`，不是策略
 - **不熄屏**（`client/src-tauri/src/host/power.rs`）：有会话时被控端要两个电源请求（`PowerRequestDisplayRequired` + `PowerRequestSystemRequired`），最后一个会话结束时放开；会话开始时屏幕熄着就叫醒它（物理屏幕隔离不叫，隐私屏保盖好后再叫）。熄屏后桌面不刷新，现代待机的电脑熄屏就待机、断网。合盖、按电源键这些用户自己让电脑睡眠的，电源请求挡不住
 - **MacBook 熄屏后合盖**（[#102](https://github.com/sqlpxc/airhand/issues/102)、[#339](https://github.com/sqlpxc/airhand/issues/339)，`host/virtual_display/mac/lid.rs`）：内建屏熄灭后，WindowServer 把预备镜像切成主屏时可能卡住。开着“不自动睡眠”、接着电源、只有内建屏和它的预备镜像时，用 `NSWorkspace` 通知和内建屏的 `CGDisplayIsAsleep` 记录亮灭。熄屏时 `CGDisplayMirrorsDisplay` 可能返回 0，此时保留已确认的这对屏的合盖监听，不重设镜像。IOKit 合盖通知在独立队列上处理，不等两秒轮询，也不在合盖时同步问 WindowServer。确认已熄屏、仍接着电源且没有会话时，只请求唤醒一次，不保持常亮。虚拟屏在熄屏后仍可能报告自己醒着，所以没有会话时 `ModeWatch` 暂停检查和切换分辨率，等控制端连入再继续
@@ -392,7 +393,7 @@ RemoteDesktop v2 授予鼠标权限、每路流都有唯一 `mapping_id` 时，A
 
 ## 磁盘上的文件
 
-- 设置、本机的控制码、我的设备保存在 `config.toml` 里（见[配置文件](usage.zh-CN.md#配置文件)）。主窗口大小和主页背景由托盘进程按用户保存，不经过被控端服务。主页背景与防窥图片不共用。日志从不写文件：写到 stderr，Windows 服务写到 `OutputDebugString`
+- 设置、本机的控制码、我的设备保存在 `config.toml` 里（见[配置文件](usage.zh-CN.md#配置文件)）。主窗口大小、悬浮条偏好和主页背景由托盘进程按用户保存，不经过被控端服务。主页背景与防窥图片不共用。日志从不写文件：写到 stderr，Windows 服务写到 `OutputDebugString`
 - 控制台没打开时**不创建 WebView**（被控端用不到它）。在 Mac 上主动接收文件时，临时目录和恢复记录只用于未完成的传输
 - 单实例锁用的是内核对象而不是锁文件：Windows 是命名互斥量，Linux 是抽象命名空间的 Unix 套接字，macOS 是登记在 bootstrap 服务里的 Mach 端口名
 - 控制台的 WebView 需要数据目录：放在临时目录下的随机子目录，开启隐私模式（不保存 Cookie 和缓存），关闭窗口或退出程序时删除；进程被强制结束时，下次启动会清理残留。macOS 的 WKWebView 不需要数据目录，隐私模式下不保存网页数据

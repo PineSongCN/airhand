@@ -17,6 +17,7 @@ import type { MediaView, ViewOutput } from "./console";
 import type { LocalFiles } from "./files";
 import type { Lang } from "./i18n";
 import type { ThemePref } from "./theme";
+import type { ToolbarPreferences } from "./toolbar";
 import type { VisibilityWindow } from "./visibility";
 import type { Wallpaper } from "./wallpaper";
 
@@ -397,7 +398,7 @@ export interface SavedDevice {
   quality: QualitySettings | null;
   /** 上次用的鼠标模式；没有（自动、之前的版本、网页版刚记下的）就是自动 */
   mouse?: MouseMode | null;
-  /** 操作这台 Mac 时互换物理 Ctrl 和 Command 键，默认关闭 */
+  /** 操作这台电脑时互换物理 Ctrl 和 Command 键，默认关闭 */
   swapCtrlCommand?: boolean;
   /** 新建远程桌面时请求防窥。实际状态、是否允许和防窥方式仍由对方决定。 */
   autoPrivacy?: boolean;
@@ -407,6 +408,7 @@ export interface SavedDevice {
   viewStyle?: { mode: "localFit" } | { mode: "native"; percent: number } | null;
   /** 用户在普通桌面应用的虚拟屏设置，不是 Windows 读回的实际值。 */
   virtualDisplay?: VirtualDisplaySettings | null;
+  virtualLayout?: VirtualMonitor[];
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
   hostKey: string | null;
 }
@@ -446,6 +448,17 @@ export interface VirtualDisplayStatus extends ExtensionResolution {
   settings: VirtualDisplaySettings;
   state: "prepared" | "applying" | "ready" | "deferred" | "failed" | "scaleFailed" | "shared";
   scale: number;
+}
+
+export interface VirtualMonitor {
+  settings: VirtualDisplaySettings;
+  position: ExtensionPosition;
+}
+
+export interface VirtualLayoutStatus {
+  monitors: VirtualMonitor[];
+  state: VirtualDisplayStatus["state"];
+  actual: VirtualDisplayStatus[];
 }
 
 export type RoutePolicy = "auto" | "preferDirect" | "relayOnly";
@@ -640,6 +653,7 @@ export type SessionEvent =
   | { type: "annotation"; generation: number }
   | { type: "viewOnly"; on: boolean; locked: boolean }
   | { type: "virtualDisplay"; status: VirtualDisplayStatus | null }
+  | { type: "virtualLayout"; status: VirtualLayoutStatus | null }
   /** 被控端的防窥模式：会话开始时一次，之后有变化再来；对方不支持（Linux、手机、版本旧）时没有。detail：没能打开的原因 */
   | { type: "privacy"; state: PrivacyState; detail: string | null }
   | { type: "extension"; state: ExtensionState; landscape?: boolean; shared?: boolean; position?: ExtensionPosition }
@@ -722,6 +736,7 @@ export type Command =
   | { cmd: "orientExtension"; sid: number; landscape: boolean }
   | { cmd: "positionExtension"; sid: number; position: ExtensionPosition }
   | { cmd: "virtualDisplay"; sid: number; settings: VirtualDisplaySettings }
+  | { cmd: "virtualLayout"; sid: number; monitors: VirtualMonitor[] }
   /** 打开 / 关闭本机的麦克风（打开之后 Worker 把编好的声音包发给控制端服务，见 media.ts 的 micMessage） */
   | { cmd: "mic"; sid: number; enabled: boolean }
   | { cmd: "camera"; sid: number; generation: number }
@@ -807,9 +822,8 @@ export interface Backend {
   /** 主页背景只保存在当前设备（桌面版按登录用户，网页版按浏览器）。 */
   loadWallpaper(): Promise<Wallpaper>;
   saveWallpaper(value: Wallpaper): Promise<void>;
-  /** 桌面版在 config.toml 里记住软件光标开关；网页版由 store 写入浏览器存储。 */
-  saveSoftwareCursor?(on: boolean): Promise<void>;
   savePlayRemoteSound?(on: boolean): Promise<void>;
+  saveToolbar?(toolbar: ToolbarPreferences): Promise<void>;
   /** 语言被切换（包括在托盘菜单里切换） */
   onLangChanged(cb: (lang: Lang) => void): () => void;
   /** 让窗口全屏（桌面版；网页版只有网页全屏，什么也不做） */

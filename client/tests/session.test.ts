@@ -7,7 +7,7 @@ import { ConnectionAttempt } from "../src/lib/connection-attempt.ts";
 import { bestCodec, codecUsable, decoderSupport } from "../src/lib/codec.ts";
 import { rivVideoMask } from "../src/lib/riv.ts";
 import { ApplicationWindow } from "../src/lib/application-window.ts";
-import { extensionResolution, oriented } from "../src/lib/connection-form.ts";
+import { extensionResolution, oriented, validVirtualLayout } from "../src/lib/connection-form.ts";
 import { renderPlan } from "../src/lib/enhance.ts";
 import { fitSize, stricter, viewMaxShort } from "../src/lib/fit.ts";
 import * as media from "../src/lib/media.ts";
@@ -15,6 +15,7 @@ import { hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
 import { RemoteInput } from "../src/lib/input.ts";
 import { LocalCursor } from "../src/lib/cursor.ts";
 import { sameDevice } from "../src/lib/devices.ts";
+import { TOOLBAR_EDGES } from "../src/lib/toolbar.ts";
 
 /** 沙箱里建的对象原型不同，按 JSON 比较 */
 const plain = (v: unknown) => JSON.parse(JSON.stringify(v));
@@ -61,6 +62,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
   const timers: (() => void)[] = [];
   const storeState: any = { enhance: "off", ...decoderSupport(["h264", "h265"], []), softwareCursor: false, playRemoteSound: true };
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, ConnectionAttempt, ApplicationWindow, oriented, extensionResolution,
+    validVirtualLayout, OS: "win",
     t: (key: string) => key,
     watchLocalScreen(cb: typeof screenChanged) {
       screenChanged = cb;
@@ -89,6 +91,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
       command: async (c: any) => {
         calls.push(
           c.cmd === "settings" || c.cmd === "virtualDisplay" ? [c.cmd, c.sid, c.settings]
+          : c.cmd === "virtualLayout" ? [c.cmd, c.sid, plain(c.monitors)]
           : c.cmd === "mic" || c.cmd === "audio" ? [c.cmd, c.sid, c.enabled]
           : c.cmd === "camera" ? [c.cmd, c.sid, c.generation]
           : c.cmd === "annotate" ? [c.cmd, c.sid, c.generation, plain(c.action)]
@@ -953,9 +956,9 @@ function loadStore(prefs: Map<string, string>, extra: object = {}) {
     .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
   return vm.runInNewContext(stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nstore", {
     decoderSupport,
-    DEFAULT_PRESET: "balanced", TOOLBAR_EDGES: [], ENHANCE_LEVELS: [], SCROLL_STYLES: [],
+    DEFAULT_PRESET: "balanced", TOOLBAR_EDGES, ENHANCE_LEVELS: [], SCROLL_STYLES: [],
     localStorage: { getItem: (k: string) => prefs.get(k), setItem: (k: string, v: string) => prefs.set(k, v) },
-    api: {}, ...extra,
+    api: {}, OS: "linux", ...extra,
   });
 }
 
@@ -981,6 +984,43 @@ test("选路偏好保存在控制端，未知值回退到自动", () => {
   }
   prefs.set("airhand.route", "invalid");
   assert.equal(load().get().route, "auto");
+});
+
+test("悬浮条默认在顶部自动隐藏，固定和位置一同保存，桌面版不依赖浏览器存储", async () => {
+  const prefs = new Map<string, string>();
+  const web = loadStore(prefs);
+  assert.deepEqual(plain(web.get().toolbar), { edge: "top", pinned: false });
+  await web.setToolbar({ edge: "bottom" });
+  await web.setToolbar({ pinned: true });
+  assert.deepEqual(plain(loadStore(prefs).get().toolbar), { edge: "bottom", pinned: true });
+  const saved: unknown[] = [];
+  const desktop = loadStore(prefs, {
+    __AIRHAND_TOOLBAR__: { edge: "left", pinned: false },
+    api: { kind: "desktop", async saveToolbar(value: unknown) { saved.push(plain(value)); } },
+  });
+  await desktop.setToolbar({ pinned: true });
+  await desktop.setToolbar({ pinned: true });
+  await desktop.setToolbar({ edge: "right" });
+  await desktop.setToolbar({ pinned: false });
+  assert.deepEqual(saved, [
+    { edge: "left", pinned: true }, { edge: "right", pinned: true }, { edge: "right", pinned: false },
+  ]);
+  assert.deepEqual(plain(loadStore(prefs).get().toolbar), { edge: "bottom", pinned: true });
+  prefs.set("airhand.toolbarEdge", "invalid");
+  assert.equal(loadStore(prefs).get().toolbar.edge, "top");
+});
+
+test("无法保存时本次仍可固定，过期的写入失败不影响之后的选择", async () => {
+  const prefs = new Map<string, string>();
+  const web = loadStore(prefs, { localStorage: undefined });
+  await web.setToolbar({ pinned: true });
+  assert.equal(web.get().toolbar.pinned, true);
+  assert.equal(web.get().toolbarSaveFailed, true);
+  const desktop = loadStore(prefs, {
+    api: { kind: "desktop", async saveToolbar({ pinned }: { pinned: boolean }) { if (pinned) throw Error("read-only"); } },
+  });
+  await Promise.all([desktop.setToolbar({ pinned: true }), desktop.setToolbar({ pinned: false })]);
+  assert.equal(desktop.get().toolbarSaveFailed, false);
 });
 
 test("连接时播放远程声音默认开启，桌面配置和浏览器存储互不影响", () => {
@@ -1047,30 +1087,88 @@ test("关闭默认播放：握手和切到前台均不订阅，临时打开只�
   s.dispose();
 });
 
-test("软件光标默认关闭，浏览器和桌面版分别保存，切换立即刷新所有桌面会话", () => {
+test("只有 Windows 桌面版默认全屏时自行绘制光标，尊重配置和网页版旧偏好", () => {
   const prefs = new Map<string, string>();
-  const web = loadStore(prefs);
-  assert.equal(web.get().softwareCursor, false);
-  const refreshed: number[] = [];
-  for (const id of [1, 2]) {
-    web.add({ id, kind: "desktop", setVisible() {}, setForeground() {}, refreshCursor() { refreshed.push(id); } });
+  const desktop = (OS: string, override: boolean | null = null) =>
+    loadStore(prefs, { OS, api: { kind: "desktop" }, __AIRHAND_SOFTWARE_CURSOR__: override });
+  const web = () => loadStore(prefs, { OS: "win", api: { kind: "web" } });
+  assert.equal(web().get().softwareCursor, false);
+  assert.equal(desktop("win").get().softwareCursor, "fullscreen");
+  assert.equal(desktop("mac").get().softwareCursor, false);
+  assert.equal(desktop("linux").get().softwareCursor, false);
+  prefs.set("airhand.softwareCursor", "1");
+  assert.equal(web().get().softwareCursor, true);
+  assert.equal(desktop("win").get().softwareCursor, "fullscreen");
+  assert.equal(desktop("win", false).get().softwareCursor, false);
+  assert.equal(desktop("win", true).get().softwareCursor, true);
+  assert.equal(desktop("mac", true).get().softwareCursor, true);
+});
+
+test("切换窗口全屏时同步刷新当前会话，不等下一帧或远端光标", () => {
+  const st = loadStore(new Map(), { OS: "win", api: { kind: "desktop" } });
+  const refreshed: unknown[] = [];
+  for (const id of ["a", "b"]) {
+    st.add({ id, kind: "desktop", setVisible() {}, setForeground() {}, refreshCursor() { refreshed.push([id, st.get().immersive]); } });
   }
-  web.setSoftwareCursor(true);
-  web.setSoftwareCursor(true);
-  assert.deepEqual(refreshed, [1, 2]);
-  assert.equal(loadStore(prefs).get().softwareCursor, true);
-  const saved: boolean[] = [];
-  const desktop = loadStore(prefs, {
-    __AIRHAND_SOFTWARE_CURSOR__: false,
-    api: { async saveSoftwareCursor(on: boolean) { saved.push(on); } },
-  });
-  assert.equal(desktop.get().softwareCursor, false, "桌面版优先读取配置而不是 localStorage");
-  desktop.setSoftwareCursor(true);
-  desktop.setSoftwareCursor(false);
-  assert.deepEqual(saved, [true, false]);
-  assert.equal(loadStore(prefs).get().softwareCursor, true);
-  web.setSoftwareCursor(false);
-  assert.equal(loadStore(prefs).get().softwareCursor, false);
+  st.setImmersive(true);
+  st.setImmersive(false);
+  assert.deepEqual(refreshed, [["b", true], ["b", false]]);
+});
+
+test("Mac 控制 Windows：开启互换后 ⌘C 发成 Ctrl+C，松开 ⌘ 时补齐漏报的 C 抬起", async (t) => {
+  const h = sessionHarness(async () => granted);
+  h.sandbox.OS = "mac";
+  t.mock.getter(globalThis, "navigator", () => ({ platform: "MacIntel" } as Navigator));
+  h.sandbox.RemoteInput = (await import(new URL("../src/lib/input.ts?mac-windows", import.meta.url).href)).RemoteInput;
+  const s = h.create("desktop");
+  await s.start();
+  h.event(windowsHello);
+  s.setInteractive(true);
+  assert.equal(s.canSwapCtrlCommand, true);
+  assert.equal(s.swapCtrlCommand, false);
+  const sent: string[] = [];
+  h.sandbox.api.command = async (c: any) => {
+    if (c.cmd === "input") for (const e of c.events) sent.push(`${e.code}${e.down ? "+" : "-"}`);
+  };
+  const key = (type: string, code: string) => s.screen.dispatchEvent(Object.assign(new Event(type), { code }));
+  const copy = async () => {
+    key("keydown", "MetaLeft");
+    key("keydown", "KeyC");
+    key("keyup", "MetaLeft");
+    await Promise.resolve();
+    return sent.splice(0);
+  };
+  s.setSwapCtrlCommand(true);
+  assert.deepEqual(await copy(), ["ControlLeft+", "KeyC+", "KeyC-", "ControlLeft-"]);
+  key("keydown", "ControlLeft");
+  key("keyup", "ControlLeft");
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), ["MetaLeft+", "MetaLeft-"]);
+  s.setSwapCtrlCommand(false);
+  assert.deepEqual(await copy(), ["MetaLeft+", "KeyC+", "KeyC-", "MetaLeft-"]);
+  s.dispose();
+});
+
+test("Ctrl / Command 互换按实际平台生效，不能把保存的偏好套给其他平台", () => {
+  const h = sessionHarness();
+  const s = h.create("desktop", undefined, { swapCtrlCommand: true });
+  assert.equal(s.input.shouldSwapCtrlCommand(), false, "还没收到 hello");
+  s.hostPlatform = "windows";
+  s.setSwapCtrlCommand(false);
+  assert.equal(s.swapCtrlCommand, true, "Windows 控制 Windows 不提供开关");
+  assert.equal(s.input.shouldSwapCtrlCommand(), false);
+  s.hostPlatform = "mac";
+  assert.equal(s.input.shouldSwapCtrlCommand(), true, "原有的 Windows 控制 Mac");
+  h.sandbox.OS = "mac";
+  s.hostPlatform = "windows";
+  assert.equal(s.input.shouldSwapCtrlCommand(), true);
+  const app = h.create("application", undefined, { swapCtrlCommand: true });
+  app.hostPlatform = "windows";
+  assert.equal(app.input.shouldSwapCtrlCommand(), false, "远程应用保留 Control");
+  for (const platform of ["linux", "android", "ios"]) {
+    s.hostPlatform = platform;
+    assert.equal(s.input.shouldSwapCtrlCommand(), false);
+  }
 });
 
 test("系统快捷键默认仅全屏，窗口接管只属于当前连接，不能操作时也不占用本机快捷键", () => {
@@ -1725,22 +1823,39 @@ test("光标画在画面里（对方拖动、缩放窗口）：默认照样显�
   assert.deepEqual(hidden, [false, false, false, false], "一直没有改发相对移动");
 });
 
-test("软件光标只替换自动和桌面模式的本机指针，主窗口和独立窗口一起生效，不要求对方画光标", () => {
+test("软件光标按主窗口和独立窗口各自的全屏状态切换，只替换自动和桌面模式的本机指针", () => {
   const { session: s, store, calls } = sessionHarness();
   const rendered: any[] = [];
   const input = (name: string) => ({
     mode: "auto", relative: false,
     cursor: { set(shape: string, software: boolean) { rendered.push([name, shape, software]); } },
   });
-  Object.assign(s, { input: input("main"), hostPlatform: "mac", cursorVisible: true });
-  s.popouts.set("B", { input: input("B") });
-  const check = (shape: string, software: boolean) => {
+  Object.assign(s, { input: input("main"), state: "live", hostPlatform: "mac", cursorVisible: true });
+  const popout = { fullscreen: false };
+  s.popouts.set("B", { input: input("B"), popout });
+  const check = (shape: string, main: boolean, other = main) => {
     s.refreshCursor();
-    assert.deepEqual(rendered.splice(0), [["main", shape, software], ["B", shape, software]]);
+    assert.deepEqual(rendered.splice(0), [["main", shape, main], ["B", shape, other]]);
   };
+  store.softwareCursor = "fullscreen";
+  store.immersive = false;
+  check("default", false);
+  store.immersive = true;
+  check("default", true, false);
+  popout.fullscreen = true;
+  check("default", true);
+  store.immersive = false;
+  check("default", false, true);
+  store.softwareCursor = false;
   check("default", false);
   store.softwareCursor = true;
   check("default", true);
+  s.annotating = true;
+  check("default", false);
+  s.annotating = false;
+  s.hostPlatform = "android";
+  check("default", false);
+  s.hostPlatform = "mac";
   assert.equal(s.effectiveSettings().drawCursor, undefined);
   s.cursorInFrame = true;
   store.localCursor = false;
@@ -1760,6 +1875,31 @@ test("软件光标只替换自动和桌面模式的本机指针，主窗口和�
   s.mode = "viewOnly";
   check("default", false);
   assert.deepEqual(calls, []);
+});
+
+test("后台会话断开或重连时，独立窗口不等主画面重新挂载就停用软件光标", async () => {
+  for (const retry of [false, true]) {
+    const h = sessionHarness(async () => granted);
+    const s = h.create("desktop", undefined, { mouse: "desktop" });
+    await s.start();
+    h.event(windowsHello);
+    s.setVisible(false);
+    const p = fakePopout(1280, 720);
+    p.fullscreen = true;
+    s.attachPopout("B", p);
+    const other = s.popouts.get("B").input;
+    const rendered: unknown[] = [];
+    other.cursor.set = (shape: unknown, software: boolean) => rendered.push([shape, software]);
+    h.store.softwareCursor = "fullscreen";
+    h.store.localCursor = false;
+    s.cursorInFrame = true;
+    s.refreshCursor();
+    assert.deepEqual(rendered.at(-1), ["none", true]);
+    h.event({ type: "closed", reason: { kind: retry ? "serverLost" : "kicked" }, retry });
+    assert.equal(other.interactive, false);
+    assert.deepEqual(rendered.at(-1), ["default", false]);
+    s.dispose();
+  }
 });
 
 test("手柄：对方说了能不能接、正在查看并可以操作时才交给这个会话；能接时发，接不了时按下按钮说一声为什么；震动交给手柄", () => {
@@ -2011,6 +2151,78 @@ const primary = { width: 0, height: 0, scale: 0, follow: false };
 const custom = { width: 2560, height: 1440, scale: 150, follow: false };
 const displayReport = (state: string, settings = primary) => ({
   type: "virtualDisplay", status: { settings, state, width: 1920, height: 1080, scale: 125 },
+});
+
+const twoDisplays = [
+  { position: "left", settings: custom },
+  { position: "right", settings: { ...custom, width: 1080, height: 1920, scale: 100 } },
+];
+const layoutReport = (state: string, monitors: typeof twoDisplays = []) => ({
+  type: "virtualLayout", status: { monitors, state, actual: [] },
+});
+
+test("虚拟屏布局需要独占普通桌面，早到的能力只恢复一次，不重放旧单屏设置", async () => {
+  const h = sessionHarness();
+  const s = h.create("desktop", undefined, { virtualDisplay: custom, virtualLayout: twoDisplays });
+  const sent = () => h.calls.filter(c => c[0] === "virtualLayout" || c[0] === "virtualDisplay");
+  const opening = s.start();
+  h.event(windowsHello);
+  h.event(layoutReport("shared"));
+  h.event(displayReport("shared"));
+  h.resolve();
+  await opening;
+  s.configureVirtualLayout([]);
+  assert.deepEqual(sent(), []);
+  h.event(layoutReport("prepared"));
+  h.event(displayReport("prepared"));
+  h.event(layoutReport("applying", twoDisplays));
+  h.event({ type: "virtualDisplay", status: null });
+  h.event(layoutReport("ready", twoDisplays));
+  h.event(layoutReport("scaleFailed", twoDisplays));
+  assert.deepEqual(sent(), [["virtualLayout", 7, twoDisplays]]);
+  h.event({ type: "closed", retry: true, reason: { kind: "serverLost" } });
+  assert.equal(s.virtualLayout, null);
+  const reconnect = s.start();
+  h.event(layoutReport("ready", twoDisplays));
+  h.resolve();
+  await reconnect;
+  h.event(windowsHello);
+  assert.equal(sent().length, 1);
+  const patches: object[] = [];
+  s.onDisplaySettingsChange = (p: object) => patches.push(plain(p));
+  s.configureVirtualLayout([]);
+  assert.deepEqual(patches, [{ virtualLayout: [] }]);
+  h.event(layoutReport("prepared"));
+  h.event(displayReport("prepared"));
+  assert.deepEqual(sent().slice(1), [["virtualLayout", 7, []], ["virtualDisplay", 7, custom]]);
+});
+
+test("旧端、仅观看、错误的布局和已撤回的能力都不能主动建屏，单屏跟随不打断多屏", async () => {
+  const h = sessionHarness(async () => granted);
+  const s = h.create("desktop", undefined, { virtualDisplay: { ...custom, follow: true } });
+  s.setForeground(true);
+  await s.start();
+  h.event(windowsHello);
+  h.event(displayReport("prepared"));
+  s.configureVirtualLayout(twoDisplays);
+  h.event(layoutReport("prepared"));
+  const old = h.screenChanged!;
+  s.configureVirtualLayout([...twoDisplays, ...twoDisplays, ...twoDisplays]);
+  s.configureVirtualLayout([{ ...twoDisplays[0], settings: { ...custom, follow: true } }]);
+  s.configureVirtualLayout([{ ...twoDisplays[0], settings: primary }]);
+  s.configureVirtualLayout([{ ...twoDisplays[0], settings: { ...custom, width: 8192, height: 4320 } }, twoDisplays[1]]);
+  assert.equal(h.calls.some(c => c[0] === "virtualLayout"), false);
+  s.configureVirtualLayout(twoDisplays);
+  old(custom);
+  h.event(layoutReport("ready", twoDisplays));
+  h.event({ type: "virtualLayout", status: null });
+  s.configureVirtualLayout([]);
+  h.event({ type: "viewOnly", on: true, locked: true });
+  h.event(layoutReport("prepared"));
+  s.configureVirtualLayout(twoDisplays);
+  assert.equal(s.virtualLayout, null);
+  assert.deepEqual(h.calls.filter(c => c[0] === "virtualLayout" || c[0] === "virtualDisplay"),
+    [["virtualLayout", 7, twoDisplays]]);
 });
 
 test("只记住用户应用的虚拟屏请求，重连等能力和独占权限，恢复一次，不用读回值覆盖", async () => {

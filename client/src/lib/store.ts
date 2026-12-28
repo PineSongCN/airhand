@@ -1,5 +1,5 @@
 // 全局状态：标签（主页 / 多屏总览 / 会话）、设置页、我的设备、本机（被控端）、服务器状态等。
-// 桌面版的"我的设备"、软件光标和播放声音偏好保存在 config.toml 里；画面增强、本地光标、滚屏方式、悬浮条位置是这台电脑自己显示的偏好，
+// 桌面版的"我的设备"、软件光标和播放声音偏好保存在 config.toml 里，悬浮条偏好按登录用户保存；画面增强、本地光标、滚屏方式
 // 和对方无关，存在 WebView / 浏览器的 localStorage 里；其余只在控制台打开期间有效。
 import { useCallback, useSyncExternalStore } from "react";
 import { api } from "./api";
@@ -8,11 +8,12 @@ import type { AppInfo, Codec, HostState, Problem, QualitySettings, Relay, RouteP
 import type { ExtensionChoice, ResolutionDraft } from "./connection-form";
 import { fmtCode, sameDevice } from "./devices";
 import { ENHANCE_LEVELS, type EnhanceLevel } from "./enhance";
+import { OS } from "./platform";
 import { SCROLL_STYLES, type ScrollStyle } from "./scroll-style";
 import { DEFAULT_PRESET, type PresetId } from "./presets";
 import type { DesktopMode, RemoteSession } from "./session";
 import type { TerminalSession } from "./terminal";
-import { TOOLBAR_EDGES, type ToolbarEdge } from "./toolbar";
+import { TOOLBAR_EDGES, type ToolbarPreferences } from "./toolbar";
 
 /** 一个标签里的连接：桌面（画面）或者终端（见 terminal.ts） */
 export type Session = RemoteSession | TerminalSession;
@@ -110,7 +111,8 @@ interface State {
   webDecoders: Codec[];
   nativeDecoders: Codec[];
   immersive: boolean;
-  toolbarEdge: ToolbarEdge;
+  toolbar: ToolbarPreferences;
+  toolbarSaveFailed: boolean;
   /** 发起会话和重连时读取；修改设置不会打断当前连接。 */
   route: RoutePolicy;
   /** 只在新建会话时读取，断线重连沿用会话内的选择。 */
@@ -123,8 +125,8 @@ interface State {
    * 关掉时只看画面里的。所有会话通用，默认打开（见 session.ts 的 applyCursor）
    */
   localCursor: boolean;
-  /** 在本机用图片代替系统指针，不改变发给对方的坐标或画质设置。 */
-  softwareCursor: boolean;
+  /** Windows 桌面版默认只在窗口全屏时绘制；旧配置中的显式选择优先。 */
+  softwareCursor: boolean | "fullscreen";
   /** 原始大小显示、画面比窗口大时画面怎么跟着指针移动（所有会话通用，见 scroll-style.ts） */
   scrollStyle: ScrollStyle;
 }
@@ -136,6 +138,7 @@ const SOFTWARE_CURSOR_KEY = "airhand.softwareCursor";
 const PLAY_REMOTE_SOUND_KEY = "airhand.playRemoteSound";
 const SCROLL_STYLE_KEY = "airhand.scrollStyle";
 const TOOLBAR_EDGE_KEY = "airhand.toolbarEdge";
+const TOOLBAR_PINNED_KEY = "airhand.toolbarPinned";
 const ROUTE_KEY = "airhand.route";
 
 function loadRoute(): RoutePolicy {
@@ -144,16 +147,6 @@ function loadRoute(): RoutePolicy {
     return v === "preferDirect" || v === "relayOnly" ? v : "auto";
   } catch {
     return "auto";
-  }
-}
-
-/** 没设置过或无法读取时，仍然从顶部唤出。 */
-function loadToolbarEdge(): ToolbarEdge {
-  try {
-    const v = globalThis.localStorage?.getItem(TOOLBAR_EDGE_KEY);
-    return TOOLBAR_EDGES.find((edge) => edge === v) ?? "top";
-  } catch {
-    return "top";
   }
 }
 
@@ -178,8 +171,9 @@ export function loadLocalCursor(): boolean {
 
 /** 桌面版的 WebView 是临时的，和外观一样从配置文件注入；网页版才读浏览器存储。 */
 const injected = globalThis as {
-  __AIRHAND_SOFTWARE_CURSOR__?: boolean;
+  __AIRHAND_SOFTWARE_CURSOR__?: boolean | null;
   __AIRHAND_PLAY_REMOTE_SOUND__?: boolean;
+  __AIRHAND_TOOLBAR__?: ToolbarPreferences;
   __AIRHAND_METAL_CODECS__?: unknown;
 };
 function loadToggle(key: string, saved: boolean | undefined, fallback: boolean): boolean {
@@ -190,6 +184,20 @@ function loadToggle(key: string, saved: boolean | undefined, fallback: boolean):
   } catch {
     return fallback;
   }
+}
+
+function loadToolbar(): ToolbarPreferences {
+  const saved = api.kind === "desktop" ? injected.__AIRHAND_TOOLBAR__ : undefined;
+  let edge: string | null | undefined = saved?.edge;
+  try {
+    edge ??= globalThis.localStorage?.getItem(TOOLBAR_EDGE_KEY);
+  } catch {
+    // 浏览器禁用了本地存储。
+  }
+  return {
+    edge: TOOLBAR_EDGES.find((e) => e === edge) ?? "top",
+    pinned: loadToggle(TOOLBAR_PINNED_KEY, saved?.pinned, false),
+  };
 }
 
 /** 滚屏方式的设置（读不到就是自动滚动） */
@@ -245,13 +253,16 @@ let state: State = {
   update: null,
   ...decoderSupport([], api.kind === "desktop" ? injected.__AIRHAND_METAL_CODECS__ : undefined),
   immersive: false,
-  toolbarEdge: loadToolbarEdge(),
+  toolbar: loadToolbar(),
+  toolbarSaveFailed: false,
   route: loadRoute(),
   playRemoteSound: loadToggle(PLAY_REMOTE_SOUND_KEY, injected.__AIRHAND_PLAY_REMOTE_SOUND__, true),
   soundSaveFailed: false,
   enhance: loadEnhance(),
   localCursor: loadLocalCursor(),
-  softwareCursor: loadToggle(SOFTWARE_CURSOR_KEY, injected.__AIRHAND_SOFTWARE_CURSOR__, false),
+  softwareCursor: api.kind === "desktop"
+    ? injected.__AIRHAND_SOFTWARE_CURSOR__ ?? (OS === "win" ? "fullscreen" : false)
+    : loadToggle(SOFTWARE_CURSOR_KEY, undefined, false),
   scrollStyle: loadScrollStyle(),
 };
 
@@ -395,7 +406,12 @@ export const store = {
     const isSession = state.sessions.some((s) => s.id === view);
     set({ view: isSession || view === "grid" ? view : "home", immersive: isSession ? state.immersive : false });
   },
-  setImmersive: (immersive: boolean) => set({ immersive }),
+  setImmersive: (immersive: boolean) => {
+    set({ immersive });
+    // 在请求窗口全屏前切换指针，不能等 resize 或下一包远端光标。
+    const active = state.sessions.find((s) => s.id === state.view);
+    if (active && isDesktop(active)) active.refreshCursor();
+  },
   setRoute: (route: RoutePolicy) => {
     saveLocal(ROUTE_KEY, route);
     set({ route });
@@ -408,10 +424,14 @@ export const store = {
       : !saveLocal(PLAY_REMOTE_SOUND_KEY, playRemoteSound ? "1" : "0");
     if (state.playRemoteSound === playRemoteSound && state.soundSaveFailed !== soundSaveFailed) set({ soundSaveFailed });
   },
-  setToolbarEdge: (toolbarEdge: ToolbarEdge) => {
-    if (toolbarEdge === state.toolbarEdge) return;
-    saveLocal(TOOLBAR_EDGE_KEY, toolbarEdge);
-    set({ toolbarEdge });
+  setToolbar: async (change: Partial<ToolbarPreferences>) => {
+    const toolbar = { ...state.toolbar, ...change };
+    if (toolbar.edge === state.toolbar.edge && toolbar.pinned === state.toolbar.pinned) return;
+    set({ toolbar, toolbarSaveFailed: false });
+    const saved = api.saveToolbar
+      ? await api.saveToolbar(toolbar).then(() => true, () => false)
+      : saveLocal(TOOLBAR_EDGE_KEY, toolbar.edge) && saveLocal(TOOLBAR_PINNED_KEY, toolbar.pinned ? "1" : "0");
+    if (!saved && state.toolbar === toolbar) set({ toolbarSaveFailed: true });
   },
   /** 画面增强：记下来，所有会话马上按它重画 */
   setEnhance: (enhance: EnhanceLevel) => {
@@ -425,13 +445,6 @@ export const store = {
     if (localCursor === state.localCursor) return;
     saveLocal(LOCAL_CURSOR_KEY, localCursor ? "1" : "0");
     set({ localCursor });
-    for (const s of state.sessions.filter(isDesktop)) s.refreshCursor();
-  },
-  setSoftwareCursor: (softwareCursor: boolean) => {
-    if (softwareCursor === state.softwareCursor) return;
-    if (api.saveSoftwareCursor) void api.saveSoftwareCursor(softwareCursor).catch(console.warn);
-    else saveLocal(SOFTWARE_CURSOR_KEY, softwareCursor ? "1" : "0");
-    set({ softwareCursor });
     for (const s of state.sessions.filter(isDesktop)) s.refreshCursor();
   },
   /** 滚屏方式：记下来，下一次移动指针时生效 */
