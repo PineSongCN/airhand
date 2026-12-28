@@ -187,11 +187,11 @@ mod tests {
             ..Default::default()
         };
         for (hw, gpu) in [(false, true), (true, false)] {
-            let fallback = Encoder::new(&frame, &settings, 8000, hw, gpu)?;
+            let fallback = Encoder::new(&frame, &settings, 8000, hw, gpu, None)?;
             assert_eq!(fallback.info().codec, Codec::Riv);
             assert!(!fallback.uses_gpu() && !fallback.info().hardware);
         }
-        let mut enc = Encoder::new(&frame, &settings, 8000, true, true)?;
+        let mut enc = Encoder::new(&frame, &settings, 8000, true, true, None)?;
         assert!(enc.uses_gpu() && enc.info().hardware, "{}", enc.info().name);
         let first = enc.encode(&frame, true)?.unwrap();
         assert!(first.key);

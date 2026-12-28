@@ -9,6 +9,7 @@
 //!   * **内存**：BGRA 直接转换进 MF 缓冲区（NV12），编码器自己再传到显卡上。
 
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -157,7 +158,7 @@ fn probe_encoders(
     let frame = source
         .map(|src| GpuFrame::new(src, w, h, Rotation::None))
         .transpose()?;
-    MfEncoder::open_first(encoders, codec, w, h, 30, 3000, frame.as_ref()).map(drop)
+    MfEncoder::open_first(encoders, codec, w, h, 30, 3000, frame.as_ref(), None).map(drop)
 }
 
 pub fn has_hardware(codec: Codec) -> bool {
@@ -602,6 +603,14 @@ fn nv12_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D
 /// 长期参考帧要几个槽位（见 `airhand_link::refs`）：一个是控制端确认收到了的，另一个轮流标最近的帧
 const LTR_SLOTS: u8 = 2;
 
+/// 创建期探针帧的等待上限：探针只是为了确认编码器认不认长期参考帧控制，编不出来就当不认，
+/// 不能像稳态帧那样吃满 1.5 秒 + 3 秒宽限（实测 Intel QSV 上每次创建要白烧 4.5 秒）
+const PROBE_WAIT: Duration = Duration::from_millis(500);
+
+/// 管线拆了（切显示器、关会话）：编码器立刻撒手，别再等 MFT 事件。调用方看到 `stop` 已置位
+/// 就知道这不是编码失败，不会去重建
+const STOPPED: &str = "the pipeline stopped";
+
 pub struct MfEncoder {
     activate: IMFActivate,
     transform: IMFTransform,
@@ -623,10 +632,18 @@ pub struct MfEncoder {
     ltr_slots: u8,
     /// 下一帧的长期参考帧控制
     next_ltr: LtrControl,
+    /// 正在跑创建期的长期参考帧探针（见 [`open`](Self::open)）：探针帧是一次性的，
+    /// 不给稳态编码那份宽限
+    probing: bool,
+    /// 所属管线拆了的令牌：等 MFT 事件时每隔 250 µs 看一眼，管线都不要这一路了就别再干等满超时。
+    /// 复用池换主时要改写它（见 pool.rs）
+    pub(super) cancel: Option<Arc<AtomicBool>>,
 }
 
 impl MfEncoder {
-    /// `gpu`：采集的画面在 GPU 上时，先试 GPU 零拷贝（同一块显卡上的编码器），不行再用内存里的画面
+    /// `gpu`：采集的画面在 GPU 上时，先试 GPU 零拷贝（同一块显卡上的编码器），不行再用内存里的画面。
+    /// `cancel`：所属管线的停止令牌，创建期（冒烟帧、长期参考帧探针）和编码期都看它，
+    /// 管线拆了就不再等 MFT 的满超时
     pub fn new(
         codec: Codec,
         w: u32,
@@ -634,10 +651,11 @@ impl MfEncoder {
         fps: u8,
         kbps: u32,
         gpu: Option<&GpuFrame>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         ensure_init()?;
         if let Some(g) = gpu {
-            match Self::open_any(codec, w, h, fps, kbps, Some(g)) {
+            match Self::open_any(codec, w, h, fps, kbps, Some(g), cancel.clone()) {
                 Ok(e) => return Ok(e),
                 Err(e) => {
                     tracing::warn!(
@@ -647,7 +665,7 @@ impl MfEncoder {
                 }
             }
         }
-        Self::open_any(codec, w, h, fps, kbps, None)
+        Self::open_any(codec, w, h, fps, kbps, None, cancel)
     }
 
     fn open_any(
@@ -657,6 +675,7 @@ impl MfEncoder {
         fps: u8,
         kbps: u32,
         gpu: Option<&GpuFrame>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         // GPU 零拷贝和虚拟显示器选卡用同一套枚举。旧系统不能按显卡枚举时仍按原来的方式试。
         let diag_enum = Instant::now(); // DIAG
@@ -668,9 +687,10 @@ impl MfEncoder {
             gpu = gpu.is_some(),
             "DIAG MfEncoder: enum"
         );
-        Self::open_first(encoders, codec, w, h, fps, kbps, gpu)
+        Self::open_first(encoders, codec, w, h, fps, kbps, gpu, cancel)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_first(
         encoders: Vec<IMFActivate>,
         codec: Codec,
@@ -679,6 +699,7 @@ impl MfEncoder {
         fps: u8,
         kbps: u32,
         gpu: Option<&GpuFrame>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         let mut last_err = anyhow!("no hardware encoder available");
         for activate in encoders {
@@ -697,7 +718,20 @@ impl MfEncoder {
                 Err(e) => return Err(e.context("the GPU can't scale and convert the frames")),
             };
             let diag_open = Instant::now(); // DIAG
-            match unsafe { Self::open(activate.clone(), &name, codec, w, h, fps, kbps, input, gpu) }
+            match unsafe {
+                Self::open(
+                    activate.clone(),
+                    &name,
+                    codec,
+                    w,
+                    h,
+                    fps,
+                    kbps,
+                    input,
+                    gpu,
+                    cancel.as_ref(),
+                )
+            }
             {
                 Ok(e) => {
                     tracing::info!( // DIAG
@@ -729,14 +763,21 @@ impl MfEncoder {
         kbps: u32,
         gpu: Option<GpuInput>,
         first: Option<&GpuFrame>,
+        cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<Self> {
         unsafe {
-            let diag_act = Instant::now(); // DIAG
+            // DIAG：分段计时。整段 open 实测能到 8 秒，而健康的只有 100 ms，
+            // 光看总时长分不清是 COM 同步调用慢还是等 MFT 事件慢
+            let diag_t0 = Instant::now();
+            // DIAG：记 ("阶段名", 阶段结束时刻)，差值在末尾算
+            let mut diag_marks: Vec<(&'static str, Instant)> = vec![("", diag_t0)];
+            macro_rules! diag_mark {
+                ($phase:literal) => {
+                    diag_marks.push(($phase, Instant::now()));
+                };
+            }
             let transform: IMFTransform = activate.ActivateObject().context("ActivateObject")?;
-            tracing::info!( // DIAG
-                took_ms = diag_act.elapsed().as_millis() as u64,
-                "DIAG MfEncoder: ActivateObject"
-            );
+            diag_mark!("activate");
             let attrs = transform.GetAttributes().context("GetAttributes")?;
             let is_async = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
             if is_async {
@@ -754,6 +795,7 @@ impl MfEncoder {
                     .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, input.manager.as_raw() as usize)
                     .context("MFT_MESSAGE_SET_D3D_MANAGER")?;
             }
+            diag_mark!("d3d");
 
             let codec_api: Option<ICodecAPI> = transform.cast().ok();
             let bps = kbps.saturating_mul(1000);
@@ -799,6 +841,7 @@ impl MfEncoder {
                     set(&CODECAPI_AVEncH264CABACEnable, VARIANT::from(true));
                 }
             }
+            diag_mark!("codec api");
 
             // 编码器必须先设置输出类型
             let out = MFCreateMediaType()?;
@@ -825,6 +868,7 @@ impl MfEncoder {
             transform
                 .SetOutputType(0, &out, 0)
                 .context("SetOutputType")?;
+            diag_mark!("output type");
 
             let inp = MFCreateMediaType()?;
             inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -841,8 +885,10 @@ impl MfEncoder {
             transform
                 .SetInputType(0, &inp, 0)
                 .context("SetInputType(NV12)")?;
+            diag_mark!("input type");
 
             let seq_header = Self::sequence_header(&transform);
+            diag_mark!("sequence header");
             let osi = transform.GetOutputStreamInfo(0)?;
             let provides_samples = osi.dwFlags
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
@@ -852,6 +898,7 @@ impl MfEncoder {
             transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            diag_mark!("stream");
 
             let events = if is_async {
                 Some(transform.cast::<IMFMediaEventGenerator>()?)
@@ -883,6 +930,8 @@ impl MfEncoder {
                 gpu,
                 ltr_slots,
                 next_ltr: LtrControl::default(),
+                probing: false,
+                cancel: cancel.cloned(),
             };
             // 冒烟测试：编码一帧（GPU 零拷贝时就用第一帧画面，整条路都走一遍），确保这个编码器在当前参数下真的能工作
             let gpu_first = first.filter(|_| enc.gpu.is_some());
@@ -899,9 +948,11 @@ impl MfEncoder {
                 None => enc.encode(&black, key),
             };
             test(&mut enc, true).context("test encode failed")?;
+            diag_mark!("smoke");
             // 长期参考帧：标一帧、再只参考它编一帧，编码器报告的要和要求的一样才用（有的编码器认了属性却不照做，
             // 例如 Intel 的 AV1 编码器每一帧都说自己标进了 0 号槽位）。之后的第一帧总是关键帧，这几帧不会发出去
             if enc.ltr_slots > 0 {
+                enc.probing = true;
                 let slot = enc.ltr_slots - 1;
                 let probe = |enc: &mut Self, ctl| {
                     enc.set_ltr(ctl);
@@ -936,7 +987,19 @@ impl MfEncoder {
                     );
                     enc.ltr_slots = 0;
                 }
+                enc.probing = false;
             }
+            diag_mark!("ltr probe");
+            let phases: Vec<(&str, u64)> = diag_marks
+                .windows(2)
+                .map(|p| (p[0].0, (p[1].1 - p[0].1).as_millis() as u64))
+                .collect();
+            tracing::info!( // DIAG
+                encoder = name,
+                phases = ?phases,
+                took_ms = diag_t0.elapsed().as_millis() as u64,
+                "DIAG MfEncoder: open phases"
+            );
             Ok(enc)
         }
     }
@@ -964,6 +1027,9 @@ impl MfEncoder {
     /// 等一次事件。`Ok(false)`：截止时间到了还没有事件；`Ok(true)`：处理了一个事件，
     /// 或还没有事件但没到截止时间（睡了一小会儿，调用方继续等）。MFT 报的错误状态照旧是 Err
     fn pump(&mut self, deadline: Instant) -> Result<bool> {
+        if self.cancelled() {
+            bail!(STOPPED);
+        }
         let ev = self.events.as_ref().expect("async");
         match unsafe { ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
             Ok(e) => {
@@ -990,22 +1056,36 @@ impl MfEncoder {
         }
     }
 
+    /// 所属管线是不是已经拆了
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
     /// 等一次事件，带宽限：第一次超时不马上报错让管线拆掉编码器。混合显卡笔记本上
     /// 硬件编码器（MFT）从休眠醒来可能反应慢，拆了重建要花几秒、还照样要等它醒来，
     /// 多等一会儿通常直接过去；宽限后仍不应答才报错（管线丢弃重建编码器）
-    fn pump_event(&mut self, deadline: &mut Instant, grace: &mut bool) -> Result<()> {
+    fn pump_event(
+        &mut self,
+        deadline: &mut Instant,
+        grace: &mut bool,
+        phase: &'static str, // DIAG
+    ) -> Result<()> {
         const STALL_GRACE: Duration = Duration::from_millis(3000);
         loop {
             if self.pump(*deadline)? {
                 return Ok(());
             }
-            if *grace {
+            if *grace || self.probing {
                 bail!("the hardware encoder didn't respond in time");
             }
             *grace = true;
             *deadline = Instant::now() + STALL_GRACE;
-            tracing::info!(
+            tracing::info!( // DIAG
                 grace_ms = STALL_GRACE.as_millis() as u64,
+                phase,
+                probing = self.probing,
                 "the hardware encoder didn't respond in time, waiting a bit longer"
             );
         }
@@ -1111,17 +1191,18 @@ impl MfEncoder {
             return self.pull();
         }
 
-        let mut deadline = Instant::now() + Duration::from_millis(1500);
+        let mut deadline =
+            Instant::now() + if self.probing { PROBE_WAIT } else { Duration::from_millis(1500) };
         let mut grace = false;
         while self.need_input == 0 {
-            self.pump_event(&mut deadline, &mut grace)?;
+            self.pump_event(&mut deadline, &mut grace, "need input")?; // DIAG
         }
         unsafe { self.transform.ProcessInput(0, &sample, 0) }.context("ProcessInput")?;
         self.need_input -= 1;
         // 低延迟模式下每输入一帧都会立即输出一帧
         loop {
             while self.have_output == 0 {
-                self.pump_event(&mut deadline, &mut grace)?;
+                self.pump_event(&mut deadline, &mut grace, "have output")?; // DIAG
             }
             self.have_output -= 1;
             if let Some(f) = self.pull()? {
@@ -1591,7 +1672,7 @@ mod tests {
             for activate in enum_hardware(codec) {
                 let name = friendly_name(&activate);
                 let mut e = match unsafe {
-                    MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 2000, None, None)
+                    MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 2000, None, None, None)
                 } {
                     Ok(e) => e,
                     Err(err) => {
@@ -1633,6 +1714,36 @@ mod tests {
         }
     }
 
+    /// 管线拆了就得马上撒手：切显示器时旧管线常常正卡在等 MFT 事件里，`Pipeline::stop` 的
+    /// join 要陪它等满 1.5 秒 + 3 秒宽限（实测一次标签切换因此多花 2–8 秒）。
+    /// 守护 `pump` 里的 `cancelled` 检查
+    #[test]
+    fn a_stopped_pipeline_makes_the_encoder_give_up_at_once() {
+        ensure_init().unwrap();
+        let (w, h) = (320u32, 240u32);
+        let black = vec![0u8; (w * h * 4) as usize];
+        let live = Arc::new(AtomicBool::new(false));
+        let mut enc = match MfEncoder::new(Codec::H264, w, h, 30, 1000, None, Some(live.clone())) {
+            // 同步编码器不走 pump，没什么可断言的
+            Ok(e) if e.events.is_some() => e,
+            Ok(_) => return,
+            Err(e) => {
+                println!("没有可用的异步硬件编码器，跳过：{e:#}");
+                return;
+            }
+        };
+        enc.encode(&black, true).expect("正常编码一帧应成功");
+        live.store(true, Ordering::Release);
+        let t = Instant::now();
+        let err = match enc.encode(&black, true) {
+            Err(e) => e,
+            Ok(_) => panic!("叫停后编码应失败"),
+        };
+        let ms = t.elapsed().as_millis() as u64;
+        assert_eq!(err.to_string(), STOPPED, "失败原因不是叫停");
+        assert!(ms < 1000, "叫停后还等了 {ms} ms");
+    }
+
     /// 复用池生命周期诊断（手动跑：`cargo test --lib encoder_reuse_diag -- --ignored --nocapture`）。
     /// 内存路径建真硬件编码器、合成黑帧，复现「put→take→再编」是否卡死，并对比几种复用策略：
     /// A 当前实现（FLUSH+drain，不重发流消息）；B take 时 FLUSH 后重发 BEGIN/START 重新武装、不 drain；
@@ -1644,7 +1755,7 @@ mod tests {
         let (w, h) = (320u32, 240u32);
         let black = vec![0u8; (w * h * 4) as usize];
         let baseline = |tag: &str| -> MfEncoder {
-            let mut enc = MfEncoder::new(Codec::H264, w, h, 30, 1000, None)
+            let mut enc = MfEncoder::new(Codec::H264, w, h, 30, 1000, None, None)
                 .unwrap_or_else(|e| panic!("{tag}: create hw encoder: {e:#}"));
             println!("[{tag}] async={} encoder={}", enc.events.is_some(), enc.info.name);
             let t = Instant::now();
@@ -1771,7 +1882,7 @@ mod tests {
         println!("\n=== E：GPU 零拷贝路径的 restart_stream（生产卡死正是这条路）===");
         for (name, src) in sources() {
             let g = two_colors(&src, 1920, 1080, Rotation::None);
-            let mut e = match MfEncoder::open_any(Codec::H264, 1280, 720, 30, 4000, Some(&g)) {
+            let mut e = match MfEncoder::open_any(Codec::H264, 1280, 720, 30, 4000, Some(&g), None) {
                 Ok(e) => e,
                 Err(err) => {
                     println!("[E] {name}: 打不开 GPU 编码器：{err:#}");
@@ -1878,7 +1989,7 @@ mod tests {
         for (codec, activate) in encoders {
             let name = format!("{} ({codec:?})", friendly_name(&activate));
             let Ok(mut e) = (unsafe {
-                MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 3000, None, None)
+                MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 3000, None, None, None)
             }) else {
                 continue;
             };
@@ -1942,7 +2053,7 @@ mod tests {
         for (name, src) in sources() {
             for codec in [Codec::H264, Codec::H265, Codec::AV1] {
                 let g = two_colors(&src, 1920, 1080, Rotation::None);
-                let mut e = match MfEncoder::open_any(codec, 1280, 720, 30, 4000, Some(&g)) {
+                let mut e = match MfEncoder::open_any(codec, 1280, 720, 30, 4000, Some(&g), None) {
                     Ok(e) => e,
                     Err(e) => {
                         println!("{name} {codec:?}: {e:#}");

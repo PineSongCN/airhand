@@ -29,7 +29,7 @@ fn main() {
             fps: 60,
             ..Default::default()
         };
-        let mut e = Encoder::new(&f, &s, 6000, hw, true).unwrap();
+        let mut e = Encoder::new(&f, &s, 6000, hw, true, None).unwrap();
         let first = f.uncached();
         let t = Instant::now();
         let k = e.encode(&first, true).unwrap().unwrap();

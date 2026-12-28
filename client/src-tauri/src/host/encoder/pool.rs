@@ -13,7 +13,8 @@
 //! `Mutex` 只保护簿记，编码器对象同一时刻只在一根管线线程手里。
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use airhand_proto::session::Codec;
 use anyhow::Result;
@@ -40,13 +41,15 @@ struct Key {
 static POOL: LazyLock<Mutex<HashMap<Key, Vec<MfEncoder>>>> = LazyLock::new(Default::default);
 
 /// 从池里取一个同规格的编码器（[`super::mf::MfEncoder::new`] 的免初始化替代）。
-/// 没有、或重绑/重启流不过去：返回 None（池内那个已拆掉），调用方照常新建
+/// 没有、或重绑/重启流不过去：返回 None（池内那个已拆掉），调用方照常新建。
+/// `cancel` 换成取用方管线的停止令牌：池里那个带的是上一根管线的，留着会立刻误判成"管线停了"
 pub(super) fn take(
     codec: Codec,
     w: u32,
     h: u32,
     fps: u8,
     gpu: Option<&GpuFrame>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Option<MfEncoder> {
     let key = Key {
         codec,
@@ -56,6 +59,7 @@ pub(super) fn take(
         luid: gpu.map(|g| g.d3d().luid()),
     };
     let mut enc = POOL.lock().unwrap().get_mut(&key).and_then(Vec::pop)?;
+    enc.cancel = cancel;
     // 命中路径不走 `MfEncoder::new`，那里的线程初始化被跳过了，这里补上
     if let Err(e) = ensure_init().and_then(|()| rebind(&mut enc, w, h, fps, gpu)) {
         tracing::warn!("pooled encoder can't be rebound, creating a new one: {e:#}");
@@ -80,6 +84,8 @@ pub(super) fn put(enc: MfEncoder) -> bool {
     };
     let (codec, w, h, fps, gpu) = (key.codec, key.w, key.h, key.fps, key.luid.is_some());
     let mut enc = enc;
+    // 拆管线时令牌已经置位，别把它存进池子（取用方会换成自己的）
+    enc.cancel = None;
     if enc.flush().is_err() {
         return false;
     }
@@ -155,7 +161,7 @@ mod tests {
     fn pooled_reuse_encodes_multiple_frames() {
         ensure_init().unwrap();
         let (w, h) = (320u32, 240u32);
-        let mut enc = match MfEncoder::new(Codec::H264, w, h, 30, 1000, None) {
+        let mut enc = match MfEncoder::new(Codec::H264, w, h, 30, 1000, None, None) {
             Ok(e) => e,
             Err(e) => {
                 println!("没有硬件编码器，跳过复用回归测试：{e:#}");
@@ -168,7 +174,7 @@ mod tests {
         // 真实池路径：put 收进池子、take 命中（命中走 restart_stream 重新武装输入流）
         assert!(put(enc), "健康的编码器应被收进池子");
         let mut enc =
-            take(Codec::H264, w, h, 30, None).expect("同规格 take 应命中池子");
+            take(Codec::H264, w, h, 30, None, None).expect("同规格 take 应命中池子");
         // 复用后连编 5 帧：每帧都应成功，且远快于卡死超时（4.5s）
         for i in 0..5 {
             let t = std::time::Instant::now();

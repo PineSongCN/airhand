@@ -49,7 +49,8 @@ struct Ctrl {
     force_key: AtomicBool,
     /// 最近发出去的关键帧的序号（0：还没有）：控制端要的关键帧已经在路上了就不再编（见 [`Pipeline::request_keyframe`]）
     last_key: AtomicU32,
-    stop: AtomicBool,
+    /// 拆这一路了。给编码器也留一份（`Arc`）：它等 MFT 事件时能看到，不用干等满超时
+    stop: Arc<AtomicBool>,
     flow: Arc<Flow>,
     /// 会话的光标（整个会话一份，几路画面谁报的算数见 [`SharedCursor`]）
     cursor: Arc<Mutex<SharedCursor>>,
@@ -89,7 +90,7 @@ impl Pipeline {
             settings_ver: AtomicU64::new(0),
             force_key: AtomicBool::new(true),
             last_key: AtomicU32::new(0),
-            stop: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
             flow,
             cursor,
         });
@@ -459,6 +460,7 @@ fn run(
                 ctrl.flow.bitrate_kbps(),
                 failures.hardware < 3,
                 failures.allow_gpu(settings.codec, frame.gpu.as_ref().map(|g| g.source())),
+                Some(&ctrl.stop),
             ) {
                 Ok(e) => {
                     let mut info = e.info().clone();
@@ -470,6 +472,10 @@ fn run(
                     force = true;
                 }
                 Err(e) => {
+                    // 创建期被叫停（切显示器）不是编码器不行：别再睡 500 ms 拖住 join
+                    if ctrl.stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     warn!("can't create the encoder: {e:#}");
                     ctrl.force_key.store(true, Ordering::Release);
                     std::thread::sleep(Duration::from_millis(500));
@@ -514,7 +520,14 @@ fn run(
                 continue;
             }
         }
-        match e.encode(&frame, force) {
+        let diag_encode = Instant::now(); // DIAG
+        let encoded = e.encode(&frame, force);
+        let diag_encode_ms = diag_encode.elapsed().as_millis() as u64; // DIAG
+        if diag_encode_ms >= 200 {
+            // 只算编码器调用本身：慢是慢在 MFT 里还是慢在网络上，这里分得开
+            info!(took_ms = diag_encode_ms, force, "DIAG pipeline: slow encode"); // DIAG
+        }
+        match encoded {
             Ok(Some(ef)) => {
                 // 编出帧了：连续失败计数清零，之后重建编码器时重新尝试硬件编码（见 `EncoderFailures`）。
                 // `riv_source` 的单路停用不在此清零：那是按采集路停用，等控制端换编码格式时才解（见上面）
@@ -576,6 +589,10 @@ fn run(
                 }
             }
             Err(err) => {
+                // 拆这一路时编码器是被我们自己叫停的：不算失败，别降级硬件/零拷贝设置也别重建
+                if ctrl.stop.load(Ordering::Acquire) {
+                    break;
+                }
                 warn!(
                     gpu = e.uses_gpu(),
                     "encoding failed, recreating the encoder: {err:#}"

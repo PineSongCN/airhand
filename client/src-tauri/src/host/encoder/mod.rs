@@ -35,7 +35,8 @@ mod software;
 #[cfg(target_os = "macos")]
 mod vt;
 
-use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 
 use airhand_proto::session::{Codec, EncoderInfo, Notice, QualitySettings};
 use anyhow::{Context, Result, anyhow, bail};
@@ -292,16 +293,20 @@ fn hardware_encoder(
     fps: u8,
     kbps: u32,
     gpu: Option<&GpuFrame>,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Box<dyn VideoEncoder>> {
+    let cancel = cancel.cloned();
     // 先看复用池：切显示器时规格常常一样，命中就省掉整段编码器初始化（见 pool.rs）
-    if let Some(e) = pool::take(codec, w, h, fps, gpu) {
+    if let Some(e) = pool::take(codec, w, h, fps, gpu, cancel.clone()) {
         info!(
             encoder = %e.info().name,
             w, h, fps, "encoder reused from the pool"
         );
         return Ok(Box::new(e));
     }
-    Ok(Box::new(mf::MfEncoder::new(codec, w, h, fps, kbps, gpu)?))
+    Ok(Box::new(mf::MfEncoder::new(
+        codec, w, h, fps, kbps, gpu, cancel,
+    )?))
 }
 
 #[cfg(target_os = "macos")]
@@ -311,6 +316,7 @@ fn hardware_encoder(
     fps: u8,
     kbps: u32,
     gpu: Option<&GpuFrame>,
+    _cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Box<dyn VideoEncoder>> {
     Ok(Box::new(vt::VtEncoder::new(codec, w, h, fps, kbps, gpu)?))
 }
@@ -322,6 +328,7 @@ fn hardware_encoder(
     fps: u8,
     kbps: u32,
     _gpu: Option<&GpuFrame>,
+    _cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Box<dyn VideoEncoder>> {
     Ok(Box::new(linux::LinuxHwEncoder::new(
         codec, w, h, fps, kbps,
@@ -353,12 +360,16 @@ impl Encoder {
     ///
     /// 格式的优先级（AV1 > HEVC > H.264）由控制端按双方都支持的格式来选（见 [`available_codecs`]），
     /// RIV 单独协商视频层，没有共同格式时保留无损桌面，不退到普通 H.264。
+    ///
+    /// `cancel`：所属管线的停止令牌，只有 Windows 硬件编码器用它——切显示器时旧管线拆了，
+    /// 新管线不该再等旧编码器里 MFT 的满超时（见 `mf.rs` 的 `pump`）
     pub fn new(
         frame: &Frame,
         s: &QualitySettings,
         kbps: u32,
         allow_hw: bool,
         allow_gpu: bool,
+        cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<Self> {
         let started = std::time::Instant::now();
         let (src_w, src_h) = (frame.width, frame.height);
@@ -400,7 +411,7 @@ impl Encoder {
             if !allow_hw || (codec != Codec::H264 && !available_codecs().contains(&codec)) {
                 continue;
             }
-            match hardware_encoder(codec, size(codec), s.fps, kbps, gpu) {
+            match hardware_encoder(codec, size(codec), s.fps, kbps, gpu, cancel) {
                 Ok(e) => {
                     inner = Some(e);
                     break;
@@ -409,7 +420,7 @@ impl Encoder {
             }
         }
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-        let _ = (allow_hw, gpu);
+        let _ = (allow_hw, gpu, cancel);
 
         let inner = match inner {
             Some(e) => e,
@@ -602,7 +613,7 @@ mod tests {
             max_short: 0,
             ..Default::default()
         };
-        let mut enc = Encoder::new(&frame, &s, 3000, allow_hw, true).unwrap();
+        let mut enc = Encoder::new(&frame, &s, 3000, allow_hw, true, None).unwrap();
         assert!(!enc.uses_gpu());
         if enc.info().codec != codec {
             return None;
@@ -663,7 +674,7 @@ mod tests {
         };
         let supported = cfg!(any(windows, target_os = "linux"));
         assert_eq!(available_codecs().contains(&Codec::Riv), supported);
-        let opened = Encoder::new(&frame, &settings, 4000, false, false);
+        let opened = Encoder::new(&frame, &settings, 4000, false, false, None);
         if !supported {
             assert!(opened.is_err());
             return;
@@ -680,7 +691,7 @@ mod tests {
             ..settings
         };
         assert!(!encoder.compatible(&frame, &lossless));
-        let mut encoder = Encoder::new(&frame, &lossless, 4000, false, false).unwrap();
+        let mut encoder = Encoder::new(&frame, &lossless, 4000, false, false, None).unwrap();
         let key = encoder.encode(&frame, true).unwrap().unwrap();
         let header = airhand_proto::media::VideoHeader {
             codec: Codec::Riv,
@@ -714,7 +725,7 @@ mod tests {
             ..Default::default()
         };
         for allow_hw in [false, true] {
-            let mut enc = Encoder::new(&frame, &s, 4000, allow_hw, true).unwrap();
+            let mut enc = Encoder::new(&frame, &s, 4000, allow_hw, true, None).unwrap();
             let info = enc.info();
             assert_eq!(info.codec, Codec::AV1High);
             assert!(!info.hardware && !enc.uses_gpu());
@@ -726,7 +737,7 @@ mod tests {
             }
         }
         s.codec = Codec::AV1;
-        let main = Encoder::new(&frame, &s, 4000, false, false).unwrap();
+        let main = Encoder::new(&frame, &s, 4000, false, false, None).unwrap();
         assert_eq!(main.info().codec, Codec::H264, "never auto-select 4:4:4");
     }
 
@@ -739,7 +750,7 @@ mod tests {
             ..Default::default()
         };
         for allow_hw in [false, true] {
-            let mut enc = Encoder::new(&frame, &s, 3000, allow_hw, false).unwrap();
+            let mut enc = Encoder::new(&frame, &s, 3000, allow_hw, false, None).unwrap();
             let info = enc.info();
             let size = match info.codec {
                 Codec::AV1 => (796, 448),
