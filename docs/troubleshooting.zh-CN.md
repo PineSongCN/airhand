@@ -106,6 +106,8 @@ CARGO_HOME=/tmp/airhand-cargo-home AIRHAND_DEV_CONTROLLER=1 \
 
 ### 4.5 特殊黄条：「the maximum number of virtual displays has been reached」
 
+> **本节已被声明式布局取代（2026-12-28）**：下面记的机制（被控端按会话记 `extras` 请求次数、控制端按桌面虚拟屏数判完成）与让用户去日志里找的字符串，都只适用于当时的版本。现在加减虚拟屏是**整份布局替换**（`ControllerMsg::VirtualLayout` n(24) / `HostMsg::VirtualLayout` n(28)），`extras`、`Notice::VirtualDisplayFailed` n(9) 与 `can't add a virtual display: at the limit`、`rolled back a failed virtual display request` 这两条日志都不存在了；「已达上限」现在由控制端本地判（`virtualDisplayCount >= virtualDisplayLimit`），不再经被控端回传。现状见[工作原理 → 虚拟显示器、防窥模式、不熄屏](architecture.zh-CN.md#虚拟显示器防窥模式不熄屏)。**正文照原样保留**，作为那次排查的记录。
+
 控制端点“新增虚拟显示器”报这个，通常**不是用户真加了 4 次**，而是补屏失败后计数空涨的连带症状：
 
 - 被控端 `extras` 是“这个会话请求加几块”的计数，每次请求 +1，但虚拟屏**没真正加出来时也不回滚**；
@@ -117,6 +119,8 @@ CARGO_HOME=/tmp/airhand-cargo-home AIRHAND_DEV_CONTROLLER=1 \
 **已修复**：补屏失败时把最早的 add 请求还回去（`Wanted::rollback_add` 现在用待处理队列，manager 只在确认是加屏失败时才回滚），`extras` 不再空涨到上限；日志里会出现 `rolled back a failed virtual display request (before=… after=…)`。之后控制端再自动补时，看到的是真实的失败原因（VDD 没加上），不再是误导性的"已达上限"。自动补屏里的撤旧屏/接新屏失败不再误回滚手动 add（见 4.6）。
 
 ### 4.6 点一次没反应、再点却多了两块，关一块全没了
+
+> **本节已被声明式布局取代（2026-12-28）**：同 4.5——「控制端按数量变化判完成」「被控端 `extras` 记请求次数」「`Step::Activate`（现名 `Step::Attach`）」以及下面列的那几条日志，都只适用于当时的版本。现在控制端发的是整份布局、被控端回的是 `VirtualLayoutStatus`（目标态 + 状态 + 读回的实际值），没有「请求次数」这个概念：每次点击发的都是「当前这几块 + 新的一块」的完整列表，所以就算两次点击叠在一起，第二次发的那份也已经含着第一次的结果，不会变成两块；连点另有 3 秒节流与 `addingVirtualDisplay` / `removingVirtualDisplay` 两个忙标志挡着。显示顺序仍按 `ordered_virtual_names` / `virtual_names_in_order` 的桌面 x 坐标定序，这一条没变。现状见[工作原理 → 虚拟显示器、防窥模式、不熄屏](architecture.zh-CN.md#虚拟显示器防窥模式不熄屏)。**正文照原样保留**，作为那次排查的记录。
 
 复现于远程 MSI 主机，根因是**控制端和被控端对“加了几块”用了两套口径**：
 
@@ -151,6 +155,8 @@ CARGO_HOME=/tmp/airhand-cargo-home AIRHAND_DEV_CONTROLLER=1 \
 - 调试期产生的临时脚本、计划任务已清理；本机 dev 的 `config.toml` 中显式 server 配置与 DebugView 工具保留，供后续验证复用。
 
 ## 相关代码位置
+
+> **2026-12-28 注**：虚拟显示器从增量命令改成声明式布局之后，下表有几行的主题描述已经过期（文件都还在）：「控制端 20 秒超时、黄条与"按数量判完成"」——现在没有"按数量判完成"了，超时看的是对方的布局报告；「状态机与 Activate 决策」——`Step::Activate` 改名 `Step::Attach`；「意图与异步失败通道 → `mod.rs`」——`report_failure` 与它的 watch 通道已删；「设备状态诊断（`describe()`） → `device.rs`」——`device::describe()` 已删，现在只有 `topology::describe()`（`manager.rs:422`、`:538` 调用）；「日志落盘与失败根因日志」——`report_change_failure` 已删，失败原因随 `VirtualLayoutStatus.state` 上报。现状见[工作原理 → 虚拟显示器、防窥模式、不熄屏](architecture.zh-CN.md#虚拟显示器防窥模式不熄屏)。其余各行按现状读。
 
 | 主题 | 文件 |
 | --- | --- |
