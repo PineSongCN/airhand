@@ -4,8 +4,8 @@ client/src/lib/riv_web.wasm
 /client/.cargo/config.toml
 node_modules/
 client/dist/
-# 根目录一键打包脚本生成的安装包（build-host.bat）
-/dist/
+# 根目录一键打包脚本产出的最终安装包（build-host.bat 拷进 release/）
+/release/
 # 工作区记忆是本地工作日志，不进版本库（.workbuddy/ 整体已列入全局忽略 ~/.config/git/ignore）
 .workbuddy/memory/
 # dev/私有/：只留本地、不适合提交到 GitHub 的文档和脚本，不进版本库

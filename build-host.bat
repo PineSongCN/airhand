@@ -113,20 +113,22 @@ if not defined SETUP (
   goto :fail
 )
 
-if not exist "%ROOT%\dist" mkdir "%ROOT%\dist"
+if not exist "%ROOT%\release" mkdir "%ROOT%\release"
 for %%F in ("%SETUP%") do set "SETUP_NAME=%%~nxF"
-rem Keep only the latest installer in dist. Stale packages are confusing and
-rem could be installed by mistake. Skip locked ones (e.g. an open installer)
-rem with a warning instead of failing the whole build.
-for %%F in ("%ROOT%\dist\Airhand_*.exe") do (
+rem release/ holds the shippable installers, so it also keeps only the latest one.
+rem Stale packages are confusing and could be installed by mistake. A package
+rem still open in File Explorer cannot be deleted; warn about it rather than
+rem failing the whole build. The current build is the only one exempt, since a
+rem repeated build of one version reuses the same filename.
+for %%F in ("%ROOT%\release\Airhand_*.exe") do (
   if /I not "%%~nxF"=="%SETUP_NAME%" del /F /Q "%%F" >nul 2>&1
   if exist "%%F" echo [WARN] Cannot remove locked stale package: %%~nxF
 )
-copy /Y "%SETUP%" "%ROOT%\dist\" >nul
+copy /Y "%SETUP%" "%ROOT%\release\" >nul
 if errorlevel 1 goto :fail
-if not defined AIRHAND_NO_OPEN start "" "%ROOT%\dist"
+if not defined AIRHAND_NO_OPEN start "" "%ROOT%\release"
 echo.
-echo [OK] Installer: %ROOT%\dist\%SETUP_NAME%
+echo [OK] Installer: %ROOT%\release\%SETUP_NAME%
 echo      Copied to the folder opened in File Explorer.
 echo      Copy this file to the remote computer and run it to update the host.
 if not defined AIRHAND_NO_PAUSE pause
